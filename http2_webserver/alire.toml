@@ -1,0 +1,30 @@
+name = "http2_webserver"
+description = "Formally verified SPARK Gold HTTP/2 (RFC 9113) webserver"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["http2", "webserver", "rfc9113", "spark", "verification"]
+
+project-files = ["http2_webserver.gpr"]
+executables = ["http2_webserver"]
+
+[[depends-on]]
+http2 = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+http2 = { path = "../http2" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/http2_webserver_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_http2_webserver"]
