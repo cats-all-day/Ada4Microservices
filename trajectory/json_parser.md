@@ -154,3 +154,57 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Test_Numbers` covering valid/invalid RFC 8259 number grammar, `Int64`/`UInt64` exact limits/overflows/type mismatches, and `Float64` normal, `-0.0` sign preservation, extreme finite `1.797693134862315e308`, subnormal `5e-324`, underflow `1e-400`, and overflow rejections)
 
 ---
+
+### Iteration 12 — `JSON_Parser.Reader`
+- **Gate:** `build`
+- **Check / Message:**
+  - `json_parser-reader.adb:125, 189, 259`: `error: reserved word "rem" cannot be used as identifier`
+  - `json_parser-reader.adb:307:80`: `(style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Rem` is an Ada reserved word (`rem` remainder operator), and line 307 in `Parse_Value_Token`'s postcondition was 81 columns wide.
+- **Fix / Diff Summary:** Renamed `Rem` to `Rem_Bytes` in `Parse_Literal_True`, `Parse_Literal_False`, and `Parse_Literal_Null`, and wrapped line 307 in `json_parser-reader.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 13 — `JSON_Parser.Reader.Skip_Value` & `Next_Event`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `json_parser-reader.adb:684:62`: `medium: overflow check might fail, cannot prove upper bound for State.Pos - Input'First` & `range check might fail, cannot prove lower bound for State.Pos - Input'First`
+  - `json_parser-reader.adb:694:33`: `medium: loop invariant might fail in first iteration` (`State.Pos > State'Loop_Entry.Pos`)
+  - `json_parser-reader.ads:135:24`: `medium: postcondition might fail, cannot prove State.Depth = State'Old.Depth`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:**
+  1. `Next_Event`'s postcondition did not expose `Input'Length > 0` or the exact per-event `State.Depth` delta (`+1` on container start, `-1` on container end, `0` otherwise), so `Skip_Value` could not prove `State.Depth = Start_Depth` upon exiting `while State.Depth > Start_Depth` nor that `State.Pos - Input'First` is non-negative.
+  2. `Skip_Value` wrote `State.Pos > State'Loop_Entry.Pos`, which is trivially false on the first iteration (`State = State'Loop_Entry`); it needed `Entry_Pos` captured before the initial `Next_Event`.
+- **Fix / Diff Summary:** Strengthened `Next_Event`'s postcondition in `json_parser-reader.ads` with `Input'Length > 0` and exact `State.Depth` transitions per `Event.Kind`, and updated `Skip_Value` in `json_parser-reader.adb` to track `Entry_Pos` and use `Current_Offset (State, Input)`.
+- **Outcome:** Re-running `gnatprove -u json_parser-reader.adb`.
+
+### Iteration 14 — `JSON_Parser.Reader.Skip_Value`
+- **Gate:** `gnatprove` (`-u json_parser-reader.adb`)
+- **Check / Message:** `json_parser-reader.ads:150:33`: `medium: postcondition might fail, cannot prove State.Phase in State_Document_End | State_Array_Next | State_Object_Next`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** On the early-return branch of `Skip_Value` for scalar events (`Event_Null | Event_Bool | Event_Number | Event_String`), `Next_Event`'s postcondition only stated `State.Phase not in State_Finished | State_Failed` without specifying the resulting `State.Phase` for scalar/container-end events.
+- **Fix / Diff Summary:** Added the exact per-event `State.Phase` postcondition to `Next_Event` in `json_parser-reader.ads` (so scalar and container-end events guarantee `State.Phase in State_Document_End | State_Array_Next | State_Object_Next`).
+- **Outcome:** Re-running full Milestone 4 gates.
+
+### Iteration 15 — `JSON_Parser.Reader.Parse_Value_Token`
+- **Gate:** `gnatprove`
+- **Check / Message:** `json_parser-reader.ads:136:32`: `medium: postcondition might fail, cannot prove State.Phase = State_Object_First`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Next_Event` delegates value parsing to `Parse_Value_Token`, whose postcondition stated `State.Depth = State'Old.Depth + 1` for `Event_Start_Object | Event_Start_Array` without specifying `State.Phase = State_Object_First` / `State_Array_First`.
+- **Fix / Diff Summary:** Added `(if Event.Kind = Event_Start_Object then State.Phase = State_Object_First elsif Event.Kind = Event_Start_Array then State.Phase = State_Array_First)` to `Parse_Value_Token`'s postcondition in `json_parser-reader.adb`.
+- **Outcome:** Re-running `gnatprove -u json_parser-reader.adb` and `alr test`.
+
+### Iteration 16 — `Test_JSON_Parser.Test_Reader`
+- **Gate:** `test` (after `json_parser-reader.adb` proved 320/320 checks)
+- **Check / Message:** `test_json_parser.adb:691:47: error: "TAB" not declared in "Ascii"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Standard Ada `ASCII` defines horizontal tab as `ASCII.HT`, not `ASCII.TAB`.
+- **Fix / Diff Summary:** Replaced `ASCII.TAB` with `ASCII.HT` in `tests/src/test_json_parser.adb`.
+- **Outcome:** Running full-crate Milestone 4 gates (`build`, full `gnatprove`, `test`).
+
+### Milestone 4 — `JSON_Parser.Reader` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (950/950 checks proved, 0 unproved)
+- **Test (`alr -n test`):** PASS (`Test_Reader` covering both RFC 8259 Section 13 examples, top-level primitives, strict whitespace, BOM strict vs lenient, structural/literal rejections, exact vs exceeded `Max_Depth`, and `Skip_Value` in a zero-allocation streaming struct deserialization loop)
+
+---

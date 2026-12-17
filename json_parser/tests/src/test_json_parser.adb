@@ -5,6 +5,7 @@ with JSON_Parser.Types;
 with JSON_Parser.UTF8;
 with JSON_Parser.Strings;
 with JSON_Parser.Numbers;
+with JSON_Parser.Reader;
 
 procedure Test_JSON_Parser is
    use type Interfaces.Unsigned_8;
@@ -16,12 +17,14 @@ procedure Test_JSON_Parser is
    use JSON_Parser.UTF8;
    use JSON_Parser.Strings;
    use JSON_Parser.Numbers;
+   use JSON_Parser.Reader;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
    procedure Test_UTF8;
    procedure Test_Strings;
    procedure Test_Numbers;
+   procedure Test_Reader;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -560,10 +563,202 @@ procedure Test_JSON_Parser is
       Assert (F_Stat.Error = Error_Number_Out_Of_Range, "Float64 1.8e308");
    end Test_Numbers;
 
+   RFC_Image_JSON : constant String :=
+     "{" & ASCII.LF &
+     "  ""Image"": {" & ASCII.LF &
+     "      ""Width"":  800," & ASCII.LF &
+     "      ""Height"": 600," & ASCII.LF &
+     "      ""Title"":  ""View from 15th Floor""," & ASCII.LF &
+     "      ""Thumbnail"": {" & ASCII.LF &
+     "          ""Url"":    ""http://www.example.com/image/481989943""," &
+     ASCII.LF &
+     "          ""Height"": 125," & ASCII.LF &
+     "          ""Width"":  100" & ASCII.LF &
+     "      }," & ASCII.LF &
+     "      ""Animated"" : false," & ASCII.LF &
+     "      ""IDs"": [116, 943, 234, 38793]" & ASCII.LF &
+     "    }" & ASCII.LF &
+     "}";
+
+   RFC_Geo_JSON : constant String :=
+     "[" & ASCII.LF &
+     "  {" & ASCII.LF &
+     "     ""precision"": ""zip""," & ASCII.LF &
+     "     ""Latitude"":  37.7668," & ASCII.LF &
+     "     ""Longitude"": -122.3959," & ASCII.LF &
+     "     ""Address"":   """"," & ASCII.LF &
+     "     ""City"":      ""SAN FRANCISCO""," & ASCII.LF &
+     "     ""State"":     ""CA""," & ASCII.LF &
+     "     ""Zip"":       ""94107""," & ASCII.LF &
+     "     ""Country"":   ""US""" & ASCII.LF &
+     "  }," & ASCII.LF &
+     "  {" & ASCII.LF &
+     "     ""precision"": ""zip""," & ASCII.LF &
+     "     ""Latitude"":  37.371991," & ASCII.LF &
+     "     ""Longitude"": -122.026020," & ASCII.LF &
+     "     ""Address"":   """"," & ASCII.LF &
+     "     ""City"":      ""SUNNYVALE""," & ASCII.LF &
+     "     ""State"":     ""CA""," & ASCII.LF &
+     "     ""Zip"":       ""94085""," & ASCII.LF &
+     "     ""Country"":   ""US""" & ASCII.LF &
+     "  }" & ASCII.LF &
+     "]";
+
+   procedure Test_Reader is
+      procedure Expect_Valid
+        (Text    : String;
+         Label   : String;
+         Options : Parse_Options := Default_Options);
+      procedure Expect_Invalid
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String;
+         Options      : Parse_Options := Default_Options);
+
+      procedure Expect_Valid
+        (Text    : String;
+         Label   : String;
+         Options : Parse_Options := Default_Options)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Status : Parse_Status;
+      begin
+         Validate_JSON (Data, Status, Options);
+         Assert (Is_OK (Status), Label);
+      end Expect_Valid;
+
+      procedure Expect_Invalid
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String;
+         Options      : Parse_Options := Default_Options)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Status : Parse_Status;
+      begin
+         Validate_JSON (Data, Status, Options);
+         Assert (Status.Error = Expected_Err, Label);
+      end Expect_Invalid;
+
+      BOM_Data   : constant Octet_Array :=
+        [16#EF#, 16#BB#, 16#BF#] & From_String ("{""ok"":true}");
+      NBSP_Data  : constant Octet_Array :=
+        [16#C2#, 16#A0#, 16#31#];
+      WS_Data    : constant Octet_Array :=
+        [16#20#, 16#09#, 16#0A#, 16#0D#, 16#34#, 16#32#, 16#0D#, 16#0A#];
+      Stat       : Parse_Status;
+      State      : Reader_State;
+      Ev         : Token_Event;
+      Deser_JSON : constant Octet_Array := From_String
+        ("{""ignore"":{""nested"":[1,2,{""x"":true}]},""id"":99," &
+         """skip_arr"":[true,null,""s""],""active"":true}");
+      Got_ID     : Interfaces.Integer_64 := 0;
+      Got_Active : Boolean := False;
+      Depth_Opt  : constant Parse_Options :=
+        (Max_Depth => 4, Allow_Leading_BOM => False);
+   begin
+      --  RFC 8259 Section 13 examples and top-level primitives
+      Expect_Valid (RFC_Image_JSON, "RFC 8259 Image example");
+      Expect_Valid (RFC_Geo_JSON, "RFC 8259 Geo array example");
+      Expect_Valid ("""Hello world!""", "Top-level string");
+      Expect_Valid ("42", "Top-level number");
+      Expect_Valid ("true", "Top-level true");
+      Expect_Valid ("false", "Top-level false");
+      Expect_Valid ("null", "Top-level null");
+      Expect_Valid ("[]", "Empty array");
+      Expect_Valid ("{}", "Empty object");
+
+      --  Whitespace strictness
+      Validate_JSON (WS_Data, Stat);
+      Assert (Is_OK (Stat), "Valid RFC 8259 whitespace");
+      Expect_Invalid (ASCII.VT & "1", Error_Unexpected_Token,
+                      "Reject vertical tab");
+      Expect_Invalid (ASCII.FF & "1", Error_Unexpected_Token,
+                      "Reject form feed");
+      Validate_JSON (NBSP_Data, Stat);
+      Assert (Stat.Error = Error_Unexpected_Token, "Reject UTF-8 NBSP");
+
+      --  BOM handling
+      Validate_JSON (BOM_Data, Stat, Default_Options);
+      Assert (Stat.Error = Error_Unexpected_Token,
+              "BOM rejected by default");
+      Validate_JSON
+        (BOM_Data, Stat, (Max_Depth => 64, Allow_Leading_BOM => True));
+      Assert (Is_OK (Stat), "BOM accepted when Allow_Leading_BOM");
+
+      --  Structural & literal rejections
+      Expect_Invalid ("", Error_Empty_Input, "Empty input");
+      Expect_Invalid ("   " & ASCII.LF & ASCII.HT, Error_Empty_Input,
+                      "Whitespace only");
+      Expect_Invalid ("true false", Error_Trailing_Data, "true false");
+      Expect_Invalid ("1 2", Error_Trailing_Data, "1 2");
+      Expect_Invalid ("{}[]", Error_Trailing_Data, "{}[]");
+      Expect_Invalid ("truefalse", Error_Trailing_Data, "truefalse");
+      Expect_Invalid ("123true", Error_Trailing_Data, "123true");
+      Expect_Invalid ("[1 2]", Error_Expected_Comma_Or_End, "[1 2]");
+      Expect_Invalid ("[1,]", Error_Unexpected_Token, "Array trailing comma");
+      Expect_Invalid ("{""a"":1,}", Error_Expected_Object_Key,
+                      "Object trailing comma");
+      Expect_Invalid ("[,1]", Error_Unexpected_Token, "Array leading comma");
+      Expect_Invalid ("{,""a"":1}", Error_Expected_Object_Key,
+                      "Object leading comma");
+      Expect_Invalid ("[1,,2]", Error_Unexpected_Token, "Double comma");
+      Expect_Invalid ("{""a"" 1}", Error_Expected_Colon, "Missing colon");
+      Expect_Invalid ("{""a"":}", Error_Unexpected_Token, "Missing value");
+      Expect_Invalid ("{1:2}", Error_Expected_Object_Key, "Non-string key");
+      Expect_Invalid ("[}", Error_Unexpected_Token, "Mismatched [}");
+      Expect_Invalid ("{]", Error_Expected_Object_Key, "Mismatched {]");
+      Expect_Invalid ("[[1]", Error_Unexpected_EOF, "Unclosed array");
+      Expect_Invalid ("{""a"":1", Error_Unexpected_EOF, "Unclosed object");
+      Expect_Invalid ("True", Error_Unexpected_Token, "Uppercase True");
+      Expect_Invalid ("FALSE", Error_Unexpected_Token, "Uppercase FALSE");
+      Expect_Invalid ("NULL", Error_Unexpected_Token, "Uppercase NULL");
+      Expect_Invalid ("NaN", Error_Unexpected_Token, "NaN literal");
+      Expect_Invalid ("Infinity", Error_Unexpected_Token, "Infinity literal");
+
+      --  Depth limits
+      Expect_Valid ("[[[[]]]]", "Exact Max_Depth 4", Depth_Opt);
+      Expect_Invalid ("[[[[[]]]]]", Error_Max_Depth_Exceeded,
+                      "Exceeds Max_Depth 4", Depth_Opt);
+
+      --  Streaming struct deserialization with Skip_Value on unknown keys
+      Initialize (State, Deser_JSON);
+      Next_Event (Deser_JSON, State, Ev, Stat);
+      Assert (Is_OK (Stat) and then Ev.Kind = Event_Start_Object,
+              "Deser start object");
+      loop
+         Next_Event (Deser_JSON, State, Ev, Stat);
+         Assert (Is_OK (Stat), "Deser key or end");
+         exit when Ev.Kind = Event_End_Object;
+         Assert (Ev.Kind = Event_Object_Key, "Deser expects key");
+         if String_Equals (Deser_JSON, Ev.Span, "id") then
+            Next_Event (Deser_JSON, State, Ev, Stat);
+            Assert (Is_OK (Stat) and then Ev.Kind = Event_Number,
+                    "Deser id number");
+            Parse_Int64 (Deser_JSON, Ev.Span, Got_ID, Stat);
+            Assert (Is_OK (Stat), "Deser parse id");
+         elsif String_Equals (Deser_JSON, Ev.Span, "active") then
+            Next_Event (Deser_JSON, State, Ev, Stat);
+            Assert (Is_OK (Stat) and then Ev.Kind = Event_Bool,
+                    "Deser active bool");
+            Got_Active := Ev.Bool_Value;
+         else
+            Skip_Value (Deser_JSON, State, Stat);
+            Assert (Is_OK (Stat), "Deser skip unknown field");
+         end if;
+      end loop;
+      Next_Event (Deser_JSON, State, Ev, Stat);
+      Assert (Is_OK (Stat) and then Ev.Kind = Event_End_Of_Document,
+              "Deser EOF");
+      Assert (Got_ID = 99 and then Got_Active,
+              "Deser extracted expected values");
+   end Test_Reader;
+
 begin
    Test_Types;
    Test_UTF8;
    Test_Strings;
    Test_Numbers;
+   Test_Reader;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_JSON_Parser;
