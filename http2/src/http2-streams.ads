@@ -40,7 +40,11 @@ is
       Role                : Endpoint_Role;
       Closed_By_Local_RST : Boolean;
       Next                : out Stream_State;
-      Status              : out Protocol_Status);
+      Status              : out Protocol_Status)
+     with Post =>
+       (if Is_OK (Status) and then Current = Idle
+          and then Frame_Type = Frame_Headers
+        then Next in Open | Half_Closed_Local | Half_Closed_Remote);
 
    --  Pure RFC 9113 Figure 2 send state transition.
    procedure Transition_On_Send
@@ -50,7 +54,11 @@ is
       Stream     : Non_Zero_Stream_ID;
       Role       : Endpoint_Role;
       Next       : out Stream_State;
-      Status     : out Protocol_Status);
+      Status     : out Protocol_Status)
+     with Post =>
+       (if Is_OK (Status) and then Current = Idle
+          and then Frame_Type = Frame_Headers
+        then Next in Open | Half_Closed_Local | Half_Closed_Remote);
 
    --  RFC 9113 Section 5.1 & 6.6: Target stream reservation transition.
    procedure Transition_On_Push_Promise_Target
@@ -202,6 +210,7 @@ is
                              | Half_Closed_Remote | Reserved_Local
                              | Reserved_Remote,
           Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
                   and then
                     (if Is_OK (Status) then
                        T.Entries (Slot).In_Use
@@ -215,6 +224,7 @@ is
       Closed_By_Local_RST : Boolean := False)
      with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
           Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
                   and then T.Entries (Slot).In_Use
                   and then T.Entries (Slot).ID = T'Old.Entries (Slot).ID
                   and then T.Entries (Slot).State = New_State;
@@ -227,8 +237,103 @@ is
       Status      : out Protocol_Status)
      with Pre  => Table_Valid (T),
           Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
                   and then (Is_OK (Status)
                             or else Status = Make_Connection_Error
                                       (Err_Flow_Control_Error));
+
+   --  Slot window and metadata mutators preserving Table_Valid.
+   procedure Apply_Slot_Send_Window_Update
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      Increment : Window_Increment;
+      Status    : out Protocol_Status)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Apply_Slot_Recv_Window_Update
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      Increment : Window_Increment;
+      Status    : out Protocol_Status)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Consume_Slot_Recv_Window
+     (T           : in out Stream_Table;
+      Slot        : Stream_Slot_Index;
+      Payload_Len : UInt24;
+      Status      : out Protocol_Status)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Consume_Slot_Send_Windows
+     (T           : in out Stream_Table;
+      Slot        : Stream_Slot_Index;
+      Conn_Win    : in out Connection_Window;
+      Payload_Len : UInt24;
+      Status      : out Protocol_Status)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Set_Slot_Recv_Data_Progress
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      New_Bytes : UInt32;
+      New_Phase : Message_Phase)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Set_Slot_Recv_Headers_Info
+     (T               : in out Stream_Table;
+      Slot            : Stream_Slot_Index;
+      Is_Connect      : Boolean;
+      Expects_No_Body : Boolean;
+      Has_CL          : Boolean;
+      Expected_CL     : UInt32;
+      New_Phase       : Message_Phase)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Set_Slot_Send_Headers_Info
+     (T               : in out Stream_Table;
+      Slot            : Stream_Slot_Index;
+      Is_Connect      : Boolean;
+      Expects_No_Body : Boolean;
+      New_Phase       : Message_Phase)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Set_Slot_Send_Phase
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      New_Phase : Message_Phase)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
+
+   procedure Set_Slot_Expects_No_Body
+     (T     : in out Stream_Table;
+      Slot  : Stream_Slot_Index;
+      Value : Boolean)
+     with Pre  => Table_Valid (T) and then T.Entries (Slot).In_Use,
+          Post => Table_Valid (T)
+                  and then T.Role = T'Old.Role
+                  and then T.Entries (Slot).In_Use;
 
 end HTTP2.Streams;

@@ -115,7 +115,40 @@ is
                    and then Header.Frame_Type = Frame_Priority
                    and then Header.Stream /= Connection_Stream_ID
                    and then Validate_Frame_Header'Result.Stream_Err_Code =
-                     Err_Frame_Size_Error));
+                     Err_Frame_Size_Error)),
+          Post =>
+            (if Is_OK (Validate_Frame_Header'Result) then
+               Header.Length <= Max_Size
+               and then
+                 (if Header.Frame_Type in Frame_Data | Frame_Headers
+                       | Frame_Priority | Frame_RST_Stream
+                       | Frame_Push_Promise | Frame_Continuation
+                  then Header.Stream /= Connection_Stream_ID)
+               and then
+                 (if Header.Frame_Type in Frame_Settings | Frame_Ping
+                       | Frame_GoAway
+                  then Header.Stream = Connection_Stream_ID)
+               and then
+                 (if Header.Frame_Type = Frame_Ping then
+                    Header.Length = Ping_Payload_Size)
+               and then
+                 (if Header.Frame_Type = Frame_Window_Update then
+                    Header.Length = Window_Update_Payload_Size)
+               and then
+                 (if Header.Frame_Type = Frame_RST_Stream then
+                    Header.Length = RST_Stream_Payload_Size)
+               and then
+                 (if Header.Frame_Type = Frame_Priority then
+                    Header.Length = Priority_Payload_Size)
+               and then
+                 (if Header.Frame_Type = Frame_GoAway then
+                    Header.Length >= GoAway_Min_Size)
+               and then
+                 (if Header.Frame_Type = Frame_Push_Promise then
+                    Header.Length >= Push_Promise_Min_Size)
+               and then
+                 (if Header.Frame_Type = Frame_Settings then
+                    Header.Length mod Setting_Entry_Size = 0));
 
    --  RFC 9113 Section 6.1: DATA frame payload unwrapping.
    procedure Decode_Data_Payload

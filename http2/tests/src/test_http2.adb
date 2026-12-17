@@ -8,6 +8,8 @@ with HTTP2.Streams;
 with HTTP2.HPACK_Huffman;
 with HTTP2.HPACK;
 with HTTP2.Fields;
+with HTTP2.TLS;
+with HTTP2.Connection;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -21,6 +23,8 @@ procedure Test_HTTP2 is
    use HTTP2.HPACK_Huffman;
    use HTTP2.HPACK;
    use HTTP2.Fields;
+   use HTTP2.TLS;
+   use HTTP2.Connection;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
@@ -30,6 +34,8 @@ procedure Test_HTTP2 is
    procedure Test_Streams;
    procedure Test_HPACK;
    procedure Test_Fields;
+   procedure Test_TLS;
+   procedure Test_Connection_End_To_End;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -719,6 +725,223 @@ procedure Test_HTTP2 is
               "Cookie fields recombined with '; '");
    end Test_Fields;
 
+   procedure Test_TLS is
+      Info : TLS_Handshake_Info;
+   begin
+      Assert (Is_OK (Validate_TLS_Handshake (Info)),
+              "Valid TLS 1.3 + h2 handshake");
+
+      Info :=
+        (Version                   => TLS_1_2,
+         ALPN                      => HTTP2.TLS.ALPN_H2,
+         Cipher_Suite              => TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+         Compression_Enabled       => False,
+         Renegotiation_After_Start => False,
+         Post_Handshake_Cert_Req   => False,
+         Role                      => Client,
+         Key_Exchange              => KEX_ECDHE,
+         Key_Exchange_Bits         => 256);
+      Assert (Is_OK (Validate_TLS_Handshake (Info)),
+              "Valid TLS 1.2 mandatory cipher 0xC02F accepted");
+
+      Info.Cipher_Suite := 16#002F#;  --  TLS_RSA_WITH_AES_128_CBC_SHA
+      Assert (Validate_TLS_Handshake (Info)
+              = Make_Connection_Error (Err_Inadequate_Security),
+              "Prohibited Appendix A TLS 1.2 CBC cipher rejected");
+
+      Info.Cipher_Suite := TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+      Info.Compression_Enabled := True;
+      Assert (Validate_TLS_Handshake (Info)
+              = Make_Connection_Error (Err_Inadequate_Security),
+              "TLS 1.2 compression rejected");
+
+      Info.Compression_Enabled := False;
+      Info.Renegotiation_After_Start := True;
+      Assert (Validate_TLS_Handshake (Info)
+              = Make_Connection_Error (Err_Protocol_Error),
+              "TLS 1.2 renegotiation rejected with PROTOCOL_ERROR");
+
+      Info.Version := TLS_1_3;
+      Info.Post_Handshake_Cert_Req := True;
+      Assert (Validate_TLS_Handshake (Info)
+              = Make_Connection_Error (Err_Protocol_Error),
+              "TLS 1.3 post-handshake CertificateRequest rejected");
+
+      Info.Post_Handshake_Cert_Req := False;
+      Info.ALPN := ALPN_H2C;
+      Assert (Validate_TLS_Handshake (Info)
+              = Make_Connection_Error (Err_Protocol_Error),
+              "ALPN h2c over TLS rejected with PROTOCOL_ERROR");
+   end Test_TLS;
+
+   procedure Test_Connection_End_To_End is
+      Cli       : Connection;
+      Srv       : Connection;
+      Wire      : Octet_Array (0 .. Max_Outbound_Buffer_Size - 1);
+      Wire_Len  : Natural;
+      Consumed  : Natural;
+      Stat      : Protocol_Status;
+      Evt       : Inbound_Event;
+      Last_Evt  : Inbound_Event;
+      Req       : Field_List := Empty_Field_List;
+      Rsp       : Field_List := Empty_Field_List;
+      Push_Req  : Field_List := Empty_Field_List;
+      Body_Data : constant Octet_Array (0 .. 4) :=
+        [16#48#, 16#65#, 16#6C#, 16#6C#, 16#6F#];
+
+      procedure Pump_All
+        (From_Conn : in out Connection;
+         To_Conn   : in out Connection;
+         Skip      : Natural := 0;
+         Saw_Kind  : out Event_Kind);
+
+      procedure Pump_All
+        (From_Conn : in out Connection;
+         To_Conn   : in out Connection;
+         Skip      : Natural := 0;
+         Saw_Kind  : out Event_Kind)
+      is
+         Pos : Natural := Skip;
+         Hdr : Frame_Header;
+         Len : Natural;
+      begin
+         Saw_Kind := Event_None;
+         Drain_Outbound (From_Conn, Wire, Wire_Len);
+         while Pos + Frame_Header_Size <= Wire_Len loop
+            Hdr := Decode_Header (Wire (Pos .. Pos + Frame_Header_Size - 1));
+            Pos := Pos + Frame_Header_Size;
+            Len := Natural (Hdr.Length);
+            Process_Frame
+              (To_Conn, Hdr, Wire (Pos .. Pos + Len - 1), Last_Evt);
+            Pos := Pos + Len;
+            if Last_Evt.Kind /= Event_None then
+               Saw_Kind := Last_Evt.Kind;
+            end if;
+         end loop;
+         Assert (Pos = Wire_Len, "All outbound wire bytes framed cleanly");
+      end Pump_All;
+
+      Saw : Event_Kind;
+   begin
+      Initialize (Cli, Client);
+      Initialize (Srv, Server);
+
+      --  1. Handshake: Client sends 24-byte preface + SETTINGS
+      Drain_Outbound (Cli, Wire, Wire_Len);
+      Consume_Client_Preface (Srv, Wire (0 .. Wire_Len - 1), Consumed, Stat);
+      Assert (Is_OK (Stat) and then Consumed = Client_Preface_Length,
+              "Server consumed 24-octet client connection preface");
+
+      declare
+         Pos : Natural := Consumed;
+         Hdr : Frame_Header;
+         Len : Natural;
+      begin
+         while Pos + Frame_Header_Size <= Wire_Len loop
+            Hdr := Decode_Header (Wire (Pos .. Pos + Frame_Header_Size - 1));
+            Pos := Pos + Frame_Header_Size;
+            Len := Natural (Hdr.Length);
+            Process_Frame (Srv, Hdr, Wire (Pos .. Pos + Len - 1), Evt);
+            Pos := Pos + Len;
+         end loop;
+         Assert (Srv.State = Open,
+                 "Server reached Open after client SETTINGS");
+      end;
+
+      Pump_All (Srv, Cli, 0, Saw);
+      Assert (Cli.State = Open, "Client reached Open after server SETTINGS");
+      Pump_All (Cli, Srv, 0, Saw);
+      Assert (Saw = Event_Settings_Ack, "Server received client SETTINGS ACK");
+
+      --  2. GET request + 100 Continue + 200 OK with Content-Length + DATA
+      Req.Count := 4;
+      Req.Items (1) := Make_Field_From_String (":method", "GET");
+      Req.Items (2) := Make_Field_From_String (":scheme", "https");
+      Req.Items (3) := Make_Field_From_String (":authority", "example.org");
+      Req.Items (4) := Make_Field_From_String (":path", "/hello");
+      Queue_Request_Headers (Cli, 1, Req, True, True, Stat);
+      Assert (Is_OK (Stat), "Client queued GET on stream 1");
+      Pump_All (Cli, Srv, 0, Saw);
+      Assert (Saw = Event_Headers_Received and then Last_Evt.Stream = 1
+              and then Last_Evt.End_Stream,
+              "Server decoded GET on stream 1");
+
+      --  Interim 100 Continue
+      Rsp.Count := 1;
+      Rsp.Items (1) := Make_Field_From_String (":status", "100");
+      Queue_Response_Headers (Srv, 1, Rsp, False, True, Stat);
+      Assert (Is_OK (Stat), "Server queued 100 Continue");
+      Pump_All (Srv, Cli, 0, Saw);
+      Assert (Saw = Event_Headers_Received and then not Last_Evt.End_Stream,
+              "Client received 100 Continue");
+
+      --  Final 200 OK + DATA (5 bytes)
+      Rsp.Count := 2;
+      Rsp.Items (1) := Make_Field_From_String (":status", "200");
+      Rsp.Items (2) := Make_Field_From_String ("content-length", "5");
+      Queue_Response_Headers (Srv, 1, Rsp, False, True, Stat);
+      Assert (Is_OK (Stat), "Server queued 200 OK");
+      Queue_Data (Srv, 1, Body_Data, True, Stat);
+      Assert (Is_OK (Stat), "Server queued 5-byte DATA with END_STREAM");
+      Pump_All (Srv, Cli, 0, Saw);
+      Assert (Saw = Event_Data_Received and then Last_Evt.End_Stream
+              and then Last_Evt.Data_Length = 5
+              and then Lookup_State (Cli.Streams, 1) = Closed,
+              "Client received 200 + 5-byte body and closed stream 1");
+
+      --  3. PING -> automatic PING ACK
+      Queue_Ping (Cli, [1, 2, 3, 4, 5, 6, 7, 8], False, Stat);
+      Assert (Is_OK (Stat), "Client queued PING");
+      Pump_All (Cli, Srv, 0, Saw);
+      Assert (Saw = Event_Ping_Received, "Server received PING");
+      Pump_All (Srv, Cli, 0, Saw);
+      Assert (Saw = Event_Ping_Ack
+              and then Last_Evt.Ping_Payload = [1, 2, 3, 4, 5, 6, 7, 8],
+              "Client received matching PING ACK");
+
+      --  4. Server Push (PUSH_PROMISE on stream 3 -> stream 2 -> response)
+      Queue_Request_Headers (Cli, 3, Req, True, True, Stat);
+      Assert (Is_OK (Stat), "Client opened stream 3");
+      Pump_All (Cli, Srv, 0, Saw);
+      Assert (Saw = Event_Headers_Received, "Server received stream 3");
+
+      Push_Req.Count := 4;
+      Push_Req.Items (1) := Make_Field_From_String (":method", "GET");
+      Push_Req.Items (2) := Make_Field_From_String (":scheme", "https");
+      Push_Req.Items (3) :=
+        Make_Field_From_String (":authority", "example.org");
+      Push_Req.Items (4) := Make_Field_From_String (":path", "/style.css");
+      Queue_Push_Promise (Srv, 3, 2, Push_Req, True, Stat);
+      Assert (Is_OK (Stat), "Server queued PUSH_PROMISE for stream 2");
+      Pump_All (Srv, Cli, 0, Saw);
+      Assert (Saw = Event_Push_Promise_Received
+              and then Last_Evt.Promised_Stream = 2
+              and then Lookup_State (Cli.Streams, 2) = Reserved_Remote,
+              "Client reserved promised stream 2");
+
+      --  5. Unknown extension frame cleanly ignored outside field block
+      Process_Frame
+        (Srv, (Length => 0, Frame_Type => 16#FE#, Flags => 0, Stream => 0),
+         Body_Data (0 .. -1), Evt);
+      Assert (Evt.Kind = Event_None and then Srv.State = Open,
+              "Unknown extension frame ignored outside field block");
+
+      --  6. Interleaving a frame mid-CONTINUATION triggers PROTOCOL_ERROR
+      Process_Frame
+        (Srv, (Length => 0, Frame_Type => Frame_Headers, Flags => 0,
+               Stream => 5),
+         Body_Data (0 .. -1), Evt);
+      Assert (Evt.Kind = Event_None and then Srv.Expecting_Continuation,
+              "Server awaiting CONTINUATION on stream 5");
+      Process_Frame
+        (Srv, (Length => 0, Frame_Type => 16#FE#, Flags => 0, Stream => 5),
+         Body_Data (0 .. -1), Evt);
+      Assert (Evt.Kind = Event_Connection_Error
+              and then Evt.Error = Err_Protocol_Error
+              and then Srv.State = Closed,
+              "Unknown frame mid-CONTINUATION -> conn PROTOCOL_ERROR");
+   end Test_Connection_End_To_End;
+
 begin
    Test_Types;
    Test_Frames;
@@ -727,5 +950,7 @@ begin
    Test_Streams;
    Test_HPACK;
    Test_Fields;
+   Test_TLS;
+   Test_Connection_End_To_End;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;

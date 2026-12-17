@@ -320,3 +320,78 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 21 — `HTTP2.TLS` & `HTTP2.Connection`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-tls.ads:10:04`: `warning: use clause for type "Interfaces.Unsigned_16" has no effect [-gnatwu]`
+  - `http2-tls.adb:81:80`: `(style) this line is too long: 80 [-gnatyM]`
+  - `http2-connection.ads:110:80`: `(style) this line is too long: 80 [-gnatyM]`
+  - `http2-connection.adb:125:80`: `(style) this line is too long: 84 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Unused `use type Interfaces.Unsigned_16;` in `http2-tls.ads` and three lines >= 80 characters.
+- **Fix / Diff Summary:** Removed unused `with Interfaces; use type Interfaces.Unsigned_16;` in `http2-tls.ads` and wrapped the three lines to <= 79 characters.
+- **Outcome:** Re-running gates.
+
+### Iteration 22 — `HTTP2.Streams` & `HTTP2.Connection`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - 51 `medium: precondition/postcondition might fail` across `HTTP2.Connection` (`Conn.Streams.Role = Conn.Role`, `Table_Valid (Conn.Streams)`, `T.Entries (Slot).In_Use`, `Conn.Role = Role`).
+  - 12 `warning: "..." is set by ... but not used after the call` in `http2-connection.adb` (`Initialize`, `Handle_Data_Frame`, `Complete_Field_Block`, `Handle_Headers_Frame`, `Handle_Push_Promise_Frame`, `Queue_Push_Promise`), treated as errors by `--warnings=error`.
+- **Counterexample (if any):** Provers reached 5s timeout (1641/1692 checks proved).
+- **Diagnosis:**
+  1. `HTTP2.Streams.Open_New_Stream`, `Set_Stream_State`, and `Adjust_All_Send_Windows` omitted `T.Role = T'Old.Role` in their postconditions, causing callers in `HTTP2.Connection` to lose `Conn.Streams.Role = Conn.Role`.
+  2. `Append_Outbound_Bytes`, `Append_Outbound_Frame`, `Append_Field_Fragment`, and `Emit_Header_Block_Frames` accepted the full `Conn : in out Connection` record instead of only the `Out_Buf`/`Out_Len` or `Field_Block_Buf`/`Field_Block_Len` fields they mutate, erasing frame knowledge of `Conn.Role`, `Conn.Streams`, and `Slot` in callers (`Initialize`, `Emit_Stream_Error`, `Queue_Data`, etc.).
+  3. Several `out` parameters (`OK` in `Initialize`, `Next_State`/`Next_Target`, `Req_Info`, `Slot`, `Pad`, `Has_Prio`, `Prio`) were either unused or could be directly wired (`Next_Target`, `Next_State`, `Req_Info.Is_Head`, `OK` assertions).
+- **Fix / Diff Summary:**
+  1. Added `and then T.Role = T'Old.Role` to `Open_New_Stream`, `Set_Stream_State`, and `Adjust_All_Send_Windows` in `http2-streams.ads`.
+  2. Narrowed `Append_Outbound_Bytes`, `Append_Outbound_Frame`, `Append_Field_Fragment`, and `Emit_Header_Block_Frames` parameters in `http2-connection.adb` to only the buffers/lengths they mutate, added exact `OK` postconditions, and added `Conn.Role = Conn'Old.Role` to `Emit_Connection_Error` and `Emit_Stream_Error`.
+  3. Wired `Next_State` / `Next_Target` / `Slot` / `Req_Info.Is_Head` / `pragma Assert (OK)` and marked unused decoded fields (`Pad`, `Has_Prio`, `Prio`) with `pragma Unreferenced`.
+- **Outcome:** Re-running gates (1641/1692 checks proved prior to edit, 51 remaining).
+
+### Iteration 23 — `HTTP2.Connection`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-connection.adb:596, 1060, 1120`: `warning: aspect Unreferenced specified for "Pad" / "Has_Prio" / "Prio"` (under `-gnatwae`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** GNAT `-gnatwae` warns when `pragma Unreferenced` is applied to `out` parameters that are assigned by a callee (`Decode_Data_Payload`, `Decode_Headers_Payload`, `Decode_Push_Promise_Payload`).
+- **Fix / Diff Summary:** Removed `pragma Unreferenced` and exposed `Pad_Length`, `Has_Priority`, and `Priority` on `Inbound_Event` in `http2-connection.ads` and `http2-connection.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 24 — `HTTP2.Connection` & `Test_HTTP2`
+- **Gate:** `gnatprove` & `test`
+- **Check / Message:**
+  - 28 `medium: precondition/postcondition might fail` in `HTTP2.Connection` (all warnings resolved; 1694/1722 checks proved):
+    - `Table_Valid (Conn.Streams)` after direct mutations to `Conn.Streams.Entries (Slot).Send_Window` / `Recv_Window` / `Recv_Phase` / `Send_Phase` / `Received_Data_Bytes` / `Expected_Content_Len` / `Expects_No_Body` / `Is_Connect_Tunnel`.
+    - `Payload'Length = Ping_Payload_Size`, `Payload'Length = Window_Update_Payload_Size`, and `Header.Stream /= Connection_Stream_ID` in `Process_Frame` after `Validate_Frame_Header`.
+    - `Initial_State in Open | Half_Closed_Local | Half_Closed_Remote | Reserved_Local | Reserved_Remote` after `Transition_On_Send` in `Queue_Request_Headers`.
+  - `test_http2.adb:736`: `error: "ALPN_H2" is not visible (multiple use clauses cause hiding between http2-tls.ads:21 and http2-types.ads:53)`
+  - `test_http2.adb:847:80`: `(style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** Provers reached 5s timeout (1694/1722 checks proved, 28 remaining).
+- **Diagnosis:**
+  1. Mutating fields of `Conn.Streams.Entries (Slot)` directly in `HTTP2.Connection` invalidates the prover's knowledge of `Table_Valid (Conn.Streams)` because `Count_Active_For` inspects all 128 array slots. Encapsulating slot metadata/window mutations inside `HTTP2.Streams` procedures (which run `Lemma_Same_Shape_Same_Count`) preserves `Table_Valid` automatically.
+  2. `Validate_Frame_Header` lacked a `Post` tying `Is_OK` to per-type length and stream-ID guarantees (`Ping_Payload_Size`, `Window_Update_Payload_Size`, non-zero stream for `CONTINUATION`).
+  3. `Transition_On_Send` and `Transition_On_Recv` lacked a `Post` guaranteeing `Next in Open | Half_Closed_Local | Half_Closed_Remote` when opening from `Idle` via `HEADERS`.
+  4. `ALPN_H2` existed in both `HTTP2.Types` and `HTTP2.TLS`.
+- **Fix / Diff Summary:** Handing back to plan mode (second `gnatprove` attempt on Milestone 8) to approve encapsulating `Stream_Table` slot mutators in `HTTP2.Streams`, adding `Validate_Frame_Header` / `Transition_On_*` postconditions, and fixing `test_http2.adb`.
+- **Outcome:** 1694/1722 checks proved, 28 remaining.
+
+### Iteration 25 — `HTTP2.Connection.Queue_Request_Headers`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-connection.adb:1429:07`: `medium: precondition might fail, cannot prove Initial_State in Open | Half_Closed_Local | Half_Closed_Remote | Reserved_Local | Reserved_Remote` when calling `Open_New_Stream` in `Queue_Request_Headers`.
+- **Counterexample (if any):** Provers reached 5s timeout (1773/1774 checks proved, 1 remaining).
+- **Diagnosis:** `Queue_Request_Headers` called `Transition_On_Send (Cur_State, ...)` and then `Open_New_Stream` without guarding `Cur_State = Idle`, so `Transition_On_Send`'s `Current = Idle` postcondition did not apply when `Cur_State` was not `Idle`.
+- **Fix / Diff Summary:** Added `if Cur_State /= Idle then Status := Make_Connection_Error (Err_Protocol_Error); return; end if;` before `Transition_On_Send` in `Queue_Request_Headers` (`http2-connection.adb`).
+- **Outcome:** Re-running gates (1773/1774 checks proved prior to edit, 1 remaining).
+
+### Milestone 8 — `HTTP2.TLS` & `HTTP2.Connection` (PASS)
+- **Fix Applied:**
+  1. Added full `Is_OK` postconditions to `Validate_Frame_Header` (`http2-frames.ads`).
+  2. Added `Current = Idle` opening-state postconditions to `Transition_On_Recv`/`Transition_On_Send` and encapsulated `Stream_Table` slot mutators with `Lemma_Same_Shape_Same_Count` in `HTTP2.Streams`.
+  3. Added `Cur_State = Idle` guard to `Queue_Request_Headers` and `Natural (Header.Length) = Payload'Length` precondition to `Handle_Continuation_Frame` (`http2-connection.adb`).
+  4. Qualified `HTTP2.TLS.ALPN_H2` in `tests/src/test_http2.adb`.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (1774/1774 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams`, `Test_HPACK`, `Test_Fields`, `Test_TLS`, `Test_Connection_End_To_End` covering full Client/Server loopback, handshake, 100 Continue + 200 OK + Content-Length DATA, PING/ACK, Server Push, unknown extension frames, and mid-CONTINUATION attack rejection)
+
+---

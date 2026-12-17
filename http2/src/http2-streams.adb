@@ -597,4 +597,138 @@ is
       Status := Status_OK;
    end Adjust_All_Send_Windows;
 
+   procedure Apply_Slot_Send_Window_Update
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      Increment : Window_Increment;
+      Status    : out Protocol_Status)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      Apply_Stream_Window_Update
+        (T.Entries (Slot).ID, T.Entries (Slot).Send_Window, Increment,
+         Status);
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Apply_Slot_Send_Window_Update;
+
+   procedure Apply_Slot_Recv_Window_Update
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      Increment : Window_Increment;
+      Status    : out Protocol_Status)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      Apply_Stream_Window_Update
+        (T.Entries (Slot).ID, T.Entries (Slot).Recv_Window, Increment,
+         Status);
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Apply_Slot_Recv_Window_Update;
+
+   procedure Consume_Slot_Recv_Window
+     (T           : in out Stream_Table;
+      Slot        : Stream_Slot_Index;
+      Payload_Len : UInt24;
+      Status      : out Protocol_Status)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      Consume_Recv_Stream_Window
+        (T.Entries (Slot).ID, T.Entries (Slot).Recv_Window, Payload_Len,
+         Status);
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Consume_Slot_Recv_Window;
+
+   procedure Consume_Slot_Send_Windows
+     (T           : in out Stream_Table;
+      Slot        : Stream_Slot_Index;
+      Conn_Win    : in out Connection_Window;
+      Payload_Len : UInt24;
+      Status      : out Protocol_Status)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      Consume_Send_Windows
+        (Conn_Win, T.Entries (Slot).Send_Window, Payload_Len, Status);
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Consume_Slot_Send_Windows;
+
+   procedure Set_Slot_Recv_Data_Progress
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      New_Bytes : UInt32;
+      New_Phase : Message_Phase)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      T.Entries (Slot).Received_Data_Bytes := New_Bytes;
+      T.Entries (Slot).Recv_Phase          := New_Phase;
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Set_Slot_Recv_Data_Progress;
+
+   procedure Set_Slot_Recv_Headers_Info
+     (T               : in out Stream_Table;
+      Slot            : Stream_Slot_Index;
+      Is_Connect      : Boolean;
+      Expects_No_Body : Boolean;
+      Has_CL          : Boolean;
+      Expected_CL     : UInt32;
+      New_Phase       : Message_Phase)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      T.Entries (Slot).Is_Connect_Tunnel        := Is_Connect;
+      T.Entries (Slot).Expects_No_Body          := Expects_No_Body;
+      T.Entries (Slot).Has_Expected_Content_Len := Has_CL;
+      T.Entries (Slot).Expected_Content_Len     := Expected_CL;
+      T.Entries (Slot).Recv_Phase               := New_Phase;
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Set_Slot_Recv_Headers_Info;
+
+   procedure Set_Slot_Send_Headers_Info
+     (T               : in out Stream_Table;
+      Slot            : Stream_Slot_Index;
+      Is_Connect      : Boolean;
+      Expects_No_Body : Boolean;
+      New_Phase       : Message_Phase)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      T.Entries (Slot).Is_Connect_Tunnel := Is_Connect;
+      T.Entries (Slot).Expects_No_Body   := Expects_No_Body;
+      T.Entries (Slot).Send_Phase        := New_Phase;
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Set_Slot_Send_Headers_Info;
+
+   procedure Set_Slot_Send_Phase
+     (T         : in out Stream_Table;
+      Slot      : Stream_Slot_Index;
+      New_Phase : Message_Phase)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      T.Entries (Slot).Send_Phase := New_Phase;
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Set_Slot_Send_Phase;
+
+   procedure Set_Slot_Expects_No_Body
+     (T     : in out Stream_Table;
+      Slot  : Stream_Slot_Index;
+      Value : Boolean)
+   is
+      T_Before : constant Stream_Table := T with Ghost;
+   begin
+      T.Entries (Slot).Expects_No_Body := Value;
+      Lemma_Same_Shape_Same_Count (T_Before, T, True);
+      Lemma_Same_Shape_Same_Count (T_Before, T, False);
+   end Set_Slot_Expects_No_Body;
+
 end HTTP2.Streams;
