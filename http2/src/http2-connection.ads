@@ -111,6 +111,16 @@ is
       Role : Endpoint_Role)
      with Post => Connection_Valid (Conn) and then Conn.Role = Role;
 
+   procedure Initialize_With_Settings
+     (Conn    : out Connection;
+      Role    : Endpoint_Role;
+      Entries : Setting_Entry_Array;
+      Status  : out Protocol_Status)
+     with Pre  => Entries'Length <=
+                    (Max_Outbound_Buffer_Size - Client_Preface_Length
+                     - Frame_Header_Size) / Setting_Entry_Size,
+          Post => Connection_Valid (Conn) and then Conn.Role = Role;
+
    --  RFC 9113 Section 3.4: Server-side client connection preface check.
    procedure Consume_Client_Preface
      (Conn     : in out Connection;
@@ -119,7 +129,8 @@ is
       Status   : out Protocol_Status)
      with Pre  => Connection_Valid (Conn)
                   and then Input'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    --  Process one decoded HTTP/2 frame header + payload slice.
    procedure Process_Frame
@@ -130,7 +141,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Payload'Length <= Natural (Max_Max_Frame_Size)
                   and then Natural (Header.Length) = Payload'Length,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    --  Outbound frame queuing helpers.
    procedure Queue_Request_Headers
@@ -141,7 +153,8 @@ is
       Use_Huffman : Boolean;
       Status      : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Response_Headers
      (Conn        : in out Connection;
@@ -151,7 +164,8 @@ is
       Use_Huffman : Boolean;
       Status      : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Data
      (Conn       : in out Connection;
@@ -161,7 +175,8 @@ is
       Status     : out Protocol_Status)
      with Pre  => Connection_Valid (Conn)
                   and then Data'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Settings
      (Conn    : in out Connection;
@@ -170,7 +185,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Entries'Length <=
                     Natural (Max_Max_Frame_Size) / Setting_Entry_Size,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Push_Promise
      (Conn            : in out Connection;
@@ -180,7 +196,8 @@ is
       Use_Huffman     : Boolean;
       Status          : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Ping
      (Conn   : in out Connection;
@@ -188,7 +205,8 @@ is
       Ack    : Boolean;
       Status : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_Window_Update
      (Conn      : in out Connection;
@@ -196,7 +214,8 @@ is
       Increment : Window_Increment;
       Status    : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_RST_Stream
      (Conn   : in out Connection;
@@ -204,7 +223,8 @@ is
       Error  : Error_Code;
       Status : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Queue_GoAway
      (Conn        : in out Connection;
@@ -212,7 +232,8 @@ is
       Error       : Error_Code;
       Status      : out Protocol_Status)
      with Pre  => Connection_Valid (Conn),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Drain_Outbound
      (Conn    : in out Connection;
@@ -221,6 +242,7 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Output'Length >= Max_Outbound_Buffer_Size,
           Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old
                   and then Out_Len <= Output'Length
                   and then Conn.Out_Len = 0;
 

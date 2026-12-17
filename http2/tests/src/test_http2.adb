@@ -940,6 +940,30 @@ procedure Test_HTTP2 is
               and then Evt.Error = Err_Protocol_Error
               and then Srv.State = Closed,
               "Unknown frame mid-CONTINUATION -> conn PROTOCOL_ERROR");
+
+      --  7. Initialize_With_Settings emits a single SETTINGS frame
+      declare
+         Custom_Srv : Connection;
+         Custom_Cli : Connection;
+         Entries    : constant Setting_Entry_Array (1 .. 1) :=
+           [(ID => Settings_Max_Concurrent_Streams, Value => 100)];
+         Hdr        : Frame_Header;
+      begin
+         Initialize_With_Settings (Custom_Srv, Server, Entries, Stat);
+         Assert (Is_OK (Stat) and then Custom_Srv.Out_Len = 15,
+                 "Initialize_With_Settings emits 9+6 byte SETTINGS frame");
+         Drain_Outbound (Custom_Srv, Wire, Wire_Len);
+         Hdr := Decode_Header (Wire (0 .. Frame_Header_Size - 1));
+         Assert (Hdr.Frame_Type = Frame_Settings and then Hdr.Length = 6,
+                 "Initial frame is 6-byte SETTINGS");
+         Initialize (Custom_Cli, Client);
+         Process_Frame (Custom_Cli, Hdr, Wire (9 .. 14), Evt);
+         Assert (Evt.Kind = Event_Settings_Received
+                 and then Custom_Cli.Peer_Settings.Has_Max_Concurrent_Streams
+                 and then Custom_Cli.Peer_Settings.Max_Concurrent_Streams
+                          = 100,
+                 "Client decoded server MAX_CONCURRENT_STREAMS=100");
+      end;
    end Test_Connection_End_To_End;
 
 begin

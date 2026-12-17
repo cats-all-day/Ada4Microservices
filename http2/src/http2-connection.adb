@@ -125,7 +125,7 @@ is
       Event : out Inbound_Event)
      with Pre  => Connection_Valid (Conn),
           Post => Connection_Valid (Conn)
-                  and then Conn.Role = Conn'Old.Role
+                  and then Conn.Role = Conn.Role'Old
                   and then Conn.State = Closed;
 
    procedure Emit_Connection_Error
@@ -171,7 +171,7 @@ is
                   and then (if Has_Slot then
                               Conn.Streams.Entries (Slot).In_Use),
           Post => Connection_Valid (Conn)
-                  and then Conn.Role = Conn'Old.Role;
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Emit_Stream_Error
      (Conn      : in out Connection;
@@ -201,13 +201,24 @@ is
       Event.Status := Make_Stream_Error (Stream, Code);
    end Emit_Stream_Error;
 
-   procedure Initialize
+   procedure Init_Base
+     (Conn : out Connection;
+      Role : Endpoint_Role)
+     with Post => Connection_Valid (Conn)
+                  and then Conn.Role = Role
+                  and then Conn.Pending_Local_Settings.Count = 0
+                  and then
+                    (if Role = Client then
+                       Conn.Out_Len = Client_Preface_Length
+                     else
+                       Conn.Out_Len = 0);
+
+   procedure Init_Base
      (Conn : out Connection;
       Role : Endpoint_Role)
    is
-      Empty_Payload : constant Octet_Array (1 .. 0) := [others => 0];
-      OK            : Boolean;
-      Loc_Settings  : constant Settings_State := Default_Settings (Role);
+      OK           : Boolean;
+      Loc_Settings : constant Settings_State := Default_Settings (Role);
    begin
       Conn :=
         (Role                         => Role,
@@ -245,7 +256,17 @@ is
            (Conn.Out_Buf, Conn.Out_Len, Client_Connection_Preface, OK);
          pragma Assert (OK);
       end if;
+   end Init_Base;
 
+   procedure Initialize
+     (Conn : out Connection;
+      Role : Endpoint_Role)
+   is
+      Empty_Payload : constant Octet_Array (1 .. 0) := [others => 0];
+      OK            : Boolean;
+      Loc_Settings  : constant Settings_State := Default_Settings (Role);
+   begin
+      Init_Base (Conn, Role);
       Enqueue_Pending (Conn.Pending_Local_Settings, Loc_Settings, OK);
       pragma Assert (OK);
       Append_Outbound_Frame
@@ -253,6 +274,46 @@ is
          Connection_Stream_ID, Empty_Payload, OK);
       pragma Assert (OK);
    end Initialize;
+
+   procedure Initialize_With_Settings
+     (Conn    : out Connection;
+      Role    : Endpoint_Role;
+      Entries : Setting_Entry_Array;
+      Status  : out Protocol_Status)
+   is
+      Payload      : Octet_Array (1 .. Max_Outbound_Buffer_Size);
+      Pay_Len      : Natural;
+      Loc_Settings : Settings_State := Default_Settings (Role);
+      Stat         : Protocol_Status;
+      OK           : Boolean;
+   begin
+      Init_Base (Conn, Role);
+
+      for I in Entries'Range loop
+         Apply_Setting (Loc_Settings, Role, Entries (I), Stat);
+         if not Is_OK (Stat) then
+            Status := Stat;
+            return;
+         end if;
+      end loop;
+
+      Encode_Settings_Payload (Entries, Payload, Pay_Len);
+      Enqueue_Pending (Conn.Pending_Local_Settings, Loc_Settings, OK);
+      if not OK then
+         Status := Make_Connection_Error (Err_Internal_Error);
+         return;
+      end if;
+
+      Append_Outbound_Frame
+        (Conn.Out_Buf, Conn.Out_Len, Frame_Settings, Flag_None,
+         Connection_Stream_ID, Payload (1 .. Pay_Len), OK);
+      if not OK then
+         Status := Make_Connection_Error (Err_Internal_Error);
+         return;
+      end if;
+
+      Status := Status_OK;
+   end Initialize_With_Settings;
 
    procedure Consume_Client_Preface
      (Conn     : in out Connection;
@@ -292,7 +353,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Payload'Length <= Natural (Max_Max_Frame_Size)
                   and then Natural (Header.Length) = Payload'Length,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Settings_Frame
      (Conn    : in out Connection;
@@ -384,7 +446,8 @@ is
       Event   : out Inbound_Event)
      with Pre  => Connection_Valid (Conn)
                   and then Payload'Length = Ping_Payload_Size,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Ping_Frame
      (Conn    : in out Connection;
@@ -419,7 +482,8 @@ is
       Event   : out Inbound_Event)
      with Pre  => Connection_Valid (Conn)
                   and then Payload'Length = Window_Update_Payload_Size,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Window_Update_Frame
      (Conn    : in out Connection;
@@ -487,7 +551,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Header.Stream /= Connection_Stream_ID
                   and then Payload'Length = RST_Stream_Payload_Size,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_RST_Stream_Frame
      (Conn    : in out Connection;
@@ -524,7 +589,8 @@ is
       Event   : out Inbound_Event)
      with Pre  => Connection_Valid (Conn)
                   and then Payload'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_GoAway_Frame
      (Conn    : in out Connection;
@@ -563,7 +629,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Header.Stream /= Connection_Stream_ID
                   and then Payload'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Data_Frame
      (Conn    : in out Connection;
@@ -735,7 +802,8 @@ is
       Event : out Inbound_Event)
      with Pre  => Connection_Valid (Conn)
                   and then Conn.Continuation_Stream /= Connection_Stream_ID,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Complete_Field_Block
      (Conn  : in out Connection;
@@ -1050,7 +1118,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Header.Stream /= Connection_Stream_ID
                   and then Payload'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Headers_Frame
      (Conn    : in out Connection;
@@ -1111,7 +1180,8 @@ is
      with Pre  => Connection_Valid (Conn)
                   and then Header.Stream /= Connection_Stream_ID
                   and then Payload'Length <= Natural (Max_Max_Frame_Size),
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Push_Promise_Frame
      (Conn    : in out Connection;
@@ -1174,7 +1244,8 @@ is
                   and then Header.Stream /= Connection_Stream_ID
                   and then Payload'Length <= Natural (Max_Max_Frame_Size)
                   and then Natural (Header.Length) = Payload'Length,
-          Post => Connection_Valid (Conn);
+          Post => Connection_Valid (Conn)
+                  and then Conn.Role = Conn.Role'Old;
 
    procedure Handle_Continuation_Frame
      (Conn    : in out Connection;
@@ -1622,7 +1693,6 @@ is
       Entries : Setting_Entry_Array;
       Status  : out Protocol_Status)
    is
-      Payload   : Octet_Array (1 .. Natural (Max_Max_Frame_Size));
       Pay_Len   : Natural;
       New_Snap  : Settings_State := Conn.Local_Settings;
       Stat      : Protocol_Status;
@@ -1634,7 +1704,13 @@ is
          return;
       end if;
 
-      Encode_Settings_Payload (Entries, Payload, Pay_Len);
+      if Entries'Length >
+        (Max_Outbound_Buffer_Size - Frame_Header_Size) / Setting_Entry_Size
+      then
+         Status := Make_Connection_Error (Err_Internal_Error);
+         return;
+      end if;
+
       for I in Entries'Range loop
          Apply_Setting (New_Snap, Conn.Role, Entries (I), Stat);
          if not Is_OK (Stat) then
@@ -1649,9 +1725,14 @@ is
          return;
       end if;
 
-      Append_Outbound_Frame
-        (Conn.Out_Buf, Conn.Out_Len, Frame_Settings, Flag_None,
-         Connection_Stream_ID, Payload (1 .. Pay_Len), Frame_OK);
+      declare
+         Payload : Octet_Array (1 .. Max_Outbound_Buffer_Size);
+      begin
+         Encode_Settings_Payload (Entries, Payload, Pay_Len);
+         Append_Outbound_Frame
+           (Conn.Out_Buf, Conn.Out_Len, Frame_Settings, Flag_None,
+            Connection_Stream_ID, Payload (1 .. Pay_Len), Frame_OK);
+      end;
       if not Frame_OK then
          Status := Make_Connection_Error (Err_Internal_Error);
          return;

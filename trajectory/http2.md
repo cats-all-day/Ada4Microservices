@@ -395,3 +395,11 @@ is recorded here before modifying code.
 - **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams`, `Test_HPACK`, `Test_Fields`, `Test_TLS`, `Test_Connection_End_To_End` covering full Client/Server loopback, handshake, 100 Continue + 200 OK + Content-Length DATA, PING/ACK, Server Push, unknown extension frames, and mid-CONTINUATION attack rejection)
 
 ---
+
+### Milestone 9 — `HTTP2.Connection.Initialize_With_Settings` & `Conn.Role` Preservation
+- **Change:** Added `Initialize_With_Settings` (sharing `Init_Base` with `Initialize`) so servers can advertise initial settings (e.g., `SETTINGS_MAX_CONCURRENT_STREAMS`) in a single startup `SETTINGS` frame, plus `Conn.Role = Conn'Old.Role` postconditions on `HTTP2.Connection` mutators.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1788/1788 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr test`):** PASS (`Test_Connection_End_To_End` case 7 verified single 9+6 byte `SETTINGS` frame)
+- **Follow-up (stack optimization under `-gnata`):** Replaced `Conn'Old.Role` with `Conn.Role'Old` in `http2-connection.ads` and `.adb` so runtime assertion checks snapshot only the 1-byte `Endpoint_Role` instead of the full `Connection` record.
+- **Follow-up (`Queue_Settings` stack frame):** Guarded `Entries'Length > (Max_Outbound_Buffer_Size - Frame_Header_Size) / Setting_Entry_Size` before declaring a 32 KB `Payload` buffer in `Queue_Settings` (`http2-connection.adb`), eliminating the 16.7 MB `Max_Max_Frame_Size` stack allocation that triggered `STORAGE_ERROR` on 8 MB stacks.
