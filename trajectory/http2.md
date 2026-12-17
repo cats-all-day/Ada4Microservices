@@ -117,3 +117,20 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 9 — `HTTP2.Settings`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-settings.ads:44..87` & `http2-settings.adb:98`: `error: operator for type "Interfaces.Unsigned_16" is not directly visible`
+  - `http2-settings.ads:50:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Setting_ID` (`Interfaces.Unsigned_16`) equality requires `use type Interfaces.Unsigned_16;`, and line 50 reached 80 characters.
+- **Fix / Diff Summary:** Added `use type Interfaces.Unsigned_16;` and wrapped line 50 in `http2-settings.ads`.
+- **Outcome:** Re-running gates.
+
+### Milestone 3 — `HTTP2.Settings` (PASS)
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (566/566 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings` covering all 6 setting rules, server `ENABLE_PUSH=1` rejection, unknown settings ignored, ordered application & min table size tracking, FIFO ACK queue & unexpected ACK rejection)
+
+---
+

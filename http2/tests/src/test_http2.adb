@@ -2,6 +2,7 @@ with Ada.Text_IO;
 with Interfaces;
 with HTTP2.Types;
 with HTTP2.Frames;
+with HTTP2.Settings;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -9,10 +10,12 @@ procedure Test_HTTP2 is
    use type Interfaces.Unsigned_32;
    use HTTP2.Types;
    use HTTP2.Frames;
+   use HTTP2.Settings;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
    procedure Test_Frames;
+   procedure Test_Settings;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -241,8 +244,89 @@ procedure Test_HTTP2 is
               "Zero WINDOW_UPDATE on stream 7 -> stream PROTOCOL_ERROR");
    end Test_Frames;
 
+   procedure Test_Settings is
+      S         : Settings_State := Default_Settings (Client);
+      S_Srv     : constant Settings_State := Default_Settings (Server);
+      Stat      : Protocol_Status;
+      Payload   : Octet_Array (0 .. 35) := [others => 0];
+      Out_Len   : Natural;
+      Apply_Res : Settings_Apply_Result;
+      Queue     : Settings_Sync_Queue;
+      Acked     : Settings_State;
+      OK        : Boolean;
+   begin
+      Assert (S.Enable_Push and then not S_Srv.Enable_Push,
+              "Default Enable_Push differs for Client vs Server");
+
+      --  Individual validation rules (RFC 9113 Section 6.5.2)
+      Apply_Setting (S, Server, (Settings_Enable_Push, 1), Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "Server sending ENABLE_PUSH=1 -> PROTOCOL_ERROR");
+      Apply_Setting (S, Client, (Settings_Enable_Push, 2), Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "ENABLE_PUSH=2 -> PROTOCOL_ERROR");
+      Apply_Setting (S, Client, (Settings_Enable_Push, 0), Stat);
+      Assert (Is_OK (Stat) and then not S.Enable_Push,
+              "Client ENABLE_PUSH=0 accepted");
+
+      Apply_Setting
+        (S, Server, (Settings_Initial_Window_Size, 16#80000000#), Stat);
+      Assert (Stat = Make_Connection_Error (Err_Flow_Control_Error),
+              "INITIAL_WINDOW_SIZE > 2^31-1 -> FLOW_CONTROL_ERROR");
+
+      Apply_Setting (S, Server, (Settings_Max_Frame_Size, 16_383), Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "MAX_FRAME_SIZE < 16384 -> PROTOCOL_ERROR");
+      Apply_Setting (S, Server, (Settings_Max_Frame_Size, 16_777_216), Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "MAX_FRAME_SIZE > 2^24-1 -> PROTOCOL_ERROR");
+
+      --  Unknown setting ID ignored cleanly
+      Apply_Setting (S, Server, (16#00FF#, 12_345), Stat);
+      Assert (Is_OK (Stat), "Unknown setting ID ignored");
+
+      --  Ordered application in payload & tracking min header table size
+      Encode_Settings_Payload
+        ([(Settings_Header_Table_Size, 1_024),
+          (Settings_Header_Table_Size, 2_048),
+          (Settings_Max_Concurrent_Streams, 100),
+          (Settings_Initial_Window_Size, 32_768),
+          (Settings_Max_Frame_Size, 32_768),
+          (Settings_Max_Header_List_Size, 8_192)],
+         Payload, Out_Len);
+      Assert (Out_Len = 36, "Encoded 6 settings entries");
+      S := Default_Settings (Client);
+      Apply_Settings_Payload
+        (S, Server, Payload (0 .. Out_Len - 1), Apply_Res);
+      Assert (Is_OK (Apply_Res.Status)
+              and then S.Header_Table_Size = 2_048
+              and then Apply_Res.Header_Table_Size_Changed
+              and then Apply_Res.Min_Header_Table_Size_Seen = 1_024
+              and then Apply_Res.Initial_Window_Changed
+              and then Apply_Res.Old_Initial_Window = 65_535
+              and then Apply_Res.New_Initial_Window = 32_768
+              and then S.Max_Concurrent_Streams = 100
+              and then S.Max_Frame_Size_Val = 32_768
+              and then S.Max_Header_List_Size = 8_192,
+              "Ordered settings payload applied");
+
+      --  Settings ACK sync queue FIFO + unexpected ACK check
+      Acknowledge_Oldest (Queue, Acked, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "Unexpected SETTINGS ACK rejected");
+      Enqueue_Pending (Queue, S, OK);
+      Assert (OK and then Pending_Count (Queue) = 1, "Enqueued snapshot 1");
+      Enqueue_Pending (Queue, Default_Settings (Client), OK);
+      Assert (OK and then Pending_Count (Queue) = 2, "Enqueued snapshot 2");
+      Acknowledge_Oldest (Queue, Acked, Stat);
+      Assert (Is_OK (Stat) and then Acked = S
+              and then Pending_Count (Queue) = 1,
+              "FIFO oldest snapshot acknowledged");
+   end Test_Settings;
+
 begin
    Test_Types;
    Test_Frames;
+   Test_Settings;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;
