@@ -151,3 +151,56 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 11 — `HTTP2.Streams`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-streams.ads:132:40: error: ghost entity cannot appear in this context`
+  - `http2-streams.ads:133:39: error: ghost entity cannot appear in this context`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Table_Valid` called ghost function `Count_Active_For`, so `Table_Valid` itself must carry `with Ghost` (it is only used inside specification contracts).
+- **Fix / Diff Summary:** Added `with Ghost` to `Table_Valid` in `http2-streams.ads`.
+- **Outcome:** Re-running gates.
+
+### Iteration 12 — `HTTP2.Streams`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-streams.adb:54`, `103`, `105`: `postcondition might fail` / `loop invariant might fail` on `Count_Active_For` and `Count_Active_Up_To` (provers timed out).
+  - `http2-streams.adb:436`: `loop invariant might not be preserved, cannot prove T.Entries (J).State /= Closed`.
+  - `http2-streams.adb:470`: `warning: "Dup_Idx" is set by "Find_Slot" but not used after the call` (treated as error by `--warnings=error`).
+  - `http2-streams.adb:500, 502, 533, 535, 539, 541`: `range check might fail` on `Active_Local_Count +/- 1` and `Active_Peer_Count +/- 1`.
+  - `http2-streams.adb:573`: `precondition might fail` in `Adjust_All_Send_Windows` calling `Lemma_Single_Slot_Count_Delta`.
+  - `http2-streams.ads:145, 179, 204`: `postcondition might fail` on `Table_Valid`.
+- **Counterexample (if any):** Provers reached 5s timeout.
+- **Diagnosis:**
+  1. `Count_Active_Up_To` was an opaque loop function without an inductive step postcondition, preventing SMT provers from relating `Count_Active_Up_To (T, L, I)` to `I - 1` or proving bounds `0 .. 127` / `1 .. 128` when flipping a single slot.
+  2. The first free-slot search loop checked `not In_Use` while its loop invariant mistakenly asserted `State /= Closed`.
+  3. `Dup_Idx` was unused after calling `Find_Slot`.
+  4. `Adjust_All_Send_Windows` modified `Send_Window` across multiple slots, violating `Lemma_Single_Slot_Count_Delta`'s single-slot equality precondition.
+- **Fix / Diff Summary:**
+  1. Converted `Count_Active_Up_To` to a recursive ghost expression function (`Subprogram_Variant => (Decreases => Limit)`) and added `Lemma_Active_Count_Bounds` (proving `<= 127` when an inactive slot exists, `>= 1` when an active slot exists) plus `Lemma_Same_Shape_Same_Count` for `Adjust_All_Send_Windows`.
+  2. Fixed loop 1 invariant to `T.Entries (J).In_Use`.
+  3. Added `Has_Stream_ID` helper so no unused `out` index exists in `Open_New_Stream`.
+- **Outcome:** Re-running gates.
+
+### Iteration 13 — `HTTP2.Streams` & `Test_Streams`
+- **Gate:** `gnatprove` & `test`
+- **Check / Message:**
+  - `http2-streams.ads:141`: `medium: range check might fail, cannot prove upper bound for Count_Active_Up_To (T, Is_Local, Limit - 1) + Is_Slot_Active_For (T, Limit, Is_Local)`
+  - `http2-streams.ads:203`: `medium: postcondition might fail, cannot prove T.Active_Local_Count = Count_Active_For (T, True)` in `Open_New_Stream`
+  - `test_http2.adb:435:80`: `(style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** `gnatprove` reached 5s timeout on the two checks (708/710 checks proved).
+- **Diagnosis:**
+  1. `Count_Active_Up_To` lacked `Post => Count_Active_Up_To'Result <= Limit`, so its recursive call could not prove `<= 127` before `+ 1`.
+  2. `Open_New_Stream` modified `T.Last_Local_Stream_ID` / `T.Last_Peer_Stream_ID` before returning early on `Max_Concurrent`, `not Free_Found`, or `Dup_Found` without calling `Lemma_Same_Shape_Same_Count (T_Before, T, True)` / `False` on those early-return paths.
+  3. Line 435 of `test_http2.adb` was 81 characters.
+- **Fix / Diff Summary:** Handing back to plan mode (second `gnatprove` failure on `HTTP2.Streams`) to confirm adding `Post => Count_Active_Up_To'Result <= Limit`, calling `Lemma_Same_Shape_Same_Count` before early returns in `Open_New_Stream`, and wrapping line 435 of `test_http2.adb`.
+- **Outcome:** 708/710 checks proved, 2 remaining.
+
+### Milestone 5 — `HTTP2.Streams` (PASS)
+- **Fix Applied:** Added `Post => Count_Active_Up_To'Result <= Limit` and called `Lemma_Same_Shape_Same_Count` before early returns in `Open_New_Stream`.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (717/717 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams` covering Figure 2 state transitions, implicit idle closes, concurrency limit enforcement, reserved stream exclusion, and active send-window adjustments)
+
+---
+

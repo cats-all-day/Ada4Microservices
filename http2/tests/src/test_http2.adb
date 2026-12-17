@@ -4,6 +4,7 @@ with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.Settings;
 with HTTP2.Flow_Control;
+with HTTP2.Streams;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -13,12 +14,14 @@ procedure Test_HTTP2 is
    use HTTP2.Frames;
    use HTTP2.Settings;
    use HTTP2.Flow_Control;
+   use HTTP2.Streams;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
    procedure Test_Frames;
    procedure Test_Settings;
    procedure Test_Flow_Control;
+   procedure Test_Streams;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -378,10 +381,89 @@ procedure Test_HTTP2 is
               "Recv stream window exceeded -> stream FLOW_CONTROL_ERROR");
    end Test_Flow_Control;
 
+   procedure Test_Streams is
+      T    : Stream_Table := Init_Table (Server);
+      Next : Stream_State;
+      Stat : Protocol_Status;
+      Slot : Stream_Slot_Index;
+   begin
+      --  Figure 2 transitions on server receiving client stream
+      Transition_On_Recv
+        (Idle, Frame_Headers, False, 1, Server, False, Next, Stat);
+      Assert (Is_OK (Stat) and then Next = Open,
+              "Server recv HEADERS on idle odd stream -> Open");
+      Transition_On_Recv
+        (Idle, Frame_Headers, False, 2, Client, False, Next, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "Client recv HEADERS on idle even stream -> PROTOCOL_ERROR");
+      Transition_On_Recv
+        (Idle, Frame_RST_Stream, False, 1, Server, False, Next, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "Recv RST_STREAM on idle -> PROTOCOL_ERROR");
+      Transition_On_Recv
+        (Idle, Frame_Priority, False, 1, Server, False, Next, Stat);
+      Assert (Is_OK (Stat) and then Next = Idle,
+              "PRIORITY allowed on idle stream without transition");
+
+      Transition_On_Recv
+        (Half_Closed_Remote, Frame_Data, False, 1, Server, False, Next, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Stream_Closed),
+              "Recv DATA on half-closed(remote) -> stream STREAM_CLOSED");
+
+      Transition_On_Recv
+        (Closed, Frame_Data, False, 1, Server, False, Next, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Stream_Closed),
+              "Recv DATA on closed -> connection STREAM_CLOSED");
+      Transition_On_Recv
+        (Closed, Frame_Data, False, 1, Server, True, Next, Stat);
+      Assert (Is_OK (Stat) and then Next = Closed,
+              "Recv DATA after local RST_STREAM minimally discarded");
+
+      --  Push promise target state transitions
+      Transition_On_Push_Promise_Target (Idle, False, Next, Stat);
+      Assert (Is_OK (Stat) and then Next = Reserved_Remote,
+              "Recv PUSH_PROMISE reserves remote stream");
+      Transition_On_Push_Promise_Target (Open, False, Next, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Protocol_Error),
+              "PUSH_PROMISE targeting non-idle stream -> PROTOCOL_ERROR");
+
+      --  Stream table: implicit close of skipped IDs + concurrency limit
+      Open_New_Stream
+        (T, 5, Open, 65_535, 65_535, True, 1, Slot, Stat);
+      Assert (Is_OK (Stat) and then T.Active_Peer_Count = 1,
+              "Opened stream 5 on server");
+      Assert (Lookup_State (T, 1) = Closed
+              and then Lookup_State (T, 3) = Closed,
+              "Skipped lower client streams 1 and 3 implicitly closed");
+      Assert (Lookup_State (T, 7) = Idle,
+              "Higher stream 7 remains idle");
+
+      Open_New_Stream
+        (T, 7, Open, 65_535, 65_535, True, 1, Slot, Stat);
+      Assert (Stat = Make_Stream_Error (7, Err_Refused_Stream),
+              "Exceeding MAX_CONCURRENT_STREAMS -> REFUSED_STREAM");
+      Assert (Lookup_State (T, 7) = Closed,
+              "Refused stream 7 marked closed");
+
+      --  Reserved streams do not count toward concurrency limit (Sec 5.1.2)
+      Open_New_Stream
+        (T, 2, Reserved_Local, 65_535, 65_535, True, 1, Slot, Stat);
+      Assert (Is_OK (Stat) and then T.Active_Local_Count = 0,
+              "Reserved_Local does not count as active");
+
+      --  Adjust all active send windows on SETTINGS_INITIAL_WINDOW_SIZE
+      Adjust_All_Send_Windows (T, 65_535, 16_384, Stat);
+      Assert (Is_OK (Stat), "Adjusted all active send windows");
+      Set_Stream_State (T, 1, Closed, Closed_By_Local_RST => True);
+      Assert (T.Active_Peer_Count = 0,
+              "Closing stream decrements Active_Peer_Count");
+   end Test_Streams;
+
 begin
    Test_Types;
    Test_Frames;
    Test_Settings;
    Test_Flow_Control;
+   Test_Streams;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;
