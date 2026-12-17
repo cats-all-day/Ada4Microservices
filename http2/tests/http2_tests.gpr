@@ -1,0 +1,18 @@
+with "../http2.gpr";
+
+project Http2_Tests is
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("test_http2.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+end Http2_Tests;

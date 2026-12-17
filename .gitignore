@@ -1,0 +1,13 @@
+# Alire / GNAT / SPARK build artifacts
+**/obj/
+**/lib/
+**/bin/
+**/alire/
+**/config/
+**/*.ali
+**/*.o
+**/*.bexch
+**/*.lexch
+**/*.stderr
+**/*.stdout
+**/*.tmp

@@ -1,0 +1,7 @@
+# Enforce LF line endings for Ada/SPARK files (-gnatyg rejects CRLF)
+*.ads text eol=lf
+*.adb text eol=lf
+*.gpr text eol=lf
+*.toml text eol=lf
+Containerfile text eol=lf
+*.sh text eol=lf
