@@ -1,13 +1,18 @@
 with Ada.Text_IO;
 with Interfaces;
 with HTTP2.Types;
+with HTTP2.Frames;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
+   use type Interfaces.Unsigned_16;
+   use type Interfaces.Unsigned_32;
    use HTTP2.Types;
+   use HTTP2.Frames;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
+   procedure Test_Frames;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -66,7 +71,178 @@ procedure Test_HTTP2 is
               "Stream error is not OK");
    end Test_Types;
 
+   procedure Test_Frames is
+      Buf      : Octet_Array (0 .. 15) := [others => 16#FF#];
+      H_In     : Frame_Header;
+      H_Out    : Frame_Header;
+      P_Spec   : Priority_Spec;
+      S_Entry  : Setting_Entry;
+      P_Data   : constant Ping_Data :=
+        [16#01#, 16#02#, 16#03#, 16#04#, 16#05#, 16#06#, 16#07#, 16#08#];
+      Slice    : Payload_Slice;
+      Pad      : Octet;
+      Has_Prio : Boolean;
+      Status   : Protocol_Status;
+      Promised : Stream_ID;
+      GA_Info  : GoAway_Info;
+      Win_Inc  : Window_Increment;
+   begin
+      --  Header round-trip, reserved bit cleared, unused flags masked
+      H_In :=
+        (Length     => 16#123456#,
+         Frame_Type => Frame_Headers,
+         Flags      => 16#FF#,
+         Stream     => 16#7ABCDEF1#);
+      Encode_Header (H_In, Buf (0 .. 8));
+      Assert ((Buf (5) and 16#80#) = 0, "Reserved bit cleared on encode");
+      H_Out := Decode_Header (Buf (0 .. 8));
+      Assert (H_Out.Length = 16#123456#, "Header length round-trip");
+      Assert (H_Out.Frame_Type = Frame_Headers, "Header type round-trip");
+      Assert (H_Out.Flags = 16#2D#, "Header unused flags cleared on encode");
+      Assert (H_Out.Stream = 16#7ABCDEF1#, "Header stream ID round-trip");
+
+      --  Reserved bit ignored on decode
+      Buf (5) := Buf (5) or 16#80#;
+      H_Out := Decode_Header (Buf (0 .. 8));
+      Assert (H_Out.Stream = 16#7ABCDEF1#, "Reserved bit ignored on decode");
+
+      --  Validate_Frame_Header error scoping (RFC 9113 Section 4.2 & 6)
+      Assert
+        (Validate_Frame_Header
+           ((Length => 20_000, Frame_Type => Frame_Headers,
+             Flags => 0, Stream => 1),
+            Min_Max_Frame_Size)
+         = Make_Connection_Error (Err_Frame_Size_Error),
+         "Oversized HEADERS -> connection FRAME_SIZE_ERROR");
+      Assert
+        (Validate_Frame_Header
+           ((Length => 20_000, Frame_Type => Frame_Data,
+             Flags => 0, Stream => 3),
+            Min_Max_Frame_Size)
+         = Make_Stream_Error (3, Err_Frame_Size_Error),
+         "Oversized DATA -> stream FRAME_SIZE_ERROR");
+      Assert
+        (Validate_Frame_Header
+           ((Length => 4, Frame_Type => Frame_Priority,
+             Flags => 0, Stream => 5),
+            Min_Max_Frame_Size)
+         = Make_Stream_Error (5, Err_Frame_Size_Error),
+         "Wrong PRIORITY length -> stream FRAME_SIZE_ERROR");
+      Assert
+        (Validate_Frame_Header
+           ((Length => 6, Frame_Type => Frame_Settings,
+             Flags => Flag_Ack, Stream => 0),
+            Min_Max_Frame_Size)
+         = Make_Connection_Error (Err_Frame_Size_Error),
+         "Non-empty SETTINGS ACK -> connection FRAME_SIZE_ERROR");
+      Assert
+        (Validate_Frame_Header
+           ((Length => 5, Frame_Type => Frame_Settings,
+             Flags => 0, Stream => 0),
+            Min_Max_Frame_Size)
+         = Make_Connection_Error (Err_Frame_Size_Error),
+         "SETTINGS length not multiple of 6 -> connection FRAME_SIZE_ERROR");
+      Assert
+        (Validate_Frame_Header
+           ((Length => 8, Frame_Type => Frame_Ping,
+             Flags => 0, Stream => 1),
+            Min_Max_Frame_Size)
+         = Make_Connection_Error (Err_Protocol_Error),
+         "PING on non-zero stream -> connection PROTOCOL_ERROR");
+      Assert
+        (Is_OK
+           (Validate_Frame_Header
+              ((Length => 12, Frame_Type => 16#FE#,
+                Flags => 16#FF#, Stream => 0),
+               Min_Max_Frame_Size)),
+         "Unknown extension frame type accepted");
+
+      --  DATA padding validation (Section 6.1)
+      declare
+         Padded_OK  : constant Octet_Array (0 .. 5) :=
+           [2, 16#41#, 16#42#, 16#43#, 0, 0];
+         Padded_Bad : constant Octet_Array (0 .. 2) := [3, 0, 0];
+      begin
+         Decode_Data_Payload (Flag_Padded, Padded_OK, Slice, Pad, Status);
+         Assert (Is_OK (Status) and then Slice = (Offset => 1, Length => 3)
+                 and then Pad = 2,
+                 "Valid padded DATA decoded");
+         Decode_Data_Payload (Flag_Padded, Padded_Bad, Slice, Pad, Status);
+         Assert (Status = Make_Connection_Error (Err_Protocol_Error),
+                 "Excessive DATA padding -> PROTOCOL_ERROR");
+      end;
+
+      --  PRIORITY, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE codecs
+      Encode_Priority
+        ((Exclusive => True, Dependency => 17, Weight => 42), Buf (0 .. 4));
+      P_Spec := Decode_Priority (Buf (0 .. 4));
+      Assert (P_Spec = (Exclusive => True, Dependency => 17, Weight => 42),
+              "PRIORITY round-trip");
+
+      Encode_RST_Stream (Err_Cancel, Buf (0 .. 3));
+      Assert (Decode_RST_Stream (Buf (0 .. 3)) = Err_Cancel,
+              "RST_STREAM round-trip");
+
+      Encode_Setting
+        ((ID => Settings_Max_Frame_Size, Value => 32_768), Buf (0 .. 5));
+      S_Entry := Decode_Setting (Buf (0 .. 5));
+      Assert (S_Entry = (ID => Settings_Max_Frame_Size, Value => 32_768),
+              "SETTINGS entry round-trip");
+
+      Encode_Ping (P_Data, Buf (0 .. 7));
+      Assert (Decode_Ping (Buf (0 .. 7)) = P_Data, "PING round-trip");
+
+      Encode_GoAway_Prefix (99, Err_No_Error, Buf (0 .. 7));
+      Buf (8 .. 10) := [16#62#, 16#79#, 16#65#];
+      Decode_GoAway_Payload (Buf (0 .. 10), GA_Info, Status);
+      Assert (Is_OK (Status)
+              and then GA_Info.Last_Stream = 99
+              and then GA_Info.Error = Err_No_Error
+              and then GA_Info.Debug_Data = (Offset => 8, Length => 3),
+              "GOAWAY decode with debug data");
+
+      --  HEADERS with both PADDED and PRIORITY
+      Buf (0) := 2;
+      Encode_Priority
+        ((Exclusive => False, Dependency => 3, Weight => 16), Buf (1 .. 5));
+      Buf (6 .. 8) := [16#82#, 16#84#, 16#86#];
+      Buf (9 .. 10) := [0, 0];
+      Decode_Headers_Payload
+        (Flag_Padded or Flag_Priority or Flag_End_Headers,
+         Buf (0 .. 10), Has_Prio, P_Spec, Slice, Pad, Status);
+      Assert (Is_OK (Status) and then Has_Prio
+              and then P_Spec = (Exclusive => False, Dependency => 3,
+                                 Weight => 16)
+              and then Slice = (Offset => 6, Length => 3)
+              and then Pad = 2,
+              "HEADERS with PADDED + PRIORITY decoded");
+
+      --  PUSH_PROMISE decode
+      Encode_Push_Promise_Prefix (4, Buf (0 .. 3));
+      Buf (4 .. 6) := [16#82#, 16#84#, 16#86#];
+      Decode_Push_Promise_Payload
+        (Flag_End_Headers, Buf (0 .. 6), Promised, Slice, Pad, Status);
+      Assert (Is_OK (Status) and then Promised = 4
+              and then Slice = (Offset => 4, Length => 3),
+              "PUSH_PROMISE decoded");
+
+      --  WINDOW_UPDATE valid & zero-increment error scoping (Section 6.9)
+      Encode_Window_Update (65_535, Buf (0 .. 3));
+      Decode_Window_Update (0, Buf (0 .. 3), Win_Inc, Status);
+      Assert (Is_OK (Status) and then Win_Inc = 65_535,
+              "WINDOW_UPDATE round-trip");
+
+      Buf (0 .. 3) := [0, 0, 0, 0];
+      Decode_Window_Update (0, Buf (0 .. 3), Win_Inc, Status);
+      Assert (Status = Make_Connection_Error (Err_Protocol_Error),
+              "Zero WINDOW_UPDATE on stream 0 -> conn PROTOCOL_ERROR");
+      Decode_Window_Update (7, Buf (0 .. 3), Win_Inc, Status);
+      Assert (Status = Make_Stream_Error (7, Err_Protocol_Error),
+              "Zero WINDOW_UPDATE on stream 7 -> stream PROTOCOL_ERROR");
+   end Test_Frames;
+
 begin
    Test_Types;
+   Test_Frames;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;

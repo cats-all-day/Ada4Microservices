@@ -62,3 +62,58 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 5 — `HTTP2.Frames`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-frames.ads:100:37: error: this expression must be parenthesized`
+  - `http2-frames.ads:106:36: error: this expression must be parenthesized`
+  - `http2-frames.ads:302:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Mixing `and then` and `or else` at the same level inside `Contract_Cases` requires explicit parentheses in Ada, and line 302 was 80 characters (limit is 79 under `-gnatyg`).
+- **Fix / Diff Summary:** Parenthesized the `and then`/`or else` clauses in `Validate_Frame_Header` and wrapped line 302 in `http2-frames.ads`.
+- **Outcome:** Re-running gates.
+
+### Iteration 6 — `HTTP2.Frames`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-frames.ads:100:38: error: this expression must be parenthesized`
+  - `http2-frames.ads:106:37: error: this expression must be parenthesized`
+  - `http2-frames.ads:302:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Ada requires explicit parentheses around membership tests (`in ... | ...` / `not in ... | ...`) when combined with `or else` / `and then`, and the comment on line 302 was 80 columns wide.
+- **Fix / Diff Summary:** Parenthesized the `in`/`not in` expressions in `Validate_Frame_Header` and shortened the line 302 comment.
+- **Outcome:** Re-running gates.
+
+### Iteration 7 — `HTTP2.Types` & `HTTP2.Frames`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - 19 `medium: discriminant check might fail` on `Status : out Protocol_Status` across `Decode_Data_Payload`, `Decode_Headers_Payload`, `Decode_Push_Promise_Payload`, `Decode_GoAway_Payload`, `Decode_Window_Update` (lines 245, 251, 258, 261, 308, 313, 321, 333, 338, 396, 401, 408, 416, 423, 471, 481, 506, 508, 512 in `http2-frames.adb`).
+  - 1 `medium: postcondition might fail` on `Encode_UInt31` (`http2-frames.adb:23`).
+  - 1 `medium: postcondition might fail` on `Encode_Header` (`http2-frames.ads:87`).
+- **Counterexample (if any):** Provers reached 5s timeout.
+- **Diagnosis:**
+  1. `Protocol_Status` was defined as a mutable variant record with a default discriminant (`Scope : Error_Scope := No_Error`), so Ada permits constrained actuals for `out` parameters unless `not Status'Constrained` is proved or `Protocol_Status` has no discriminant.
+  2. In `Encode_UInt31`, relating `Octet ((Value / 16_777_216) mod 128) and 16#7F#` to `Value / 16_777_216` needed an intermediate assertion separating modular bitmasking from integer arithmetic; in `Encode_Header`, `Length` bytes written before calling `Encode_UInt31` needed an assertion before the call (or after via the frame condition) to avoid re-proving 24-bit division/mod alongside 31-bit stream round-trip.
+- **Fix / Diff Summary:**
+  1. Converted `Protocol_Status` in `http2-types.ads` to a flat non-discriminated record preserving identical fields (`Scope`, `Stream_Err_ID`, `Stream_Err_Code`, `Conn_Err_Code`) and constructors (`Status_OK`, `Make_Stream_Error`, `Make_Connection_Error`, `Is_OK`).
+  2. Added intermediate assertions in `Encode_UInt31` and `Encode_Header` in `http2-frames.adb`.
+- **Outcome:** Re-running gates (434/455 checks proved prior to edit, 21 remaining).
+
+### Iteration 8 — `HTTP2.Frames` (`Encode_UInt31`, `Encode_Header`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-frames.adb:91:10: medium: assertion might fail` (provers reached 5s timeout on `UInt31 (Output (Base) and 16#7F#) * 16_777_216 + ... = Value`)
+  - `http2-frames.adb:153:10: medium: assertion might fail` (provers reached 5s timeout on `UInt24 (Output (Base)) * 65_536 + ... = Header.Length`)
+- **Counterexample (if any):** Provers reached 5s timeout.
+- **Diagnosis:** Flattening `Protocol_Status` eliminated all 19 discriminant checks, leaving 447/449 checks proved. The remaining 2 checks both stall because non-linear division/modulo with large constants (`16_777_216`, `65_536`) in a single multi-byte sum exceeds the 5s SMT solver timeout, whereas sequential `/ 256` and `mod 256` steps (or pure `UInt32` bitvector shifts) decompose the proof into trivial single-step identities.
+- **Fix / Diff Summary:** Pausing to consult plan mode before applying a third proof strategy (sequential base-256 decomposition or `UInt32` bit-shift helpers).
+- **Outcome:** 447/449 checks proved, 2 remaining.
+
+### Milestone 2 — `HTTP2.Frames` (PASS)
+- **Fix Applied:** Sequential base-256 integer decomposition (`R3 := Value / 256`, `D3 := Value mod 256`, etc.) with intermediate assertions in `Encode_UInt31` and `Encode_Header`.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (483/483 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames` covering header round-trips, reserved bit, unused flag sanitization, `Validate_Frame_Header` error scoping for all 10 frame types + unknown extension type, padding, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE)
+
+---
+

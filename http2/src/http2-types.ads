@@ -181,31 +181,33 @@ is
    --  connection error.
    type Error_Scope is (No_Error, Stream_Error, Connection_Error);
 
-   type Protocol_Status (Scope : Error_Scope := No_Error) is record
-      case Scope is
-         when No_Error =>
-            null;
-         when Stream_Error =>
-            Stream_Err_ID   : Non_Zero_Stream_ID := 1;
-            Stream_Err_Code : Error_Code := Err_No_Error;
-         when Connection_Error =>
-            Conn_Err_Code   : Error_Code := Err_No_Error;
-      end case;
+   type Protocol_Status is record
+      Scope           : Error_Scope := No_Error;
+      Stream_Err_ID   : Non_Zero_Stream_ID := 1;
+      Stream_Err_Code : Error_Code := Err_No_Error;
+      Conn_Err_Code   : Error_Code := Err_No_Error;
    end record;
 
-   Status_OK : constant Protocol_Status := (Scope => No_Error);
+   Status_OK : constant Protocol_Status :=
+     (Scope           => No_Error,
+      Stream_Err_ID   => 1,
+      Stream_Err_Code => Err_No_Error,
+      Conn_Err_Code   => Err_No_Error);
 
    function Make_Stream_Error
      (Stream : Non_Zero_Stream_ID;
       Code   : Error_Code) return Protocol_Status
    is (Scope           => Stream_Error,
        Stream_Err_ID   => Stream,
-       Stream_Err_Code => Code);
+       Stream_Err_Code => Code,
+       Conn_Err_Code   => Err_No_Error);
 
    function Make_Connection_Error
      (Code : Error_Code) return Protocol_Status
-   is (Scope         => Connection_Error,
-       Conn_Err_Code => Code);
+   is (Scope           => Connection_Error,
+       Stream_Err_ID   => 1,
+       Stream_Err_Code => Err_No_Error,
+       Conn_Err_Code   => Code);
 
    function Is_OK (Status : Protocol_Status) return Boolean is
      (Status.Scope = No_Error);
