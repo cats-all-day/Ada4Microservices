@@ -12,7 +12,7 @@ is
    use type Interfaces.Unsigned_32;
 
    Max_Field_Name_Len  : constant := 256;
-   Max_Field_Value_Len : constant := 2_048;
+   Max_Field_Value_Len : constant := 4_096;
    Max_Header_Fields   : constant := 64;
 
    subtype Field_Name_Length is Natural range 0 .. Max_Field_Name_Len;
@@ -141,7 +141,8 @@ is
      with Pre  => Context_Valid (Ctx),
           Post => Context_Valid (Ctx)
                   and then Ctx.Max_Size = New_Size
-                  and then Ctx.Protocol_Max_Size = Ctx'Old.Protocol_Max_Size;
+                  and then
+                    Ctx.Protocol_Max_Size = Ctx.Protocol_Max_Size'Old;
 
    procedure Insert_Dynamic
      (Ctx  : in out HPACK_Context;

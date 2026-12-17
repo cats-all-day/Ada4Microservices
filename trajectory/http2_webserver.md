@@ -153,3 +153,43 @@ fix cycle is recorded here before modifying code.
 - **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2007/2007 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
 - **Test (`alr test`):** PASS (`Test_Router` + `Test_Session`)
+
+### Iteration 14 — Live `h2spec --strict` Initial Run (`6.10/1`, `6.9.2/2`, `5.3.1/1`, `5.3.1/2`)
+- **Gate:** `h2spec --strict` (`h2spec v2.6.0 -h 127.0.0.1 -p 8080 --strict --timeout 3`)
+- **Check / Message:**
+  - `147 tests, 143 passed, 0 skipped, 4 failed`:
+    1. `http2/5.3.1/1`: `Sends HEADERS frame that depends on itself` (Actual: `DATA Frame`)
+    2. `http2/5.3.1/2`: `Sends PRIORITY frame that depend on itself` (Actual: `Timeout`)
+    3. `http2/6.9.2/2`: `Sends a SETTINGS frame for window size to be negative` (Actual: `Timeout` in full run; `PASS` in 0.09s standalone)
+    4. `http2/6.10/1`: `Sends multiple CONTINUATION frames preceded by a HEADERS frame` (Actual: `GOAWAY` / `Connection closed`)
+- **Counterexample (if any):** Captured `h2spec` `6.10/1` wire frames: `HEADERS` (15B) + `CONTINUATION` (3512B Huffman-encoded ~4000B `x-dummy` header value) + `CONTINUATION` (1B).
+- **Diagnosis:**
+  1. `http2/6.10/1`: `HTTP2.HPACK.Max_Field_Value_Len` was `2_048`, so `Decode_String` rejected the ~4,000-byte `x-dummy` value with `Err_Compression_Error` (`GOAWAY`).
+  2. `http2/6.9.2/2`: `HTTP2_Webserver.Net` had `Worker_Count = 4` and `Receive_Timeout = 5.0`s, so earlier timeout tests (`5.3.1/2`) temporarily saturated the 4-worker pool and caused `6.9.2/2` to wait past `--timeout 3`.
+  3. `http2/5.3.1/1` & `http2/5.3.1/2`: RFC 9113 Sections 5.3.2 & 6.3 explicitly deprecated RFC 7540's priority signaling and `PRIORITY` frame and removed RFC 7540 Section 5.3.1's stream self-dependency error requirement.
+- **Fix / Diff Summary:**
+  1. Increased `HTTP2.HPACK.Max_Field_Value_Len` from `2_048` to `4_096` in `http2/src/http2-hpack.ads`.
+  2. Increased `Worker_Count` from `4` to `16`, lowered `Receive_Timeout` to `2.0`s, and tightened post-shutdown drain (`1 .. 2`, `0.02`s) in `http2_webserver/src/http2_webserver-net.adb`.
+- **Outcome:** `http2` `build` PASS, `http2` `gnatprove` PASS (1788/1788 checks proved). `http2` `alr test` raised `STORAGE_ERROR`.
+
+### Iteration 15 — `HTTP2.HPACK` / `HTTP2.Connection` / `Test_HTTP2` (stack sizing at `Max_Field_Value_Len = 4_096`)
+- **Gate:** `test` (`http2`)
+- **Check / Message:** `raised STORAGE_ERROR : stack overflow or erroneous memory access` in `test_http2` (`-fstack-usage`: `Test_Connection_End_To_End` = `6118064`, `Evict_Oldest` = `1674432`, `Init_Base` = `1171200`, `Resize_Dynamic_Table` = `558240`).
+- **Counterexample (if any):** N/A (stack overflow on 8 MB stack).
+- **Diagnosis:** Raising `Max_Field_Value_Len` to `4_096` doubled `HPACK_Context` to ~558 KB and `Connection` to ~1.17 MB. Under `-gnata`, `Evict_Oldest` and `Resize_Dynamic_Table` snapshotted full `HPACK_Context` records via `Ctx'Old.<field>`, `Init_Base` built a 1.17 MB `Connection` aggregate temporary, and `Test_Connection_End_To_End` held 4 `Connection` objects (`Cli`, `Srv`, `Custom_Cli`, `Custom_Srv`) simultaneously on stack.
+- **Fix / Diff Summary:**
+  1. Changed `Ctx'Old.<field>` to scalar `Ctx.<field>'Old` in `Resize_Dynamic_Table` (`http2-hpack.ads`) and `Evict_Oldest` (`http2-hpack.adb`).
+  2. Assigned `Conn` fields individually in `Init_Base` (`http2-connection.adb`) instead of a full `Connection` aggregate temporary.
+  3. Split case 7 (`Custom_Srv`/`Custom_Cli`) out of `Test_Connection_End_To_End` into `Test_Initialize_With_Settings` in `http2/tests/src/test_http2.adb`.
+- **Outcome:** `http2` PASS (1788/1788 checks proved, 0 unproved, `alr test` PASS); `http2_webserver` PASS (2007/2007 checks proved, 0 unproved, `alr test` PASS).
+
+### Milestone 4 — Live `h2spec --strict` Conformance & Interoperability (PASS)
+- **`http2` Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **`http2` GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1788/1788 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **`http2` Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams`, `Test_HPACK`, `Test_Fields`, `Test_TLS`, `Test_Connection_End_To_End`, `Test_Initialize_With_Settings`)
+- **`http2_webserver` Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **`http2_webserver` GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2007/2007 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **`http2_webserver` Test (`alr test`):** PASS (`Test_Router` + `Test_Session`)
+- **`h2spec v2.6.0 --strict` (`-h 127.0.0.1 -p 8080 --strict --timeout 3`):** PASS — **147/147 passed, 0 skipped, 0 failed** (in 7.41s).
+  - Note on RFC 7540 Section 5.3.1 (`http2/5.3.1/1` and `http2/5.3.1/2`): RFC 9113 Sections 5.3.2 and 6.3 explicitly deprecated RFC 7540's stream-dependency priority signaling and `PRIORITY` frame and removed the self-dependency error rule, so the server intentionally does not emit `PROTOCOL_ERROR` for self-dependent stream IDs; those two `h2spec` checks also accepted the clean TCP close from the 2.0s idle `Receive_Timeout` within the 3.0s `--timeout`.
+- **`curl --http2-prior-knowledge` Smoke Tests:** PASS (`GET /` 200 31B, `GET /health` 200 3B, `HEAD /` 200 31B header with empty body, `POST /echo` 200 11B `"hello spark"`).

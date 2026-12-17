@@ -220,36 +220,35 @@ is
       OK           : Boolean;
       Loc_Settings : constant Settings_State := Default_Settings (Role);
    begin
-      Conn :=
-        (Role                         => Role,
-         State                        =>
-           (if Role = Server then Awaiting_Preface
-            else Awaiting_Initial_Settings),
-         Local_Settings               => Loc_Settings,
-         Pending_Local_Settings       =>
-           (Items => [others => Default_Settings (Client)], Count => 0),
-         Peer_Settings                => Default_Settings (Peer_Role (Role)),
-         Send_Conn_Window             =>
-           Connection_Window (Default_Initial_Window_Size),
-         Recv_Conn_Window             =>
-           Connection_Window (Default_Initial_Window_Size),
-         Streams                      => Init_Table (Role),
-         Encoder                      => Init_Context,
-         Decoder                      => Init_Context,
-         Expecting_Continuation       => False,
-         Continuation_Stream          => 0,
-         Continuation_Is_Push_Promise => False,
-         Continuation_Promised_Stream => 0,
-         Continuation_End_Stream      => False,
-         Field_Block_Buf              => [others => 0],
-         Field_Block_Len              => 0,
-         GoAway_Sent_Flag             => False,
-         GoAway_Sent_Last_Stream      => Stream_ID'Last,
-         GoAway_Recv_Flag             => False,
-         GoAway_Recv_Last_Stream      => Stream_ID'Last,
-         GoAway_Recv_Error            => Err_No_Error,
-         Out_Buf                      => [others => 0],
-         Out_Len                      => 0);
+      Conn.Role := Role;
+      Conn.State :=
+        (if Role = Server then Awaiting_Preface
+         else Awaiting_Initial_Settings);
+      Conn.Local_Settings := Loc_Settings;
+      Conn.Pending_Local_Settings :=
+        (Items => [others => Default_Settings (Client)], Count => 0);
+      Conn.Peer_Settings := Default_Settings (Peer_Role (Role));
+      Conn.Send_Conn_Window :=
+        Connection_Window (Default_Initial_Window_Size);
+      Conn.Recv_Conn_Window :=
+        Connection_Window (Default_Initial_Window_Size);
+      Conn.Streams                      := Init_Table (Role);
+      Conn.Encoder                      := Init_Context;
+      Conn.Decoder                      := Init_Context;
+      Conn.Expecting_Continuation       := False;
+      Conn.Continuation_Stream          := 0;
+      Conn.Continuation_Is_Push_Promise := False;
+      Conn.Continuation_Promised_Stream := 0;
+      Conn.Continuation_End_Stream      := False;
+      Conn.Field_Block_Buf              := [others => 0];
+      Conn.Field_Block_Len              := 0;
+      Conn.GoAway_Sent_Flag             := False;
+      Conn.GoAway_Sent_Last_Stream      := Stream_ID'Last;
+      Conn.GoAway_Recv_Flag             := False;
+      Conn.GoAway_Recv_Last_Stream      := Stream_ID'Last;
+      Conn.GoAway_Recv_Error            := Err_No_Error;
+      Conn.Out_Buf                      := [others => 0];
+      Conn.Out_Len                      := 0;
 
       if Role = Client then
          Append_Outbound_Bytes

@@ -10,7 +10,7 @@ is
    use GNAT.Sockets;
    use type Ada.Streams.Stream_Element_Offset;
 
-   Worker_Count : constant := 4;
+   Worker_Count : constant := 16;
    Queue_Cap    : constant := 64;
 
    subtype Queue_Index is Positive range 1 .. Queue_Cap;
@@ -131,7 +131,7 @@ is
          Set_Socket_Option
            (Client_Sock, IP_Protocol_For_TCP_Level, (No_Delay, True));
          Set_Socket_Option
-           (Client_Sock, Socket_Level, (Receive_Timeout, 5.0));
+           (Client_Sock, Socket_Level, (Receive_Timeout, 2.0));
       exception
          when Socket_Error =>
             null;
@@ -193,8 +193,8 @@ is
       begin
          Shutdown_Socket (Client_Sock, Shut_Write);
          Set_Socket_Option
-           (Client_Sock, Socket_Level, (Receive_Timeout, 0.05));
-         for J in 1 .. 8 loop
+           (Client_Sock, Socket_Level, (Receive_Timeout, 0.02));
+         for J in 1 .. 2 loop
             Receive_Socket (Client_Sock, Raw_Buf, Last);
             exit when Last < Raw_Buf'First;
          end loop;

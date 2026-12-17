@@ -313,9 +313,10 @@ is
 
    procedure Evict_Oldest (Ctx : in out HPACK_Context)
      with Pre  => Ctx.Count > 0,
-          Post => Ctx.Count = Ctx'Old.Count - 1
-                  and then Ctx.Max_Size = Ctx'Old.Max_Size
-                  and then Ctx.Protocol_Max_Size = Ctx'Old.Protocol_Max_Size;
+          Post => Ctx.Count = Ctx.Count'Old - 1
+                  and then Ctx.Max_Size = Ctx.Max_Size'Old
+                  and then
+                    Ctx.Protocol_Max_Size = Ctx.Protocol_Max_Size'Old;
 
    procedure Evict_Oldest (Ctx : in out HPACK_Context) is
       Oldest_Idx : constant Dynamic_Slot_Index :=
