@@ -134,3 +134,20 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 10 — `HTTP2.Flow_Control`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-flow_control.ads:114:11: error: this expression must be parenthesized`
+  - `http2-flow_control.ads:124:11: error: this expression must be parenthesized`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** In Ada, `A in Lo .. Hi` / `A not in Lo .. Hi` as a `Contract_Cases` condition must be parenthesized when `A` itself is a parenthesized arithmetic expression (`(X + Y) in Lo .. Hi` -> `((X + Y) in Lo .. Hi)`).
+- **Fix / Diff Summary:** Wrapped both membership conditions in outer parentheses in `Adjust_Stream_Window_On_Settings` in `http2-flow_control.ads`.
+- **Outcome:** Re-running gates.
+
+### Milestone 4 — `HTTP2.Flow_Control` (PASS)
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (616/616 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control` covering window consumption, zero-length DATA bypass, Sec 6.9.2 negative window `-45056` and recovery, overflow connection vs stream `FLOW_CONTROL_ERROR`)
+
+---
+

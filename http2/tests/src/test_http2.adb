@@ -3,6 +3,7 @@ with Interfaces;
 with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.Settings;
+with HTTP2.Flow_Control;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -11,11 +12,13 @@ procedure Test_HTTP2 is
    use HTTP2.Types;
    use HTTP2.Frames;
    use HTTP2.Settings;
+   use HTTP2.Flow_Control;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
    procedure Test_Frames;
    procedure Test_Settings;
+   procedure Test_Flow_Control;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -324,9 +327,61 @@ procedure Test_HTTP2 is
               "FIFO oldest snapshot acknowledged");
    end Test_Settings;
 
+   procedure Test_Flow_Control is
+      Conn_Win : Connection_Window :=
+        Connection_Window (Default_Initial_Window_Size);
+      Strm_Win : Stream_Window :=
+        Stream_Window (Default_Initial_Window_Size);
+      Stat     : Protocol_Status;
+   begin
+      --  Consume 60 KB (RFC 9113 Section 6.9.2 example)
+      Consume_Send_Windows (Conn_Win, Strm_Win, 61_440, Stat);
+      Assert (Is_OK (Stat) and then Conn_Win = 4_095
+              and then Strm_Win = 4_095,
+              "Consumed 60 KB from both windows");
+
+      --  Reduce initial window size from 65535 to 16384 -> negative window
+      Adjust_Stream_Window_On_Settings (Strm_Win, 65_535, 16_384, Stat);
+      Assert (Is_OK (Stat) and then Strm_Win = -45_056,
+              "Stream window became negative (-45056)");
+      Assert (not Can_Send_Data (Conn_Win, Strm_Win, 1),
+              "Cannot send 1 byte with negative stream window");
+      Assert (Can_Send_Data (Conn_Win, Strm_Win, 0),
+              "Zero-length DATA allowed with negative stream window");
+
+      --  Replenish stream window past 0
+      Apply_Stream_Window_Update (1, Strm_Win, 50_000, Stat);
+      Assert (Is_OK (Stat) and then Strm_Win = 4_944,
+              "WINDOW_UPDATE restored positive stream window");
+
+      --  Overflow checks (Section 6.9.1 & 6.9.2)
+      Apply_Connection_Window_Update (Conn_Win, Max_Window_Size, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Flow_Control_Error),
+              "Connection window overflow -> conn FLOW_CONTROL_ERROR");
+      Apply_Stream_Window_Update (3, Strm_Win, Max_Window_Size, Stat);
+      Assert (Stat = Make_Stream_Error (3, Err_Flow_Control_Error),
+              "Stream window overflow -> stream FLOW_CONTROL_ERROR");
+
+      Strm_Win := Max_Window_Size - 10;
+      Adjust_Stream_Window_On_Settings (Strm_Win, 16_384, 65_535, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Flow_Control_Error),
+              "SETTINGS_INITIAL_WINDOW_SIZE overflow -> conn FLOW_CONTROL");
+
+      --  Receive-side stream vs connection errors
+      Conn_Win := 100;
+      Consume_Recv_Connection_Window (Conn_Win, 101, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Flow_Control_Error),
+              "Recv connection window exceeded -> conn FLOW_CONTROL_ERROR");
+      Strm_Win := 100;
+      Consume_Recv_Stream_Window (5, Strm_Win, 101, Stat);
+      Assert (Stat = Make_Stream_Error (5, Err_Flow_Control_Error),
+              "Recv stream window exceeded -> stream FLOW_CONTROL_ERROR");
+   end Test_Flow_Control;
+
 begin
    Test_Types;
    Test_Frames;
    Test_Settings;
+   Test_Flow_Control;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;
