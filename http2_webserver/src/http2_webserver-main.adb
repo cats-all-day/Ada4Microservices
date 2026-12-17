@@ -1,23 +1,37 @@
---  Temporary Milestone 2 entry point (replaced with CLI + server in M3).
-
+with Ada.Command_Line;
+with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with HTTP2_Webserver.Config;
-with HTTP2_Webserver.Router;
-with HTTP2_Webserver.Session;
+with HTTP2_Webserver.Net;
 
 procedure HTTP2_Webserver.Main
   with SPARK_Mode => Off
 is
-   Sess : HTTP2_Webserver.Session.Server_Session;
-   Len  : constant Natural :=
-     HTTP2_Webserver.Router.Static_Body_Length
-       (HTTP2_Webserver.Router.Route_Index);
+   use Ada.Command_Line;
+   use Ada.Strings.Unbounded;
+
+   Host : Unbounded_String := To_Unbounded_String ("127.0.0.1");
+   Port : Positive := HTTP2_Webserver.Config.Default_Port;
+   Idx  : Positive := 1;
 begin
-   HTTP2_Webserver.Session.Initialize_Session (Sess);
-   Ada.Text_IO.Put_Line
-     ("HTTP2_Webserver M2 port="
-      & Positive'Image (HTTP2_Webserver.Config.Default_Port)
-      & " index_len=" & Natural'Image (Len)
-      & " pending="
-      & Boolean'Image (HTTP2_Webserver.Session.Has_Pending_Outbound (Sess)));
+   while Idx <= Argument_Count loop
+      declare
+         Arg : constant String := Argument (Idx);
+      begin
+         if Arg = "--host" and then Idx < Argument_Count then
+            Host := To_Unbounded_String (Argument (Idx + 1));
+            Idx  := Idx + 2;
+         elsif Arg = "--port" and then Idx < Argument_Count then
+            Port := Positive'Value (Argument (Idx + 1));
+            Idx  := Idx + 2;
+         else
+            Ada.Text_IO.Put_Line
+              ("Usage: http2_webserver [--host <addr>] [--port <num>]");
+            Set_Exit_Status (Failure);
+            return;
+         end if;
+      end;
+   end loop;
+
+   HTTP2_Webserver.Net.Run_Server (To_String (Host), Port);
 end HTTP2_Webserver.Main;

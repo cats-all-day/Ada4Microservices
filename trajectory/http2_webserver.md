@@ -140,3 +140,16 @@ fix cycle is recorded here before modifying code.
 - **`http2_webserver` Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **`http2_webserver` GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2007/2007 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
 - **`http2_webserver` Test (`alr test`):** PASS (`Test_Router` + `Test_Session`: split preface, short invalid preface -> `GOAWAY`, `GET /`, `HEAD /`, `POST /echo` + `WINDOW_UPDATE`, `SETTINGS_INITIAL_WINDOW_SIZE=0 -> 5` + `WINDOW_UPDATE` flow control, 101st concurrent stream -> `RST_STREAM(REFUSED_STREAM)`, oversized frame -> `GOAWAY`)
+
+### Iteration 13 — `HTTP2_Webserver.Net`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-net.adb:173:80: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Line 173 exceeded the 79-column `-gnatyg` line length limit by 2 characters.
+- **Fix / Diff Summary:** Wrapped line 173 in `http2_webserver-net.adb`.
+- **Outcome:** `build` PASS, `gnatprove` PASS (2007/2007 checks proved, 0 unproved, 0 warnings), `test` PASS.
+
+### Milestone 3 — `HTTP2_Webserver.Net` & `HTTP2_Webserver.Main` (PASS)
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2007/2007 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr test`):** PASS (`Test_Router` + `Test_Session`)
