@@ -1,0 +1,25 @@
+name = "json_parser"
+description = "Formally verified SPARK Gold RFC 8259 JSON parser"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["json", "rfc8259", "parser", "spark", "verification"]
+
+project-files = ["json_parser.gpr"]
+
+[[depends-on]]
+gnatprove = "^16.2.0"
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/json_parser_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_json_parser"]
