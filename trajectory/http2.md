@@ -282,3 +282,41 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 18 — `HTTP2.Fields`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-fields.adb:154:04: (style) subprogram body has no previous spec [-gnatys]`
+  - `http2-fields.adb:164:04: (style) subprogram body has no previous spec [-gnatys]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Private body helper subprograms `Contains_At_Sign` and `Parse_Status_Code` lacked forward declarations required by `-gnatys`.
+- **Fix / Diff Summary:** Added forward specs for `Contains_At_Sign` and `Parse_Status_Code` in `http2-fields.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 19 — `HTTP2.Fields`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-fields.adb:366:32`: `error: renamed index cannot depend on variable input "Path_Idx" [E0007]`
+  - `http2-fields.adb:367:23`: `error: renamed slice cannot depend on variable input "Path_Idx" [E0007]`
+- **Counterexample (if any):** N/A (SPARK legality rule E0007)
+- **Diagnosis:** In SPARK, `renames` cannot reference a non-constant index/bound (`Path_Idx` and `Value_Len`).
+- **Fix / Diff Summary:** Changed `Path_Val : Octet_Array renames ...` to `Path_Val : constant Octet_Array := ...` in `Validate_Request_Headers` (`http2-fields.adb`).
+- **Outcome:** Re-running gates.
+
+### Iteration 20 — `HTTP2.Fields` (`Validate_Request_Headers`, `Validate_Response_Headers`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-fields.adb:253:22`: `medium: array index check might fail` on `Name (1)` in `Validate_Request_Headers`
+  - `http2-fields.adb:446:22`: `medium: array index check might fail` on `Name (1)` in `Validate_Response_Headers`
+- **Counterexample (if any):** Provers reached 5s timeout (1298/1300 checks proved).
+- **Diagnosis:** `Is_Valid_Field_Name` lacked a postcondition stating that a valid field name has `Name'Length >= 1`, so callers could not deduce `1 in Name'Range` after `Is_Valid_Field_Name (Name, ...)` returned `True`.
+- **Fix / Diff Summary:** Added `with Post => (if Is_Valid_Field_Name'Result then Name'Length >= 1);` to `Is_Valid_Field_Name` in `http2-fields.ads`.
+- **Outcome:** Re-running gates (1298/1300 checks proved prior to edit, 2 remaining).
+
+### Milestone 7 — `HTTP2.Fields` (PASS)
+- **Fix Applied:** Added `Post => (if Is_Valid_Field_Name'Result then Name'Length >= 1)` in `http2-fields.ads`.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (1301/1301 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams`, `Test_HPACK`, `Test_Fields` covering Sec 8.2.1 name/value validation, Sec 8.2.2 forbidden connection-specific headers & `te: trailers`, Sec 8.3 pseudo-header ordering/uniqueness, Sec 8.5 CONNECT, Sec 8.6 101 rejection, Sec 8.1 trailers/1xx END_STREAM, Sec 8.2.3 Cookie recombination)
+
+---
+

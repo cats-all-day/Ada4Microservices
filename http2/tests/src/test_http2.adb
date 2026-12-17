@@ -7,6 +7,7 @@ with HTTP2.Flow_Control;
 with HTTP2.Streams;
 with HTTP2.HPACK_Huffman;
 with HTTP2.HPACK;
+with HTTP2.Fields;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -19,6 +20,7 @@ procedure Test_HTTP2 is
    use HTTP2.Streams;
    use HTTP2.HPACK_Huffman;
    use HTTP2.HPACK;
+   use HTTP2.Fields;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
@@ -27,6 +29,7 @@ procedure Test_HTTP2 is
    procedure Test_Flow_Control;
    procedure Test_Streams;
    procedure Test_HPACK;
+   procedure Test_Fields;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -607,6 +610,115 @@ procedure Test_HTTP2 is
               "Decoder accepted Section 4.3.1 table size update");
    end Test_HPACK;
 
+   procedure Test_Fields is
+      FL       : Field_List := Empty_Field_List;
+      Req_Info : Validated_Request_Info;
+      Rsp_Info : Validated_Response_Info;
+      Stat     : Protocol_Status;
+      Cookies  : Octet_Array (0 .. 63) := [others => 0];
+      Out_Len  : Natural;
+      OK       : Boolean;
+   begin
+      --  Valid GET request (Section 8.8.1)
+      FL.Count := 5;
+      FL.Items (1) := Make_Field_From_String (":method", "GET");
+      FL.Items (2) := Make_Field_From_String (":scheme", "https");
+      FL.Items (3) := Make_Field_From_String (":authority", "example.org");
+      FL.Items (4) := Make_Field_From_String (":path", "/resource");
+      FL.Items (5) := Make_Field_From_String ("host", "Example.ORG");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Is_OK (Stat) and then not Req_Info.Is_Connect,
+              "Valid GET with case-insensitive matching Host");
+
+      --  Host vs :authority mismatch rejected
+      FL.Items (5) := Make_Field_From_String ("host", "other.org");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "Host differing from :authority rejected");
+
+      --  Uppercase header name & connection-specific headers rejected
+      FL.Items (5) := Make_Field_From_String ("X-Bad", "1");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "Uppercase field name rejected");
+
+      FL.Items (5) := Make_Field_From_String ("connection", "keep-alive");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "Connection header rejected");
+
+      FL.Items (5) := Make_Field_From_String ("te", "gzip");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "TE other than trailers rejected");
+
+      FL.Items (5) := Make_Field_From_String ("te", "trailers");
+      Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
+      Assert (Is_OK (Stat), "TE: trailers allowed");
+
+      --  Pseudo-header after regular field rejected
+      FL.Count := 5;
+      FL.Items (1) := Make_Field_From_String (":method", "GET");
+      FL.Items (2) := Make_Field_From_String (":scheme", "https");
+      FL.Items (3) := Make_Field_From_String ("accept", "*/*");
+      FL.Items (4) := Make_Field_From_String (":path", "/");
+      FL.Items (5) := Make_Field_From_String (":authority", "example.org");
+      Validate_Request_Headers (FL, False, 3, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (3, Err_Protocol_Error),
+              "Pseudo-header after regular header rejected");
+
+      --  CONNECT method rules (Section 8.5)
+      FL.Count := 2;
+      FL.Items (1) := Make_Field_From_String (":method", "CONNECT");
+      FL.Items (2) := Make_Field_From_String (":authority", "proxy:443");
+      Validate_Request_Headers (FL, False, 5, Req_Info, Stat);
+      Assert (Is_OK (Stat) and then Req_Info.Is_Connect,
+              "Valid CONNECT request accepted");
+      Validate_Request_Headers (FL, True, 5, Req_Info, Stat);
+      Assert (Stat = Make_Stream_Error (5, Err_Protocol_Error),
+              "PUSH_PROMISE with CONNECT rejected");
+
+      --  Response validation: 100, 101, 204, 200
+      FL.Count := 1;
+      FL.Items (1) := Make_Field_From_String (":status", "100");
+      Validate_Response_Headers (FL, False, 1, Rsp_Info, Stat);
+      Assert (Is_OK (Stat) and then Rsp_Info.Is_Informational,
+              "100 Continue without END_STREAM accepted");
+      Validate_Response_Headers (FL, True, 1, Rsp_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "100 Continue with END_STREAM rejected");
+
+      FL.Items (1) := Make_Field_From_String (":status", "101");
+      Validate_Response_Headers (FL, False, 1, Rsp_Info, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "101 Switching Protocols rejected");
+
+      FL.Items (1) := Make_Field_From_String (":status", "204");
+      Validate_Response_Headers (FL, True, 1, Rsp_Info, Stat);
+      Assert (Is_OK (Stat) and then Rsp_Info.No_Content_Status,
+              "204 sets No_Content_Status");
+
+      --  Trailers validation (Section 8.1)
+      FL.Count := 1;
+      FL.Items (1) := Make_Field_From_String ("foo", "bar");
+      Validate_Trailers (FL, True, 1, Stat);
+      Assert (Is_OK (Stat), "Valid trailer with END_STREAM accepted");
+      Validate_Trailers (FL, False, 1, Stat);
+      Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
+              "Trailer without END_STREAM rejected");
+
+      --  Cookie recombination (Section 8.2.3)
+      FL.Count := 3;
+      FL.Items (1) := Make_Field_From_String ("cookie", "a=b");
+      FL.Items (2) := Make_Field_From_String ("cookie", "c=d");
+      FL.Items (3) := Make_Field_From_String ("cookie", "e=f");
+      Combine_Cookie_Headers (FL, Cookies, Out_Len, OK);
+      Assert (OK and then Out_Len = 13
+              and then Octets_Equal_String
+                         (Cookies (0 .. Out_Len - 1), "a=b; c=d; e=f"),
+              "Cookie fields recombined with '; '");
+   end Test_Fields;
+
 begin
    Test_Types;
    Test_Frames;
@@ -614,5 +726,6 @@ begin
    Test_Flow_Control;
    Test_Streams;
    Test_HPACK;
+   Test_Fields;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;
