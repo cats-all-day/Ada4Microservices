@@ -208,3 +208,32 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Test_Reader` covering both RFC 8259 Section 13 examples, top-level primitives, strict whitespace, BOM strict vs lenient, structural/literal rejections, exact vs exceeded `Max_Depth`, and `Skip_Value` in a zero-allocation streaming struct deserialization loop)
 
 ---
+
+### Iteration 17 — `JSON_Parser.Document` (`Append_Pool_Raw`, `Append_Pool_String`, `Append_Node`)
+- **Gate:** `build`
+- **Check / Message:** `GNAT BUG DETECTED: 16.1.0 in gimplify_expr, at gimplify.cc:21334 Error detected around json_parser-document.adb:126:38` (`and then Doc.Nodes = Doc'Old.Nodes`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Writing `Doc.Nodes = Doc'Old.Nodes` under `-gnata` forces GNAT 16.1.0 to snapshot the entire discriminated record `Doc'Old` containing discriminant-dependent arrays, triggering a GCC gimplifier ICE (and unnecessary stack copy). `Parse` only needs `Doc.Count = Doc.Count'Old` and `Doc.Pool_Used >= Doc.Pool_Used'Old` (both already scalar attributes).
+- **Fix / Diff Summary:** Removed `Doc.Nodes = Doc'Old.Nodes` from `Append_Pool_Raw` and `Append_Pool_String`, and changed `Doc'Old.Count` / `Doc'Old.Pool_Used` to scalar `Doc.Count'Old` / `Doc.Pool_Used'Old` across `json_parser-document.adb`.
+- **Outcome:** Re-running `build`, `gnatprove -u json_parser-document.adb`, and `alr test`.
+
+### Iteration 18 — `JSON_Parser.Document.Parse`
+- **Gate:** `gnatprove` (`-u json_parser-document.adb`, after `build` PASS)
+- **Check / Message:** `json_parser-document.adb:457:22`: `error: cannot untangle node N_IF_EXPRESSION` (`(if Pending_Has_Key then Pending_Key_Span else (First => 1, Length => 0))` inside `New_Node` record aggregate)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** GNATprove's frontend untangling pass rejects conditional expressions nested directly inside a record aggregate component association in `Parse`.
+- **Fix / Diff Summary:** Extracted `Node_Kind` and `Node_Key_Span` into local variables before constructing the `New_Node` aggregate in `json_parser-document.adb`.
+- **Outcome:** Re-running `build`, `gnatprove -u json_parser-document.adb`, and `alr test`.
+
+### Iteration 19 — `Test_JSON_Parser.Test_Document`
+- **Gate:** `test` (after `json_parser-document.adb` proved 286/286 checks)
+- **Check / Message:** `test_json_parser.adb:855:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Comment line 855 in `tests/src/test_json_parser.adb` was 80 columns wide (exceeding the 79-column `-gnatyg` limit by 1 character).
+- **Fix / Diff Summary:** Shortened comment on line 855 in `tests/src/test_json_parser.adb`.
+- **Outcome:** Running full-crate Milestone 5 gates (`build`, full `gnatprove`, `test`).
+
+### Milestone 5 — `JSON_Parser.Document` & Full-Crate SPARK Gold Verification (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1236/1236 checks proved, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`Test_Types`, `Test_UTF8`, `Test_Strings`, `Test_Numbers`, `Test_Reader`, `Test_Document` covering both RFC 8259 Section 13 examples, self-containment after zeroing `Input`, escaped/duplicate keys, node/pool capacity errors, and out-of-order Ada record deserialization)

@@ -6,6 +6,7 @@ with JSON_Parser.UTF8;
 with JSON_Parser.Strings;
 with JSON_Parser.Numbers;
 with JSON_Parser.Reader;
+with JSON_Parser.Document;
 
 procedure Test_JSON_Parser is
    use type Interfaces.Unsigned_8;
@@ -18,6 +19,7 @@ procedure Test_JSON_Parser is
    use JSON_Parser.Strings;
    use JSON_Parser.Numbers;
    use JSON_Parser.Reader;
+   use JSON_Parser.Document;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
@@ -25,6 +27,7 @@ procedure Test_JSON_Parser is
    procedure Test_Strings;
    procedure Test_Numbers;
    procedure Test_Reader;
+   procedure Test_Document;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -754,11 +757,216 @@ procedure Test_JSON_Parser is
               "Deser extracted expected values");
    end Test_Reader;
 
+   procedure Test_Document is
+      type Config_Record is record
+         Port    : Interfaces.Integer_64   := 0;
+         Ratio   : Interfaces.IEEE_Float_64 := 0.0;
+         Enabled : Boolean                 := False;
+         Host    : Octet_Array (1 .. 32)   := [others => 0];
+         Host_Len : Byte_Count             := 0;
+      end record;
+
+      procedure Deserialize_Config
+        (Doc    : Document;
+         Cfg    : out Config_Record;
+         OK     : out Boolean);
+
+      procedure Deserialize_Config
+        (Doc    : Document;
+         Cfg    : out Config_Record;
+         OK     : out Boolean)
+      is
+         R, N : Node_Index;
+         Stat : Parse_Status;
+      begin
+         Cfg :=
+           (Port     => 0,
+            Ratio    => 0.0,
+            Enabled  => False,
+            Host     => [others => 0],
+            Host_Len => 0);
+         OK := False;
+         if not Doc.Parsed or else Kind (Doc, Root (Doc)) /= Kind_Object then
+            return;
+         end if;
+         R := Root (Doc);
+
+         N := Find_Member (Doc, R, "port");
+         if N = No_Node or else Kind (Doc, N) /= Kind_Number then
+            return;
+         end if;
+         Get_Int64 (Doc, N, Cfg.Port, Stat);
+         if not Is_OK (Stat) then
+            return;
+         end if;
+
+         N := Find_Member (Doc, R, "ratio");
+         if N = No_Node or else Kind (Doc, N) /= Kind_Number then
+            return;
+         end if;
+         Get_Float64 (Doc, N, Cfg.Ratio, Stat);
+         if not Is_OK (Stat) then
+            return;
+         end if;
+
+         N := Find_Member (Doc, R, "enabled");
+         if N = No_Node or else Kind (Doc, N) /= Kind_Bool then
+            return;
+         end if;
+         Cfg.Enabled := Get_Bool (Doc, N);
+
+         N := Find_Member (Doc, R, "host");
+         if N = No_Node or else Kind (Doc, N) /= Kind_String then
+            return;
+         end if;
+         Copy_String (Doc, N, Cfg.Host, Cfg.Host_Len, Stat);
+         if not Is_OK (Stat) then
+            return;
+         end if;
+
+         OK := True;
+      end Deserialize_Config;
+
+      Img_Data   : Octet_Array := From_String (RFC_Image_JSON);
+      Img_Doc    : Document (Max_Nodes => 64, Max_Pool_Bytes => 512);
+      Geo_Data   : constant Octet_Array := From_String (RFC_Geo_JSON);
+      Geo_Doc    : Document (Max_Nodes => 64, Max_Pool_Bytes => 512);
+      Esc_Data   : constant Octet_Array :=
+        From_String ("{""a\\b"":10,""a\u005Cb"":20,""c"":30}");
+      Esc_Doc    : Document (Max_Nodes => 16, Max_Pool_Bytes => 128);
+      Tiny_N_Doc : Document (Max_Nodes => 2, Max_Pool_Bytes => 128);
+      Tiny_P_Doc : Document (Max_Nodes => 16, Max_Pool_Bytes => 4);
+      Cfg_Data   : constant Octet_Array := From_String
+        ("{""enabled"":true,""host"":""api.local""," &
+         """ratio"":0.75,""port"":8443}");
+      Cfg_Doc    : Document (Max_Nodes => 16, Max_Pool_Bytes => 128);
+      Cfg        : Config_Record;
+      Cfg_OK     : Boolean;
+      Stat       : Parse_Status;
+      R, Img, Th : Node_Index;
+      IDs, Elem  : Node_Index;
+      I_Val      : Interfaces.Integer_64;
+      F_Val      : Interfaces.IEEE_Float_64;
+      Str_Buf    : Octet_Array (1 .. 64) := [others => 0];
+      Written    : Byte_Count;
+      Expected_IDs : constant array (0 .. 3) of Interfaces.Integer_64 :=
+        [116, 943, 234, 38793];
+   begin
+      --  Parse RFC 8259 Image example, then zero Input (self-containment)
+      Parse (Img_Data, Img_Doc, Stat);
+      Assert (Is_OK (Stat) and then Img_Doc.Parsed, "Image DOM parse");
+      Img_Data := [others => 0];
+
+      R := Root (Img_Doc);
+      Assert (Kind (Img_Doc, R) = Kind_Object, "Image root object");
+      Assert (not Has_Duplicate_Keys (Img_Doc, R), "Image root unique keys");
+      Img := Find_Member (Img_Doc, R, "Image");
+      Assert (Img /= No_Node and then Kind (Img_Doc, Img) = Kind_Object,
+              "Image member");
+      Assert (Key_Equals (Img_Doc, Img, "Image"), "Key_Equals Image");
+
+      Get_Int64 (Img_Doc, Find_Member (Img_Doc, Img, "Width"), I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 800, "Image Width = 800");
+      Get_Int64 (Img_Doc, Find_Member (Img_Doc, Img, "Height"), I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 600, "Image Height = 600");
+      Assert (String_Equals (Img_Doc, Find_Member (Img_Doc, Img, "Title"),
+                             "View from 15th Floor"),
+              "Image Title");
+      Assert (not Get_Bool (Img_Doc, Find_Member (Img_Doc, Img, "Animated")),
+              "Image Animated = false");
+
+      Th := Find_Member (Img_Doc, Img, "Thumbnail");
+      Assert (Th /= No_Node and then Kind (Img_Doc, Th) = Kind_Object,
+              "Thumbnail object");
+      Copy_String (Img_Doc, Find_Member (Img_Doc, Th, "Url"),
+                   Str_Buf, Written, Stat);
+      Assert (Is_OK (Stat)
+              and then To_String (Str_Buf (1 .. Written)) =
+                       "http://www.example.com/image/481989943",
+              "Thumbnail Url");
+      Get_Int64 (Img_Doc, Find_Member (Img_Doc, Th, "Height"), I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 125, "Thumbnail Height = 125");
+      Get_Int64 (Img_Doc, Find_Member (Img_Doc, Th, "Width"), I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 100, "Thumbnail Width = 100");
+
+      IDs := Find_Member (Img_Doc, Img, "IDs");
+      Assert (IDs /= No_Node and then Child_Count (Img_Doc, IDs) = 4,
+              "IDs array length 4");
+      for K in 0 .. 3 loop
+         Elem := Array_Element (Img_Doc, IDs, K);
+         Assert (Elem /= No_Node, "IDs element exists");
+         Get_Int64 (Img_Doc, Elem, I_Val, Stat);
+         Assert (Is_OK (Stat) and then I_Val = Expected_IDs (K),
+                 "IDs element value");
+      end loop;
+      Assert (Array_Element (Img_Doc, IDs, 4) = No_Node,
+              "IDs out of bounds returns No_Node");
+
+      --  Parse RFC 8259 Geo array example
+      Parse (Geo_Data, Geo_Doc, Stat);
+      Assert (Is_OK (Stat) and then Geo_Doc.Parsed, "Geo DOM parse");
+      R := Root (Geo_Doc);
+      Assert (Kind (Geo_Doc, R) = Kind_Array
+              and then Child_Count (Geo_Doc, R) = 2,
+              "Geo array len 2");
+      Elem := Array_Element (Geo_Doc, R, 0);
+      Assert (String_Equals (Geo_Doc, Find_Member (Geo_Doc, Elem, "City"),
+                             "SAN FRANCISCO"),
+              "Geo[0] City");
+      Get_Float64 (Geo_Doc, Find_Member (Geo_Doc, Elem, "Latitude"),
+                   F_Val, Stat);
+      Assert (Is_OK (Stat) and then abs (F_Val - 37.7668) < 1.0E-12,
+              "Geo[0] Latitude");
+      Elem := Array_Element (Geo_Doc, R, 1);
+      Assert (String_Equals (Geo_Doc, Find_Member (Geo_Doc, Elem, "Zip"),
+                             "94085"),
+              "Geo[1] Zip");
+      Get_Float64 (Geo_Doc, Find_Member (Geo_Doc, Elem, "Longitude"),
+                   F_Val, Stat);
+      Assert (Is_OK (Stat) and then abs (F_Val - (-122.026020)) < 1.0E-12,
+              "Geo[1] Longitude");
+
+      --  Escaped key lookup & duplicate key semantics
+      Parse (Esc_Data, Esc_Doc, Stat);
+      Assert (Is_OK (Stat), "Escaped/duplicate DOM parse");
+      R := Root (Esc_Doc);
+      Assert (Has_Duplicate_Keys (Esc_Doc, R), "Duplicate keys detected");
+      Get_Int64 (Esc_Doc, Find_Member (Esc_Doc, R, "a\b"), I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 20,
+              "Find_Member returns last duplicate key");
+      Get_Int64 (Esc_Doc, Find_First_Member (Esc_Doc, R, "a\b"),
+                 I_Val, Stat);
+      Assert (Is_OK (Stat) and then I_Val = 10,
+              "Find_First_Member returns first duplicate key");
+
+      --  Capacity exceeded errors
+      Parse (From_String ("[1,2,3]"), Tiny_N_Doc, Stat);
+      Assert (Stat.Error = Error_Node_Capacity_Exceeded
+              and then not Tiny_N_Doc.Parsed,
+              "Node capacity exceeded");
+      Parse (From_String ("""hello"""), Tiny_P_Doc, Stat);
+      Assert (Stat.Error = Error_String_Capacity_Exceeded
+              and then not Tiny_P_Doc.Parsed,
+              "Pool capacity exceeded");
+
+      --  End-to-end Ada record deserialization (out-of-order fields)
+      Parse (Cfg_Data, Cfg_Doc, Stat);
+      Assert (Is_OK (Stat), "Config DOM parse");
+      Deserialize_Config (Cfg_Doc, Cfg, Cfg_OK);
+      Assert (Cfg_OK, "Deserialize_Config OK");
+      Assert (Cfg.Port = 8443
+              and then Cfg.Enabled
+              and then abs (Cfg.Ratio - 0.75) < 1.0E-12
+              and then To_String (Cfg.Host (1 .. Cfg.Host_Len)) = "api.local",
+              "Deserialized config record values");
+   end Test_Document;
+
 begin
    Test_Types;
    Test_UTF8;
    Test_Strings;
    Test_Numbers;
    Test_Reader;
+   Test_Document;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_JSON_Parser;
