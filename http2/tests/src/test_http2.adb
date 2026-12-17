@@ -5,6 +5,8 @@ with HTTP2.Frames;
 with HTTP2.Settings;
 with HTTP2.Flow_Control;
 with HTTP2.Streams;
+with HTTP2.HPACK_Huffman;
+with HTTP2.HPACK;
 
 procedure Test_HTTP2 is
    use type Interfaces.Unsigned_8;
@@ -15,6 +17,8 @@ procedure Test_HTTP2 is
    use HTTP2.Settings;
    use HTTP2.Flow_Control;
    use HTTP2.Streams;
+   use HTTP2.HPACK_Huffman;
+   use HTTP2.HPACK;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
@@ -22,6 +26,7 @@ procedure Test_HTTP2 is
    procedure Test_Settings;
    procedure Test_Flow_Control;
    procedure Test_Streams;
+   procedure Test_HPACK;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -459,11 +464,155 @@ procedure Test_HTTP2 is
               "Closing stream decrements Active_Peer_Count");
    end Test_Streams;
 
+   procedure Test_HPACK is
+      Buf      : Octet_Array (0 .. 511) := [others => 0];
+      Pos      : Natural;
+      Int_Val  : UInt32;
+      OK       : Boolean;
+      Stat     : Protocol_Status;
+      Enc_Ctx  : HPACK_Context := Init_Context;
+      Dec_Ctx  : HPACK_Context := Init_Context;
+      Req_List : Field_List := Empty_Field_List;
+      Out_List : Field_List;
+      Out_Len  : Natural;
+
+      function Field_Equals
+        (F    : Field_Line;
+         Name : String;
+         Val  : String) return Boolean;
+
+      function Field_Equals
+        (F    : Field_Line;
+         Name : String;
+         Val  : String) return Boolean
+      is
+         Target : constant Field_Line := Make_Field_From_String (Name, Val);
+      begin
+         if F.Name_Len /= Target.Name_Len
+           or else F.Value_Len /= Target.Value_Len
+         then
+            return False;
+         end if;
+         for I in 1 .. F.Name_Len loop
+            if F.Name (I) /= Target.Name (I) then
+               return False;
+            end if;
+         end loop;
+         for I in 1 .. F.Value_Len loop
+            if F.Value (I) /= Target.Value (I) then
+               return False;
+            end if;
+         end loop;
+         return True;
+      end Field_Equals;
+   begin
+      --  RFC 7541 Appendix C.1 integer vectors: 10 (5-bit), 1337 (5-bit)
+      Pos := 0;
+      Encode_Integer (10, 5, 16#60#, Buf, Pos, OK);
+      Assert (OK and then Pos = 1 and then Buf (0) = 16#6A#,
+              "HPACK integer C.1.1 (10 in 5-bit prefix)");
+      Pos := 0;
+      Decode_Integer (Buf (0 .. 0), Pos, 5, Int_Val, Stat);
+      Assert (Is_OK (Stat) and then Int_Val = 10 and then Pos = 1,
+              "HPACK decode C.1.1");
+
+      Pos := 0;
+      Encode_Integer (1_337, 5, 16#00#, Buf, Pos, OK);
+      Assert (OK and then Pos = 3 and then Buf (0) = 16#1F#
+              and then Buf (1) = 16#9A# and then Buf (2) = 16#0A#,
+              "HPACK integer C.1.2 (1337 in 5-bit prefix)");
+      Pos := 0;
+      Decode_Integer (Buf (0 .. 2), Pos, 5, Int_Val, Stat);
+      Assert (Is_OK (Stat) and then Int_Val = 1_337 and then Pos = 3,
+              "HPACK decode C.1.2");
+
+      --  RFC 7541 Appendix C.4.1 Huffman example ("www.example.com")
+      declare
+         Www_Huff : constant Octet_Array (0 .. 11) :=
+           [16#F1#, 16#E3#, 16#C2#, 16#E5#, 16#F2#, 16#3A#,
+            16#6B#, 16#A0#, 16#AB#, 16#90#, 16#F4#, 16#FF#];
+         Plain    : Octet_Array (0 .. 31) := [others => 0];
+         Reenc    : Octet_Array (0 .. 31) := [others => 0];
+         Bad_Pad  : constant Octet_Array (0 .. 0) := [16#00#];
+         EOS_Pad  : constant Octet_Array (0 .. 3) :=
+           [16#FF#, 16#FF#, 16#FF#, 16#FF#];
+      begin
+         Huffman_Decode (Www_Huff, Plain, Out_Len, Stat);
+         Assert (Is_OK (Stat) and then Out_Len = 15,
+                 "Huffman decoded www.example.com (15 octets)");
+         Huffman_Encode (Plain (0 .. Out_Len - 1), Reenc, Out_Len, OK);
+         Assert (OK and then Out_Len = 12
+                 and then Reenc (0 .. 11) = Www_Huff,
+                 "Huffman re-encoded matches RFC 7541 C.4.1");
+
+         --  Non-1 padding and EOS symbol rejection (Section 5.2)
+         Huffman_Decode (Bad_Pad, Plain, Out_Len, Stat);
+         Assert (Stat = Make_Connection_Error (Err_Compression_Error),
+                 "Huffman non-1 padding rejected");
+         Huffman_Decode (EOS_Pad, Plain, Out_Len, Stat);
+         Assert (Stat = Make_Connection_Error (Err_Compression_Error),
+                 "Huffman EOS / >7-bit padding rejected");
+      end;
+
+      --  RFC 7541 Appendix C.4.1 full request decode
+      declare
+         C41 : constant Octet_Array (0 .. 16) :=
+           [16#82#, 16#86#, 16#84#, 16#41#, 16#8C#, 16#F1#, 16#E3#,
+            16#C2#, 16#E5#, 16#F2#, 16#3A#, 16#6B#, 16#A0#, 16#AB#,
+            16#90#, 16#F4#, 16#FF#];
+      begin
+         Decode_Field_Block (Dec_Ctx, C41, Out_List, Stat);
+         Assert (Is_OK (Stat) and then Out_List.Count = 4
+                 and then Field_Equals (Out_List.Items (1), ":method", "GET")
+                 and then Field_Equals
+                            (Out_List.Items (4), ":authority",
+                             "www.example.com")
+                 and then Dec_Ctx.Count = 1
+                 and then Dec_Ctx.Current_Size = 57,
+                 "HPACK decoded C.4.1 + inserted dynamic entry (57 bytes)");
+      end;
+
+      --  Round-trip encode -> decode with dynamic table reuse
+      Req_List.Count := 5;
+      Req_List.Items (1) := Make_Field_From_String (":method", "GET");
+      Req_List.Items (2) := Make_Field_From_String (":scheme", "https");
+      Req_List.Items (3) := Make_Field_From_String (":path", "/hello");
+      Req_List.Items (4) :=
+        Make_Field_From_String (":authority", "spark.example.com");
+      Req_List.Items (5) :=
+        Make_Field_From_String ("x-custom", "verified-value");
+
+      Dec_Ctx := Init_Context;
+      Encode_Field_Block (Enc_Ctx, Req_List, True, Buf, Out_Len, OK);
+      Assert (OK and then Out_Len > 0, "HPACK encoded request");
+      Decode_Field_Block (Dec_Ctx, Buf (0 .. Out_Len - 1), Out_List, Stat);
+      Assert (Is_OK (Stat) and then Out_List.Count = 5
+              and then Field_Equals (Out_List.Items (3), ":path", "/hello")
+              and then Field_Equals
+                         (Out_List.Items (5), "x-custom", "verified-value"),
+              "HPACK encode->decode round-trip");
+
+      --  RFC 9113 Section 4.3.1: mandatory Dynamic Table Size Update
+      Notify_Settings_Table_Size_Change (Dec_Ctx, 256, 256, False);
+      Decode_Field_Block (Dec_Ctx, [16#82#], Out_List, Stat);
+      Assert (Stat = Make_Connection_Error (Err_Compression_Error),
+              "Sec 4.3.1: missing table size update -> COMPRESSION_ERROR");
+
+      Notify_Settings_Table_Size_Change (Enc_Ctx, 256, 256, True);
+      Encode_Field_Block (Enc_Ctx, Req_List, True, Buf, Out_Len, OK);
+      Assert (OK, "Encoder emitted Section 4.3.1 table size update");
+      Decode_Field_Block (Dec_Ctx, Buf (0 .. Out_Len - 1), Out_List, Stat);
+      Assert (Is_OK (Stat) and then Out_List.Count = 5
+              and then Dec_Ctx.Max_Size = 256,
+              "Decoder accepted Section 4.3.1 table size update");
+   end Test_HPACK;
+
 begin
    Test_Types;
    Test_Frames;
    Test_Settings;
    Test_Flow_Control;
    Test_Streams;
+   Test_HPACK;
    Ada.Text_IO.Put_Line ("PASS: All HTTP2 tests passed.");
 end Test_HTTP2;

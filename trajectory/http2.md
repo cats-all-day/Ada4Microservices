@@ -204,3 +204,81 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 14 — `HTTP2.HPACK_Huffman` & `HTTP2.HPACK`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-hpack.adb:218..278`: `error: non-preelaborable call not allowed in preelaborated unit`
+  - `http2-hpack_huffman.ads` (generated table lines): `(style) space not allowed [-gnatyt]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `HTTP2.HPACK` is `Pure`, which forbids elaboration-time function calls (`Make_SP`) in `Static_Table` constant aggregates.
+  2. The generated `Decode_Trie` lines in `http2-hpack_huffman.ads` padded integers and `True ` with leading/trailing spaces inside `(...)`, violating `-gnatyt`.
+- **Fix / Diff Summary:**
+  1. Regenerated `http2-hpack_huffman.ads` without padding spaces inside `(...)` or after `=>` (`{idx} => ({c0}, {c1}, {leaf}, {sym})`).
+  2. Replaced `Static_Table` constant array in `http2-hpack.adb` with a `case Index is` dispatch calling `Make_Field_From_String` inside `Get_Static_Entry`, preserving `Pure` purity.
+- **Outcome:** Re-running gates.
+
+### Iteration 15 — `HTTP2.HPACK`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2-hpack.ads:46:27: error: non-static constant in preelaborated unit`
+  - `http2-hpack.adb:420:24: error: attribute "OLD" can only appear in postcondition`
+  - `http2-hpack.adb:498:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `Empty_Field_List` in a `Pure` spec cannot reference non-static record constant `Empty_Field`.
+  2. `'Old` cannot be used inside a subprogram body; a local constant `Was_Pending` is needed.
+  3. Line 498 of `http2-hpack.adb` was 80 characters.
+- **Fix / Diff Summary:**
+  1. Inlined the aggregate inside `Empty_Field_List` in `http2-hpack.ads`.
+  2. Captured `Was_Pending : constant Boolean := Ctx.Pending_Size_Update_Req;` in `Notify_Settings_Table_Size_Change` and wrapped line 498 in `http2-hpack.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 16 — `HTTP2.HPACK`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2-hpack.adb:84, 91`: `range check might fail` on `Octet (Value)` and `Octet (Max_Prefix)` in `Encode_Integer`.
+  - `http2-hpack.adb:155`: `loop invariant might not be preserved` on `Shift_Bits <= 28` in `Decode_Integer`.
+  - `http2-hpack.ads:92`: `postcondition might fail, cannot prove Pos > Pos'Old` in `Decode_Integer`.
+  - `http2-hpack.adb:481`: `precondition might fail, cannot prove Input'Length <= Natural (Max_Max_Frame_Size)` in `Decode_String`.
+  - `http2-hpack.adb:533`: `loop variant might fail` in `Decode_Field_Block`.
+  - `http2-hpack.adb:603`: `warning: unused assignment` (`Item := Empty_Field`).
+  - `http2-hpack.adb:726`: `warning: initialization of "Huff_Buf" has no effect`.
+  - `http2-hpack.ads:142, 148, 168`: `postcondition might fail` on `Resize_Dynamic_Table`, `Insert_Dynamic`, `Notify_Settings_Table_Size_Change`.
+- **Counterexample (if any):** Provers reached 5s timeout (1105/1114 checks proved).
+- **Diagnosis:**
+  1. `2**Prefix - 1` uses symbolic exponentiation, obscuring concrete bounds `1 .. 255` in `Encode_Integer` and `Decode_Integer`.
+  2. `Decode_Integer` loop needed `Cur_Pos > Pos` in its `Loop_Invariant` and `Shift_Bits <= 28` placement before the exit/increment guard.
+  3. `Decode_String` lacked `Input'Length <= Natural (Max_Max_Frame_Size)` in `Pre` and `Pos > Pos'Old` in `Post`.
+  4. `Resize_Dynamic_Table` and `Insert_Dynamic` `while` loops lacked `Loop_Invariant (Ctx.Max_Size = ...)` and `Loop_Invariant (Ctx.Protocol_Max_Size = ...)`.
+  5. Redundant initializations on `Item` and `Huff_Buf` triggered `--warnings=error`.
+- **Fix / Diff Summary:**
+  1. Replaced `2**Prefix - 1` with explicit `Prefix_Mask (Prefix)` `case` expression returning concrete `1 .. 255`.
+  2. Added `Loop_Invariant (Cur_Pos > Pos)` and `Shift_Bits <= 28` in `Decode_Integer`.
+  3. Added `Input'Length <= Natural (Max_Max_Frame_Size)` and `Pos > Pos'Old` to `Decode_String`.
+  4. Added `Ctx.Max_Size` and `Ctx.Protocol_Max_Size` loop invariants in `Resize_Dynamic_Table` and `Insert_Dynamic`.
+  5. Removed redundant `Item := Empty_Field` and `Huff_Buf` initialization.
+- **Outcome:** Re-running gates (1105/1114 checks proved prior to edit, 9 remaining).
+
+### Iteration 17 — `HTTP2.HPACK` & `Test_HPACK`
+- **Gate:** `gnatprove` & `test`
+- **Check / Message:**
+  - `http2-hpack.adb:165:33`: `medium: loop invariant might not be preserved by an arbitrary iteration` (`Shift_Bits <= 28` in `Decode_Integer`).
+  - `http2-hpack.ads:168:28`: `medium: postcondition might fail, cannot prove Ctx.Protocol_Max_Size = New_Protocol_Max` in `Notify_Settings_Table_Size_Change`.
+  - `test_http2.adb:560:12`: `warning: expected 20 elements; found 17 elements` (`C41` declared `0 .. 19` instead of `0 .. 16`).
+- **Counterexample (if any):** Provers reached 5s timeout (2 checks remaining).
+- **Diagnosis:**
+  1. In `Decode_Integer`, `Shift_Bits <= 28` does not constrain `Shift_Bits` to multiples of 7 (`0 | 7 | 14 | 21 | 28`), so an arbitrary value like `22 < 28` allows `22 + 7 = 29 > 28`; adding `Shift_Bits mod 7 = 0` (or `Shift_Bits in 0 | 7 | 14 | 21 | 28`) makes `Shift_Bits < 28` imply `Shift_Bits <= 21`.
+  2. `Resize_Dynamic_Table`'s postcondition omitted `Ctx.Protocol_Max_Size = Ctx'Old.Protocol_Max_Size`, so `Notify_Settings_Table_Size_Change` could not prove `Ctx.Protocol_Max_Size = New_Protocol_Max` after calling it.
+  3. `C41` in `Test_HPACK` had 17 octets, so its range must be `0 .. 16`.
+- **Fix / Diff Summary:** Handing back to plan mode (second `gnatprove` failure on `HTTP2.HPACK`) to approve these three 1-line fixes.
+- **Outcome:** 2 `gnatprove` checks remaining (all other `HTTP2.HPACK` and `HTTP2.HPACK_Huffman` subprograms proved).
+
+### Milestone 6 — `HTTP2.HPACK_Huffman` & `HTTP2.HPACK` (PASS)
+- **Fix Applied:** Replaced `Shift_Bits <= 28` with `Shift_Bits in 0 | 7 | 14 | 21 | 28` in `Decode_Integer`, added `Ctx.Protocol_Max_Size = Ctx'Old.Protocol_Max_Size` to `Resize_Dynamic_Table`'s postcondition, and fixed `C41` slice length in `Test_HPACK`.
+- **Build (`alr build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr gnatprove -- --level=2 --mode=all --warnings=error`):** PASS (1124/1124 checks proved, 0 unproved)
+- **Test (`alr test`):** PASS (`Test_Types`, `Test_Frames`, `Test_Settings`, `Test_Flow_Control`, `Test_Streams`, `Test_HPACK` covering RFC 7541 Appendix C.1/C.4 vectors, invalid Huffman padding/EOS, dynamic table insertion/round-trip, and RFC 9113 Sec 4.3.1 Dynamic Table Size Update enforcement)
+
+---
+
