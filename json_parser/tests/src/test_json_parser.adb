@@ -4,18 +4,24 @@ with JSON_Parser;
 with JSON_Parser.Types;
 with JSON_Parser.UTF8;
 with JSON_Parser.Strings;
+with JSON_Parser.Numbers;
 
 procedure Test_JSON_Parser is
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_32;
    use JSON_Parser.Types;
+   use type Interfaces.Integer_64;
+   use type Interfaces.Unsigned_64;
+   use type Interfaces.IEEE_Float_64;
    use JSON_Parser.UTF8;
    use JSON_Parser.Strings;
+   use JSON_Parser.Numbers;
 
    procedure Assert (Condition : Boolean; Label : String);
    procedure Test_Types;
    procedure Test_UTF8;
    procedure Test_Strings;
+   procedure Test_Numbers;
 
    procedure Assert (Condition : Boolean; Label : String) is
    begin
@@ -314,9 +320,250 @@ procedure Test_JSON_Parser is
                              "EOF after high surrogate");
    end Test_Strings;
 
+   procedure Test_Numbers is
+      procedure Expect_Scan_Valid
+        (Text    : String;
+         Minus   : Boolean;
+         Frac    : Boolean;
+         Exp     : Boolean;
+         Label   : String);
+      procedure Expect_Scan_Invalid (Text : String; Label : String);
+      procedure Expect_Int64
+        (Text     : String;
+         Expected : Interfaces.Integer_64;
+         Label    : String);
+      procedure Expect_Int64_Err
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String);
+      procedure Expect_UInt64
+        (Text     : String;
+         Expected : Interfaces.Unsigned_64;
+         Label    : String);
+      procedure Expect_UInt64_Err
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String);
+      procedure Expect_Float64
+        (Text     : String;
+         Expected : Interfaces.IEEE_Float_64;
+         Rel_Tol  : Interfaces.IEEE_Float_64;
+         Label    : String);
+
+      procedure Expect_Scan_Valid
+        (Text    : String;
+         Minus   : Boolean;
+         Frac    : Boolean;
+         Exp     : Boolean;
+         Label   : String)
+      is
+         Data     : constant Octet_Array := From_String (Text);
+         Info     : Number_Token_Info;
+         Next_Pos : Cursor_Index;
+         Status   : Parse_Status;
+      begin
+         Scan_Number (Data, Data'First, Info, Next_Pos, Status);
+         Assert (Is_OK (Status), Label & " scan OK");
+         Assert (Next_Pos = Data'Last + 1, Label & " full span");
+         Assert (Info.Flags.Has_Minus = Minus, Label & " Has_Minus");
+         Assert (Info.Flags.Has_Fraction = Frac, Label & " Has_Fraction");
+         Assert (Info.Flags.Has_Exponent = Exp, Label & " Has_Exponent");
+      end Expect_Scan_Valid;
+
+      procedure Expect_Scan_Invalid (Text : String; Label : String) is
+         Data     : constant Octet_Array := From_String (Text);
+         Info     : Number_Token_Info;
+         Next_Pos : Cursor_Index;
+         Status   : Parse_Status;
+      begin
+         Scan_Number (Data, Data'First, Info, Next_Pos, Status);
+         Assert (Status.Error = Error_Invalid_Number, Label & " invalid");
+         Assert (Next_Pos = Data'First, Label & " Next_Pos unchanged");
+      end Expect_Scan_Invalid;
+
+      procedure Expect_Int64
+        (Text     : String;
+         Expected : Interfaces.Integer_64;
+         Label    : String)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Val    : Interfaces.Integer_64;
+         Status : Parse_Status;
+      begin
+         Parse_Int64
+           (Data, (First => 1, Length => Data'Length), Val, Status);
+         Assert (Is_OK (Status) and then Val = Expected, Label);
+      end Expect_Int64;
+
+      procedure Expect_Int64_Err
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Val    : Interfaces.Integer_64;
+         Status : Parse_Status;
+      begin
+         Parse_Int64
+           (Data, (First => 1, Length => Data'Length), Val, Status);
+         Assert (Status.Error = Expected_Err and then Val = 0, Label);
+      end Expect_Int64_Err;
+
+      procedure Expect_UInt64
+        (Text     : String;
+         Expected : Interfaces.Unsigned_64;
+         Label    : String)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Val    : Interfaces.Unsigned_64;
+         Status : Parse_Status;
+      begin
+         Parse_UInt64
+           (Data, (First => 1, Length => Data'Length), Val, Status);
+         Assert (Is_OK (Status) and then Val = Expected, Label);
+      end Expect_UInt64;
+
+      procedure Expect_UInt64_Err
+        (Text         : String;
+         Expected_Err : Error_Kind;
+         Label        : String)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Val    : Interfaces.Unsigned_64;
+         Status : Parse_Status;
+      begin
+         Parse_UInt64
+           (Data, (First => 1, Length => Data'Length), Val, Status);
+         Assert (Status.Error = Expected_Err and then Val = 0, Label);
+      end Expect_UInt64_Err;
+
+      procedure Expect_Float64
+        (Text     : String;
+         Expected : Interfaces.IEEE_Float_64;
+         Rel_Tol  : Interfaces.IEEE_Float_64;
+         Label    : String)
+      is
+         Data   : constant Octet_Array := From_String (Text);
+         Val    : Interfaces.IEEE_Float_64;
+         Status : Parse_Status;
+         Diff   : Interfaces.IEEE_Float_64;
+      begin
+         Parse_Float64
+           (Data, (First => 1, Length => Data'Length), Val, Status);
+         Assert (Is_OK (Status), Label & " float OK");
+         if Expected = 0.0 then
+            Assert (Val = 0.0, Label & " zero");
+         else
+            Diff := abs (Val - Expected);
+            Assert (Diff <= abs Expected * Rel_Tol, Label & " float tol");
+         end if;
+      end Expect_Float64;
+
+      F_Val  : Interfaces.IEEE_Float_64;
+      F_Stat : Parse_Status;
+      Ovf1   : constant Octet_Array := From_String ("1e309");
+      Ovf2   : constant Octet_Array := From_String ("1e400");
+      Ovf3   : constant Octet_Array := From_String ("1e9999999999999");
+      Ovf4   : constant Octet_Array := From_String ("1.8e308");
+   begin
+      --  Valid RFC 8259 number grammar
+      Expect_Scan_Valid ("0", False, False, False, "0");
+      Expect_Scan_Valid ("-0", True, False, False, "-0");
+      Expect_Scan_Valid ("1", False, False, False, "1");
+      Expect_Scan_Valid ("1234567890", False, False, False, "1234567890");
+      Expect_Scan_Valid ("-42", True, False, False, "-42");
+      Expect_Scan_Valid ("0.0", False, True, False, "0.0");
+      Expect_Scan_Valid ("0.123", False, True, False, "0.123");
+      Expect_Scan_Valid ("3.14159", False, True, False, "3.14159");
+      Expect_Scan_Valid ("1e0", False, False, True, "1e0");
+      Expect_Scan_Valid ("1e00", False, False, True, "1e00");
+      Expect_Scan_Valid ("1E+05", False, False, True, "1E+05");
+      Expect_Scan_Valid ("1e-10", False, False, True, "1e-10");
+      Expect_Scan_Valid ("-0.0e+0", True, True, True, "-0.0e+0");
+
+      --  Invalid RFC 8259 number grammar
+      Expect_Scan_Invalid ("00", "Leading zero 00");
+      Expect_Scan_Invalid ("01", "Leading zero 01");
+      Expect_Scan_Invalid ("-01", "Leading zero -01");
+      Expect_Scan_Invalid ("+1", "Leading plus +1");
+      Expect_Scan_Invalid ("-", "Bare minus");
+      Expect_Scan_Invalid (".5", "Leading dot");
+      Expect_Scan_Invalid ("-.5", "Minus dot");
+      Expect_Scan_Invalid ("1.", "Trailing dot");
+      Expect_Scan_Invalid ("1.e5", "Dot followed by e");
+      Expect_Scan_Invalid ("1e", "Bare e");
+      Expect_Scan_Invalid ("1e+", "Bare e+");
+      Expect_Scan_Invalid ("1e-", "Bare e-");
+      Expect_Scan_Invalid ("abc", "Non-digit");
+
+      --  Int64 exact bounds and errors
+      Expect_Int64 ("0", 0, "Int64 0");
+      Expect_Int64 ("-0", 0, "Int64 -0");
+      Expect_Int64 ("42", 42, "Int64 42");
+      Expect_Int64 ("-42", -42, "Int64 -42");
+      Expect_Int64 ("9223372036854775807", Interfaces.Integer_64'Last,
+                    "Int64 max");
+      Expect_Int64 ("-9223372036854775808", Interfaces.Integer_64'First,
+                    "Int64 min");
+      Expect_Int64_Err ("9223372036854775808", Error_Number_Out_Of_Range,
+                        "Int64 max + 1");
+      Expect_Int64_Err ("-9223372036854775809", Error_Number_Out_Of_Range,
+                        "Int64 min - 1");
+      Expect_Int64_Err ("1.0", Error_Type_Mismatch, "Int64 fraction");
+      Expect_Int64_Err ("1e2", Error_Type_Mismatch, "Int64 exponent");
+
+      --  UInt64 exact bounds and errors
+      Expect_UInt64 ("0", 0, "UInt64 0");
+      Expect_UInt64 ("18446744073709551615", Interfaces.Unsigned_64'Last,
+                     "UInt64 max");
+      Expect_UInt64_Err ("18446744073709551616", Error_Number_Out_Of_Range,
+                         "UInt64 max + 1");
+      Expect_UInt64_Err ("-1", Error_Number_Out_Of_Range, "UInt64 -1");
+      Expect_UInt64_Err ("-0", Error_Number_Out_Of_Range, "UInt64 -0");
+      Expect_UInt64_Err ("1.5", Error_Type_Mismatch, "UInt64 1.5");
+
+      --  Float64 normal, negative zero, extreme finite, subnormal, underflow
+      Expect_Float64 ("0.0", 0.0, 0.0, "Float64 0.0");
+      Expect_Float64 ("-0.0", 0.0, 0.0, "Float64 -0.0");
+      Expect_Float64 ("37.7668", 37.7668, 1.0E-14, "Float64 37.7668");
+      Expect_Float64 ("-122.3959", -122.3959, 1.0E-14, "Float64 -122.3959");
+      Expect_Float64 ("1e20", 1.0E20, 1.0E-14, "Float64 1e20");
+      Expect_Float64 ("1e-20", 1.0E-20, 1.0E-14, "Float64 1e-20");
+      Expect_Float64 ("1.797693134862315e308", 1.797693134862315E308,
+                      1.0E-14, "Float64 near max");
+      Parse_Float64
+        (From_String ("5e-324"), (First => 1, Length => 6), F_Val, F_Stat);
+      Assert (Is_OK (F_Stat) and then F_Val > 0.0 and then F_Val < 1.0E-307,
+              "Float64 subnormal 5e-324");
+      Expect_Float64 ("1e-400", 0.0, 0.0, "Float64 underflow to 0.0");
+
+      --  Float64 sign check on -0.0
+      Parse_Float64
+        (From_String ("-0.0"), (First => 1, Length => 4), F_Val, F_Stat);
+      Assert (Is_OK (F_Stat)
+              and then Interfaces.IEEE_Float_64'Copy_Sign (1.0, F_Val) < 0.0,
+              "Float64 -0.0 preserves negative sign");
+
+      --  Float64 overflow errors
+      Parse_Float64
+        (Ovf1, (First => 1, Length => Ovf1'Length), F_Val, F_Stat);
+      Assert (F_Stat.Error = Error_Number_Out_Of_Range, "Float64 1e309");
+      Parse_Float64
+        (Ovf2, (First => 1, Length => Ovf2'Length), F_Val, F_Stat);
+      Assert (F_Stat.Error = Error_Number_Out_Of_Range, "Float64 1e400");
+      Parse_Float64
+        (Ovf3, (First => 1, Length => Ovf3'Length), F_Val, F_Stat);
+      Assert (F_Stat.Error = Error_Number_Out_Of_Range,
+              "Float64 huge exp");
+      Parse_Float64
+        (Ovf4, (First => 1, Length => Ovf4'Length), F_Val, F_Stat);
+      Assert (F_Stat.Error = Error_Number_Out_Of_Range, "Float64 1.8e308");
+   end Test_Numbers;
+
 begin
    Test_Types;
    Test_UTF8;
    Test_Strings;
+   Test_Numbers;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_JSON_Parser;
