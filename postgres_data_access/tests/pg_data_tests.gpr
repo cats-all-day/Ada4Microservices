@@ -1,4 +1,5 @@
 with "../pg_data.gpr";
+with "../../postgres_connection_pooler/pg_pooler.gpr";
 with "pg_wire.gpr";
 
 project Pg_Data_Tests is
@@ -15,5 +16,9 @@ project Pg_Data_Tests is
          "-gnatyg",
          "-gnata");
    end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("-j0");
+   end Prove;
 
 end Pg_Data_Tests;

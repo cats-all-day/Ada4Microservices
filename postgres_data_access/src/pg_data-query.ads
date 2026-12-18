@@ -11,7 +11,7 @@ with PG_Data.Values;   use PG_Data.Values;
 with PG_Data.Protocol; use PG_Data.Protocol;
 
 package PG_Data.Query
-  with Pure, SPARK_Mode => On
+  with SPARK_Mode => On
 is
    use type Interfaces.Unsigned_8;
    use type Interfaces.Integer_32;
@@ -67,7 +67,6 @@ is
       type Row_Type is private;
       Default_Row     : Row_Type;
       Max_Rows        : Positive;
-      Overflow_Policy : Row_Overflow_Policy := Reject_Overflow;
       with procedure Map_Row
         (Row    : Row_View;
          Data   : Octet_Array;
@@ -103,13 +102,14 @@ is
 
       type Runner is record
          Exchange      : Query_Exchange;
-         Finished      : Boolean           := False;
-         Count         : Row_Count_Type    := 0;
-         Rows          : Row_Array         := [others => Default_Row];
-         Has_More_Rows : Boolean           := False;
-         Failed        : Boolean           := False;
-         Fail_Outcome  : Operation_Outcome := Outcome_OK;
-         Fail_Status   : Data_Status       := Data_OK;
+         Policy        : Row_Overflow_Policy := Reject_Overflow;
+         Finished      : Boolean             := False;
+         Count         : Row_Count_Type      := 0;
+         Rows          : Row_Array           := [others => Default_Row];
+         Has_More_Rows : Boolean             := False;
+         Failed        : Boolean             := False;
+         Fail_Outcome  : Operation_Outcome   := Outcome_OK;
+         Fail_Status   : Data_Status         := Data_OK;
       end record;
 
       function Runner_Valid (R : Runner) return Boolean is
@@ -123,7 +123,8 @@ is
 
       procedure Start
         (R               : out Runner;
-         Expect_Describe : Boolean := True)
+         Expect_Describe : Boolean             := True;
+         Overflow_Policy : Row_Overflow_Policy := Reject_Overflow)
         with Post => Runner_Valid (R)
                      and then not R.Finished
                      and then R.Count = 0
@@ -152,7 +153,8 @@ is
         (Buffer          : Octet_Array;
          Result          : out Query_Result;
          Consumed        : out Byte_Count;
-         Expect_Describe : Boolean := True)
+         Expect_Describe : Boolean             := True;
+         Overflow_Policy : Row_Overflow_Policy := Reject_Overflow)
         with Post =>
           (Result.Outcome /= Outcome_Protocol_Error) = Result.Has_Ready
           and then Consumed <= Buffer'Length

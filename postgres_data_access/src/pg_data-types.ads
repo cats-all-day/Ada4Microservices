@@ -69,7 +69,11 @@ is
 
    function Make_Ident (S : String) return Bounded_Ident
      with Pre  => S'Length <= Max_Ident_Length,
-          Post => Make_Ident'Result.Length = S'Length;
+          Post => Make_Ident'Result.Length = S'Length
+                  and then
+                    (for all K in 0 .. S'Length - 1 =>
+                       Make_Ident'Result.Data (1 + K) =
+                         Octet (Character'Pos (S (S'First + K))));
 
    subtype SQL_Length is Natural range 0 .. Max_SQL_Length;
    subtype SQL_Index is Positive range 1 .. Max_SQL_Length;

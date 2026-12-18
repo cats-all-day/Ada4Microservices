@@ -75,10 +75,12 @@ is
 
       procedure Start
         (R               : out Runner;
-         Expect_Describe : Boolean := True)
+         Expect_Describe : Boolean             := True;
+         Overflow_Policy : Row_Overflow_Policy := Reject_Overflow)
       is
       begin
          Begin_Exchange (R.Exchange, Expect_Describe => Expect_Describe);
+         R.Policy        := Overflow_Policy;
          R.Finished      := False;
          R.Count         := 0;
          R.Rows          := [others => Default_Row];
@@ -123,7 +125,7 @@ is
             when Event_Data_Row =>
                if not R.Failed then
                   if R.Count = Max_Rows then
-                     if Overflow_Policy = Track_Has_More then
+                     if R.Policy = Track_Has_More then
                         R.Has_More_Rows := True;
                      else
                         R.Failed       := True;
@@ -208,7 +210,8 @@ is
         (Buffer          : Octet_Array;
          Result          : out Query_Result;
          Consumed        : out Byte_Count;
-         Expect_Describe : Boolean := True)
+         Expect_Describe : Boolean             := True;
+         Overflow_Policy : Row_Overflow_Policy := Reject_Overflow)
       is
          R          : Runner;
          Offset     : Byte_Count := 0;
@@ -217,7 +220,10 @@ is
       begin
          Result   := Empty_Result;
          Consumed := 0;
-         Start (R, Expect_Describe => Expect_Describe);
+         Start
+           (R,
+            Expect_Describe => Expect_Describe,
+            Overflow_Policy => Overflow_Policy);
 
          while Offset < Buffer'Length and then not R.Finished loop
             pragma Loop_Invariant (Runner_Valid (R));

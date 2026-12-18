@@ -209,3 +209,148 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3235/3235 checks proved, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`, `Test_Schema_Validation`)
+
+### Iteration 16 — `PG_Data.CRUD_SQL` & `PG_Data.Repository` / `PG_Data.Query`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_data-crud_sql.ads:15,16`: `(style) this line is too long: 80 [-gnatyM]`
+  - `pg_data-crud_sql.ads:21`: `error: "OID_Unspecified" is not visible`
+  - `pg_data-repository.adb:14,17,19,20`: `error: non-static object name in preelaborated unit` (`Default_Entity`, `Max_Page_Size`, `Max_Rows` passed to generic subpackages/subtypes inside `Pure` units `PG_Data.Query` and `PG_Data.Repository`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `pg_data-crud_sql.ads` referenced `OID_Unspecified` without `with PG_Wire.Types; use PG_Wire.Types;`, and two field lines reached 80 chars.
+  2. In Ada, `with Pure` makes a unit preelaborated (RM 10.2.1), forbidding non-static generic formal objects (`Max_Rows`, `Default_Row`, `Max_Page_Size`, `Default_Entity`) in subtype ranges and nested generic instantiations. `PG_Data.Schema` only depended on `PG_Data.Query` for `Encode_Query`, which is a thin wrapper around `PG_Data.Protocol.Encode_Extended_Query`.
+- **Fix / Diff Summary:**
+  1. Added `with PG_Wire.Types; use PG_Wire.Types;` and wrapped lines 15-16 in `pg_data-crud_sql.ads`.
+  2. Removed `Pure` from `PG_Data.Query` and `PG_Data.Repository` (retaining `SPARK_Mode => On` and zero global state), and switched `PG_Data.Schema` (`pg_data-schema.adb`) to call `PG_Data.Protocol.Encode_Extended_Query` directly so `PG_Data.Schema` remains `Pure`.
+- **Outcome:** Pending re-run of `build` and `test`.
+
+### Iteration 17 — `PG_Data.CRUD_SQL`
+- **Gate:** `build`
+- **Check / Message:** `pg_data-crud_sql.adb:3:06`: `warning: redundant with clause in body [-gnatwr]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Wire.Types` was already `with`ed and `use`d in `pg_data-crud_sql.ads`.
+- **Fix / Diff Summary:** Removed redundant `with PG_Wire.Types; use PG_Wire.Types;` from `pg_data-crud_sql.adb`.
+- **Outcome:** Pending re-run of `build` and `test`.
+
+### Iteration 18 — `Test_PG_Data.Test_Crud_Repository` (`tests/src/test_pg_data.adb`)
+- **Gate:** `test`
+- **Check / Message:** `test_pg_data.adb:1029,1040:43`: `error: operator for type "Interfaces.Unsigned_64" is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Deleted_Count` is `UInt64` (`Interfaces.Unsigned_64`), whose `=` operator requires `use type Interfaces.Unsigned_64;`.
+- **Fix / Diff Summary:** Added `use type Interfaces.Unsigned_64;` to `tests/src/test_pg_data.adb`.
+- **Outcome:** Pending re-run of `alr -n test`.
+
+### Iteration 19 — `PG_Data.Query` & `PG_Data.Repository` (GNAT 16.1.0 Generic-Formal-Contract ICE)
+- **Gate:** `test`
+- **Check / Message:** `GNAT BUG DETECTED: 16.1.0 (x86_64-pc-linux-gnu) GCC error: in gnat_to_gnu_entity, at ada/gcc-interface/decl.cc:489` at `pg_data-query.ads:76:42 [spark_repo_verify.ads:65:4]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Compiling generic instantiations with `-gnata` when the generic formal subprogram declarations carry `with Pre => ...` / `with Post => ...` aspects triggers an internal compiler error in FSF GNAT 16.1.0 (`gnat_to_gnu_entity`).
+- **Fix / Diff Summary:**
+  1. Removed `with Pre`/`with Post` aspects from the generic formal subprogram declarations in `pg_data-query.ads` (`Map_Row`) and `pg_data-repository.ads` (`Bind_Id`, `Bind_Insert_Params`, `Bind_Update_Params`, `Map_Entity`), while keeping the concrete contracts on `Spark_Repo_Verify`'s actuals.
+  2. Added defensive `if not Is_Valid_Params (Params)` checks after formal binder calls in `pg_data-repository.adb`.
+- **Outcome:** Pending build, GNATprove (library + `spark_repo_verify.adb`), and `alr -n test`.
+
+### Iteration 20 — `Spark_Repo_Verify` (`tests/src/spark_repo_verify.ads/.adb`)
+- **Gate:** `test`
+- **Check / Message:**
+  - `spark_repo_verify.ads:8:13`: `warning: no entities of "PG_Data.Schema" are referenced in spec [-gnatwu]`
+  - `spark_repo_verify.ads:77,78:53`: `warning: cannot call "Make_User_Metadata" before body seen`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Data.Schema` is only referenced in `spark_repo_verify.adb`, and calling a spec-declared function `Make_User_Metadata` at spec elaboration time triggers an Ada access-before-elaboration warning.
+- **Fix / Diff Summary:** Moved `with PG_Data.Schema; use PG_Data.Schema;` to `spark_repo_verify.adb` and initialized `Explicit_User_Meta` and `Auto_User_Meta` directly as record aggregates using `PG_Data.Types.Make_Ident` (which is already elaborated).
+- **Outcome:** Pending re-run of `alr -n test`.
+
+### Iteration 21 — `PG_Data.Repository.Decode_Find_All_Response`
+- **Gate:** `test`
+- **Check / Message:** `FAIL: find_all page 2 with Has_Next and Has_Previous`
+- **Counterexample (if any):** `Max_Page_Size = 4`, `Req.Page_Size = 2`, 3 rows returned (`LIMIT 3`); `P_Res.Item_Count` was `3` and `P_Res.Has_Next` was `False`.
+- **Diagnosis:** `Page_Query` is statically bounded by `Max_Page_Size` (`4`), whereas `Encode_Find_All` requests `LIMIT Req.Page_Size + 1` (`3`). When `Req.Page_Size < Max_Page_Size` and the lookahead row arrives (`Raw.Count = Req.Page_Size + 1 <= Max_Page_Size`), `Page_Query` stored all `Req.Page_Size + 1` rows without setting `Raw.Has_More_Rows`, so `Decode_Find_All_Response` returned `Req.Page_Size + 1` items with `Has_Next = False`.
+- **Fix / Diff Summary:** In `Decode_Find_All_Response` (`pg_data-repository.adb`), when `Raw.Count > Req.Page_Size`, capped `Result.Item_Count` to `Req.Page_Size` and set `Result.Has_Next := True`, copying only `1 .. Result.Item_Count` into `Result.Items` (and clearing remaining slots to `Default_Entity`).
+- **Outcome:** Pending re-run of `build` and `test`.
+
+### Iteration 22 — `PG_Data.CRUD_SQL`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_data-crud_sql.ads:63,71,80,89,98`: `medium: postcondition might fail, cannot prove SQL.Length >= 1`
+  - `pg_data-crud_sql.adb:332:13`: `medium: precondition might fail` (`Append_Placeholder (Buf, Param_Ord, Status)` in `Build_Update_SQL`)
+- **Counterexample (if any):** Provers timed out on both `SQL.Length >= 1` and `Param_Ord <= Max_Params`.
+- **Diagnosis:**
+  1. Contracted local helpers (`Append_Octets`, `Append_String`, `Append_Quoted_Ident`, `Append_Placeholder`, `Append_Table_Ref`, `Append_All_Columns`) in `pg_data-crud_sql.adb` only specified `Status` on failure in their `Post` and omitted `SQL.Length >= SQL.Length'Old` (and `SQL.Length > SQL.Length'Old` on success), so callers could not prove `Buf.Length >= 1`.
+  2. In `Build_Update_SQL`, `pragma Loop_Invariant (Param_Ord <= I);` did not track that `Meta.Id_Index` had already been skipped when `I > Meta.Id_Index`, so at `I = Max_Params` the prover could not rule out `Param_Ord` reaching `Max_Params + 1`.
+- **Fix / Diff Summary:**
+  1. Added `SQL.Length >= SQL.Length'Old` (and `SQL.Length > SQL.Length'Old` when `Status = Data_OK` and input is non-empty) to the `Post` contracts of `Append_Octets`, `Append_String`, `Append_Quoted_Ident`, `Append_Placeholder`, `Append_Table_Ref`, and `Append_All_Columns` in `pg_data-crud_sql.adb`.
+  2. Replaced `Param_Ord <= I` in `Build_Update_SQL` with `pragma Loop_Invariant (if I <= Meta.Id_Index then Param_Ord = I else Param_Ord = I - 1);`.
+- **Outcome:** Pending re-run of `build` and `gnatprove` (library + `spark_repo_verify.adb`).
+
+### Iteration 23 — `PG_Data.CRUD_SQL.Append_All_Columns`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_data-crud_sql.adb:67:16`: `medium: postcondition might fail, cannot prove SQL.Length >= SQL.Length'Old + 3` (`possible fix: loop at line 179 should mention SQL in a loop invariant`)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** The `for I in 1 .. Meta.Column_Count loop` in `Append_All_Columns` lacked a `Loop_Invariant` recording that after iteration 1 (`I > 1`), `SQL.Length >= SQL'Loop_Entry.Length + 3`.
+- **Fix / Diff Summary:** Added `pragma Loop_Invariant (if I > 1 then SQL.Length >= SQL'Loop_Entry.Length + 3);` inside `Append_All_Columns` in `pg_data-crud_sql.adb`.
+- **Outcome:** Pending re-run of all 4 Milestone 4 gates.
+
+### Iteration 24 — `PG_Data.CRUD_SQL.Append_All_Columns`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_data-crud_sql.adb:67:16`: `medium: postcondition might fail, cannot prove SQL.Length >= SQL.Length'Old + 3`
+  - `pg_data-crud_sql.adb:181:27`: `medium: loop invariant might not be preserved by an arbitrary iteration, cannot prove SQL.Length >= SQL'Loop_Entry.Length + 3`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** Referencing `SQL'Loop_Entry` on the `in out Bounded_SQL` parameter (which contains a 4096-byte array) alongside the conditional `if I > 1` branch inside `Append_All_Columns` caused prover timeouts.
+- **Fix / Diff Summary:** Captured `Init_Len : constant SQL_Length := SQL.Length with Ghost;`, peeled column `1` (`Append_Quoted_Ident (SQL, Meta.Columns (1).Name, Status)`) before the loop, and simplified the loop to `for I in 2 .. Meta.Column_Count loop` with `pragma Loop_Invariant (SQL.Length >= Init_Len + 3);`.
+- **Outcome:** Pending re-run of all 4 Milestone 4 gates.
+
+### Iteration 25 — `PG_Data.Types.Make_Ident`, `PG_Data.Query.Bounded_Query`, & `Spark_Repo_Verify`
+- **Gate:** `gnatprove` (`pg_data.gpr` PASS `3334/3334`; `spark_repo_verify.adb` 8 unproved + 29 warnings)
+- **Check / Message:**
+  - `spark_repo_verify.adb:102..118`: `high/medium: precondition might fail, cannot prove Is_Valid_Expected_Table (To_Expected_Table (Meta))` (`8` checks in `Exercise_Verified_Repo`)
+  - `pg_data-query.adb:126:22`: `warning: statement has no effect` on `if Overflow_Policy = Track_Has_More then` across instantiations
+  - `spark_repo_verify.adb:66,71,75,102..122`: `warning: "Is_Null" / "Last" / "Status" / "Consumed" is set ... but not used after the call`
+- **Counterexample (if any):** Provers timed out on `Is_Valid_Expected_Table (To_Expected_Table (Meta))` because `Make_Ident`'s `Post` only stated `Length = S'Length`, hiding the byte contents of `Explicit_User_Meta` and `Auto_User_Meta`.
+- **Diagnosis:**
+  1. `Make_Ident` proved the byte-level equality in its loop invariant, but omitted it from its `Post` contract, so callers could not prove `Is_Valid_Ident` or pairwise distinctness of `Make_Ident` constants.
+  2. Making `Overflow_Policy` a generic formal constant caused one branch of `if Overflow_Policy = Track_Has_More then` to become statically unreachable in each instantiation, triggering GNATprove's `statement has no effect` warning.
+  3. Test helper `Exercise_Verified_Repo` and `Map_User` did not inspect `Is_Null`, `Last`, `Status`, or `Consumed` after each call.
+- **Fix / Diff Summary:**
+  1. Added byte-equality quantifier `(for all K in 0 .. S'Length - 1 => Make_Ident'Result.Data (1 + K) = Octet (Character'Pos (S (S'First + K))))` to `Make_Ident`'s `Post` in `pg_data-types.ads`.
+  2. Moved `Overflow_Policy : Row_Overflow_Policy := Reject_Overflow` from a generic formal of `Bounded_Query` (`pg_data-query.ads`/`.adb`) to a parameter of `Start` and `Decode_Response` (stored in `Runner.Policy`), updating `pg_data-repository.adb`, `spark_repo_verify.ads/.adb`, and `tests/src/test_pg_data.adb`.
+  3. Checked `Is_Null`, `Last`, `Status`, and `Consumed` meaningfully in `tests/src/spark_repo_verify.adb`.
+- **Outcome:** Pending re-run of all 4 Milestone 4 gates.
+
+### Iteration 26 — `Spark_Repo_Verify` (`tests/src/spark_repo_verify.adb`)
+- **Gate:** `gnatprove` (`pg_data.gpr` PASS `3339/3339`; `spark_repo_verify.adb` error)
+- **Check / Message:** `spark_repo_verify.adb:153:56`: `error: "Reject_Overflow" is not visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `spark_repo_verify.ads` has `with PG_Data.Query;` without `use PG_Data.Query;`, so `Reject_Overflow` needed qualification.
+- **Fix / Diff Summary:** Qualified `PG_Data.Query.Reject_Overflow` in `tests/src/spark_repo_verify.adb`.
+- **Outcome:** Pending `spark_repo_verify.adb` `gnatprove` and `alr -n test`.
+
+### Iteration 27 — `Spark_Repo_Verify.Exercise_Verified_Repo` (`tests/src/spark_repo_verify.adb`)
+- **Gate:** `gnatprove` (`-P tests/pg_data_tests.gpr -u spark_repo_verify.adb`)
+- **Check / Message:**
+  - `spark_repo_verify.adb:114..147`: `high/medium: precondition might fail, cannot prove Is_Valid_Expected_Table (To_Expected_Table (Meta))` (`8` checks)
+  - `spark_repo_verify.adb:122,128`: `warning: "E_Res" is set by ... but not used after the call`
+- **Counterexample (if any):** Provers timed out unfolding `Is_Valid_Expected_Table` on package-level constants `Explicit_User_Meta` and `Auto_User_Meta` across 8 repository calls (also `pg_data_tests.gpr` lacked `-j0` parallel proof switches).
+- **Diagnosis:**
+  1. `tests/pg_data_tests.gpr` omitted `package Prove is for Proof_Switches ("Ada") use ("-j0"); end Prove;`, forcing single-threaded proof runs.
+  2. Proving `Is_Valid_Entity_Metadata (Explicit_User_Meta)` and `Auto_User_Meta` from scratch at each of the 8 call sites timed out without explicit intermediate `pragma Assert` hints on the individual `Is_Valid_Ident` and pairwise `not Ident_Equals` conditions.
+  3. `E_Res` was overwritten across consecutive `Decode_*_Response` calls without being inspected in between.
+- **Fix / Diff Summary:**
+  1. Added `package Prove is for Proof_Switches ("Ada") use ("-j0"); end Prove;` to `tests/pg_data_tests.gpr`.
+  2. Added `pragma Assert` hints for each identifier and distinctness pair in `Explicit_User_Meta` and `Auto_User_Meta` at the top of `Exercise_Verified_Repo` in `tests/src/spark_repo_verify.adb`, and checked `(E_Res.Outcome /= Outcome_Protocol_Error) = E_Res.Has_Ready` after each `E_Res` call.
+- **Outcome:** Pending `spark_repo_verify.adb` `gnatprove` and `alr -n test`.
+
+### Iteration 28 — `Spark_Repo_Verify` (`tests/src/spark_repo_verify.ads/.adb`)
+- **Gate:** `gnatprove` (`-P tests/pg_data_tests.gpr -u spark_repo_verify.adb`)
+- **Check / Message:** `spark_repo_verify.adb:114..134`: `high/medium: assertion might fail` (`Is_Valid_Ident (Explicit_User_Meta.Schema_Name)` / `Auto_User_Meta.*`)
+- **Counterexample (if any):** `Explicit_User_Meta = (Schema_Name => (Length => 0, Data => (others => 0)), ...)`
+- **Diagnosis:** In SPARK, a package-level `constant` initialized by a function call (`Make_Ident (...)`) is not a static constant, so its field values are hidden from procedures such as `Exercise_Verified_Repo` (which therefore saw a counterexample with `Length => 0`).
+- **Fix / Diff Summary:** Replaced `Make_Ident (...)` calls in `Explicit_User_Meta` and `Auto_User_Meta` in `tests/src/spark_repo_verify.ads` with static `Bounded_Ident` byte aggregates (`Character'Pos (...)`), and trimmed the redundant intermediate assertions in `tests/src/spark_repo_verify.adb`.
+- **Outcome:** Pending `spark_repo_verify.adb` `gnatprove` and `alr -n test`.
+
+### Milestone 4 — `PG_Data.CRUD_SQL`, `PG_Data.Repository`, Generic Proof, & `PG_Pooler` Integration (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (library `pg_data.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3339/3339 checks proved: 775 Flow, 2564 Provers, 0 Justified, 0 Unproved, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_repo_verify.adb`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (4414/4414 checks proved: 1086 Flow, 3328 Provers, 0 Justified, 0 Unproved, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`, `Test_Schema_Validation`, `Test_Crud_Repository`, `Test_Pooler_Integration`)

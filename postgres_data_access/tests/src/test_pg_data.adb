@@ -11,6 +11,10 @@ with PG_Data.Values;    use PG_Data.Values;
 with PG_Data.Protocol;  use PG_Data.Protocol;
 with PG_Data.Query;     use PG_Data.Query;
 with PG_Data.Schema;    use PG_Data.Schema;
+with PG_Data.CRUD_SQL;  use PG_Data.CRUD_SQL;
+with PG_Pooler.Types;   use PG_Pooler.Types;
+with PG_Pooler.Pool;    use PG_Pooler.Pool;
+with Spark_Repo_Verify; use Spark_Repo_Verify;
 
 procedure Test_PG_Data is
    use type Interfaces.Integer_16;
@@ -18,6 +22,7 @@ procedure Test_PG_Data is
    use type Interfaces.Integer_64;
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_32;
+   use type Interfaces.Unsigned_64;
 
    procedure Check (Cond : Boolean; Msg : String);
    procedure Append_Frame
@@ -53,6 +58,8 @@ procedure Test_PG_Data is
    procedure Test_Protocol_And_Framing;
    procedure Test_Custom_Query;
    procedure Test_Schema_Validation;
+   procedure Test_Crud_Repository;
+   procedure Test_Pooler_Integration;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -547,11 +554,10 @@ procedure Test_PG_Data is
    end Map_Pair;
 
    package Pair_Bounded_Query is new Bounded_Query
-     (Row_Type        => Pair_Row,
-      Default_Row     => Default_Pair,
-      Max_Rows        => 2,
-      Overflow_Policy => Reject_Overflow,
-      Map_Row         => Map_Pair);
+     (Row_Type    => Pair_Row,
+      Default_Row => Default_Pair,
+      Max_Rows    => 2,
+      Map_Row     => Map_Pair);
 
    package Pair_Single_Query is new Single_Query
      (Row_Type    => Pair_Row,
@@ -874,10 +880,364 @@ procedure Test_PG_Data is
       Put_Line ("PASS: Test_Schema_Validation");
    end Test_Schema_Validation;
 
+   procedure Test_Crud_Repository is
+      SQL      : Bounded_SQL;
+      Status   : Data_Status;
+      Wire_Out : Octet_Array (1 .. 1024) := [others => 0];
+      Last     : Byte_Count;
+      Safe     : Boolean;
+      Frames   : Natural;
+
+      Cols     : Column_Meta_Array :=
+        [others =>
+           (Name           => (Length => 0, Data => [others => 0]),
+            Type_OID       => OID_Unspecified,
+            Format         => Format_Text,
+            Name_Truncated => False)];
+      Resp     : Octet_Array (1 .. 2048) := [others => 0];
+      Len      : Byte_Count := 0;
+      V_Buf    : Octet_Array (1 .. 128) := [others => 0];
+      Cells    : Nullable_Span_Array (1 .. 3);
+      Used     : Byte_Count;
+
+      U        : User_Entity := Default_User;
+      E_Res    : Explicit_User_Repo.Entity_Result;
+      A_Res    : Auto_User_Repo.Entity_Result;
+      D_Res    : Explicit_User_Repo.Delete_Result;
+      P_Res    : Explicit_User_Repo.Page_Result;
+      Req      : Page_Request;
+
+      procedure Append_User_Row
+        (Id     : Int64;
+         Name   : String;
+         Active : Boolean);
+
+      procedure Append_User_Row
+        (Id     : Int64;
+         Name   : String;
+         Active : Boolean)
+      is
+         N_Len : constant Natural := Name'Length;
+      begin
+         Encode_Int64 (V_Buf, 1, Id);
+         V_Buf (9 .. 8 + N_Len) := From_String (Name);
+         V_Buf (9 + N_Len) := (if Active then 1 else 0);
+         Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+         Cells (2) :=
+           (Is_Null => False, Span => (First => 9, Length => N_Len));
+         Cells (3) :=
+           (Is_Null => False, Span => (First => 9 + N_Len, Length => 1));
+         Append_Data_Row_Frame (Resp, Len, Cells, V_Buf);
+      end Append_User_Row;
+   begin
+      --  1. Check parameterized SQL builders.
+      Build_Insert_SQL (Explicit_User_Meta, SQL, Status);
+      Check (Status = Data_OK, "explicit insert SQL");
+      Build_Insert_SQL (Auto_User_Meta, SQL, Status);
+      Check (Status = Data_OK, "auto-id insert SQL");
+      Build_Update_SQL (Explicit_User_Meta, SQL, Status);
+      Check (Status = Data_OK, "update SQL");
+      Build_Delete_SQL (Explicit_User_Meta, SQL, Status);
+      Check (Status = Data_OK, "delete SQL");
+      Build_Find_All_SQL (Explicit_User_Meta, Sort_Desc, SQL, Status);
+      Check (Status = Data_OK, "find_all desc SQL");
+
+      U.Id           := 10;
+      U.Name (1 .. 5) := "alice";
+      U.Name_Len     := 5;
+      U.Active       := True;
+
+      Explicit_User_Repo.Encode_Insert (U, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode insert");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Safe, Frames, Status);
+      Check (Safe and then Frames = 5, "insert pooler-safe");
+
+      Auto_User_Repo.Encode_Insert (U, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode auto insert");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Safe, Frames, Status);
+      Check (Safe and then Frames = 5, "auto insert pooler-safe");
+
+      Cols (1) := (Name => Make_Ident ("id"), Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (2) := (Name => Make_Ident ("name"), Type_OID => OID_Text,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (3) := (Name => Make_Ident ("active"), Type_OID => OID_Bool,
+                   Format => Format_Binary, Name_Truncated => False);
+
+      --  2. Insert RETURNING -> Outcome_OK.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 3);
+      Append_User_Row (10, "alice", True);
+      Append_Cmd_Complete (Resp, Len, "INSERT 0 1");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Explicit_User_Repo.Decode_Insert_Response (Resp (1 .. Len), E_Res, Used);
+      Check (E_Res.Outcome = Outcome_OK
+             and then E_Res.Has_Ready
+             and then E_Res.Tx_Status = Tx_Idle
+             and then E_Res.Entity.Id = 10
+             and then E_Res.Entity.Name (1 .. 5) = "alice",
+             "insert decode OK");
+
+      Auto_User_Repo.Decode_Insert_Response (Resp (1 .. Len), A_Res, Used);
+      Check (A_Res.Outcome = Outcome_OK and then A_Res.Entity.Id = 10,
+             "auto insert decode OK");
+
+      --  3. Find_By_Id -> Not_Found.
+      Explicit_User_Repo.Encode_Find_By_Id (999, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode find_by_id");
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 3);
+      Append_Cmd_Complete (Resp, Len, "SELECT 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Explicit_User_Repo.Decode_Find_By_Id_Response
+        (Resp (1 .. Len), E_Res, Used);
+      Check (E_Res.Outcome = Outcome_Not_Found and then E_Res.Has_Ready,
+             "find_by_id not found");
+
+      --  4. Update -> unique constraint violation (23505) + Ready('E').
+      Explicit_User_Repo.Encode_Update (10, U, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode update");
+      Len := 0;
+      Append_Error_Frame
+        (Resp, Len, "23505", "duplicate key", "users_name_key");
+      Append_Ready (Resp, Len, Tx_Failed_Transaction);
+      Explicit_User_Repo.Decode_Update_Response (Resp (1 .. Len), E_Res, Used);
+      Check (E_Res.Outcome = Outcome_Constraint_Error
+             and then E_Res.Backend_Error.Constraint_Kind = Constraint_Unique
+             and then E_Res.Has_Ready
+             and then E_Res.Tx_Status = Tx_Failed_Transaction,
+             "update unique violation surfaces Tx='E'");
+
+      --  5. Delete -> affected 0 -> Not_Found; affected 1 -> OK.
+      Explicit_User_Repo.Encode_Delete (10, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode delete");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Safe, Frames, Status);
+      Check (Safe and then Frames = 4, "delete pooler-safe");
+
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Cmd_Complete (Resp, Len, "DELETE 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Explicit_User_Repo.Decode_Delete_Response (Resp (1 .. Len), D_Res, Used);
+      Check (D_Res.Outcome = Outcome_Not_Found
+             and then D_Res.Deleted_Count = 0
+             and then D_Res.Has_Ready,
+             "delete 0 rows -> Outcome_Not_Found");
+
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Cmd_Complete (Resp, Len, "DELETE 1");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Explicit_User_Repo.Decode_Delete_Response (Resp (1 .. Len), D_Res, Used);
+      Check (D_Res.Outcome = Outcome_OK
+             and then D_Res.Deleted_Count = 1
+             and then D_Res.Has_Ready,
+             "delete 1 row -> Outcome_OK");
+
+      --  6. Paginated Find_All (Max_Page_Size=4, Page_Size=2, 3 rows ->
+      --     Page_Number=2 has Has_Previous=True, Has_Next=True, Item_Count=2).
+      Req := (Page_Number => 2, Page_Size => 2, Direction => Sort_Asc);
+      Explicit_User_Repo.Encode_Find_All (Req, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode find_all page 2");
+
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 3);
+      Append_User_Row (3, "carol", True);
+      Append_User_Row (4, "dave", False);
+      Append_User_Row (5, "eve", True);
+      Append_Cmd_Complete (Resp, Len, "SELECT 3");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Explicit_User_Repo.Decode_Find_All_Response
+        (Req, Resp (1 .. Len), P_Res, Used);
+      Check (P_Res.Outcome = Outcome_OK
+             and then P_Res.Has_Ready
+             and then P_Res.Page_Number = 2
+             and then P_Res.Page_Size = 2
+             and then P_Res.Item_Count = 2
+             and then P_Res.Has_Previous
+             and then P_Res.Has_Next
+             and then P_Res.Items (1).Id = 3
+             and then P_Res.Items (2).Id = 4,
+             "find_all page 2 with Has_Next and Has_Previous");
+
+      --  7. Empty page -> Outcome_Empty.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 3);
+      Append_Cmd_Complete (Resp, Len, "SELECT 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Explicit_User_Repo.Decode_Find_All_Response
+        (Req, Resp (1 .. Len), P_Res, Used);
+      Check (P_Res.Outcome = Outcome_Empty
+             and then P_Res.Item_Count = 0
+             and then not P_Res.Has_Next
+             and then P_Res.Has_Previous,
+             "find_all empty page");
+
+      Put_Line ("PASS: Test_Crud_Repository");
+   end Test_Crud_Repository;
+
+   procedure Test_Pooler_Integration is
+      Pool      : Pool_State;
+      Cfg       : constant Pool_Config :=
+        (Client_Cap => 4, Server_Cap => 2, Queue_Cap => 4);
+      C_Key     : constant Cancel_Key :=
+        (Backend_PID => 101, Key_Length => 4,
+         Key_Bytes => [1 => 1, 2 => 2, 3 => 3, 4 => 4, others => 0]);
+      S_Key     : constant Cancel_Key :=
+        (Backend_PID => 202, Key_Length => 4,
+         Key_Bytes => [1 => 9, 2 => 8, 3 => 7, 4 => 6, others => 0]);
+      Client    : Client_Id;
+      Server    : Server_Id;
+      Wakeup    : Wakeup_Result;
+      P_Err     : Pool_Error;
+
+      Wire_Out  : Octet_Array (1 .. 1024) := [others => 0];
+      Last      : Byte_Count;
+      Status    : Data_Status;
+      Resp      : Octet_Array (1 .. 1024) := [others => 0];
+      Resp_Len  : Byte_Count := 0;
+
+      procedure Feed_Client_Batch (Batch : Octet_Array);
+      procedure Feed_Backend_Batch
+        (Data         : Octet_Array;
+         Expect_Rel   : Boolean);
+
+      procedure Feed_Client_Batch (Batch : Octet_Array) is
+         Off   : Byte_Count := 0;
+         C_Res : Client_Step_Result;
+      begin
+         while Off < Batch'Length loop
+            On_Client_Frame
+              (Pool, Client, Batch (Batch'First + Off .. Batch'Last), C_Res);
+            Check (C_Res.Error = Pool_OK
+                   and then C_Res.Action = Client_Act_Forward_To_Server
+                   and then C_Res.Consumed > 0,
+                   "pooler accepts PG_Data frontend frame");
+            Off := Off + C_Res.Consumed;
+         end loop;
+      end Feed_Client_Batch;
+
+      procedure Feed_Backend_Batch
+        (Data         : Octet_Array;
+         Expect_Rel   : Boolean)
+      is
+         Off   : Byte_Count := 0;
+         B_Res : Backend_Step_Result;
+      begin
+         while Off < Data'Length loop
+            On_Backend_Frame
+              (Pool, Server, Data (Data'First + Off .. Data'Last), B_Res);
+            Check (B_Res.Error = Pool_OK and then B_Res.Consumed > 0,
+                   "pooler accepts backend frame");
+            Off := Off + B_Res.Consumed;
+            if Off = Data'Length then
+               Check (B_Res.Server_Released = Expect_Rel,
+                      "pooler server release matches Tx_Status");
+            else
+               Check (not B_Res.Server_Released,
+                      "pooler holds server until ReadyForQuery");
+            end if;
+         end loop;
+      end Feed_Backend_Batch;
+
+      Cmd_Res   : Command_Result;
+      Consumed  : Byte_Count;
+      Spark_Ok  : Boolean;
+   begin
+      Initialize (Pool, Cfg);
+      Register_Client
+        (Pool, Protocol_Version_3_2, C_Key, Client, P_Err);
+      Check (P_Err = Pool_OK, "register client");
+      Register_Server
+        (Pool, Protocol_Version_3_2, S_Key, Server, Wakeup, P_Err);
+      Check (P_Err = Pool_OK and then not Wakeup.Has_Woken_Client,
+             "register server");
+
+      --  1. Autocommit Find_By_Id: ReadyForQuery('I') releases server!
+      Explicit_User_Repo.Encode_Find_By_Id (1, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode find_by_id for pooler");
+      Feed_Client_Batch (Wire_Out (1 .. Last));
+      Check (Server_Status (Pool, Server) = Server_Assigned,
+             "server assigned during query");
+
+      Resp_Len := 0;
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Frame (Resp, Resp_Len, Backend_Tag_No_Data, Empty_Octets);
+      Append_Cmd_Complete (Resp, Resp_Len, "SELECT 0");
+      Append_Ready (Resp, Resp_Len, Tx_Idle);
+      Feed_Backend_Batch (Resp (1 .. Resp_Len), Expect_Rel => True);
+      Check (Server_Status (Pool, Server) = Server_Idle,
+             "server released back to idle on ReadyForQuery('I')");
+
+      --  2. Explicit BEGIN pins server on ReadyForQuery('T').
+      Encode_Transaction_Command (Tx_Cmd_Begin, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode BEGIN for pooler");
+      Feed_Client_Batch (Wire_Out (1 .. Last));
+
+      Resp_Len := 0;
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Cmd_Complete (Resp, Resp_Len, "BEGIN");
+      Append_Ready (Resp, Resp_Len, Tx_In_Transaction);
+      Feed_Backend_Batch (Resp (1 .. Resp_Len), Expect_Rel => False);
+      Check (Server_Status (Pool, Server) = Server_Assigned,
+             "server pinned during Tx='T'");
+
+      --  3. Failed statement yields ReadyForQuery('E'), still pinned.
+      Explicit_User_Repo.Encode_Delete (1, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode delete for pooler");
+      Feed_Client_Batch (Wire_Out (1 .. Last));
+
+      Resp_Len := 0;
+      Append_Error_Frame (Resp, Resp_Len, "23503", "fk violation");
+      Append_Ready (Resp, Resp_Len, Tx_Failed_Transaction);
+      Feed_Backend_Batch (Resp (1 .. Resp_Len), Expect_Rel => False);
+      Check (Server_Status (Pool, Server) = Server_Assigned,
+             "server pinned on Tx='E'");
+
+      --  4. ROLLBACK returns ReadyForQuery('I') and releases server.
+      Encode_Transaction_Command (Tx_Cmd_Rollback, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode ROLLBACK for pooler");
+      Feed_Client_Batch (Wire_Out (1 .. Last));
+
+      Resp_Len := 0;
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Cmd_Complete (Resp, Resp_Len, "ROLLBACK");
+      Append_Ready (Resp, Resp_Len, Tx_Idle);
+      Feed_Backend_Batch (Resp (1 .. Resp_Len), Expect_Rel => True);
+      Check (Server_Status (Pool, Server) = Server_Idle,
+             "server released after ROLLBACK -> Tx='I'");
+
+      Decode_Command (Resp (1 .. Resp_Len), Cmd_Res, Consumed);
+      Check (Cmd_Res.Outcome = Outcome_OK and then Cmd_Res.Tx_Status = Tx_Idle,
+             "ROLLBACK decoded cleanly");
+
+      Exercise_Verified_Repo (Resp (1 .. Resp_Len), Wire_Out, Spark_Ok);
+      Check (Spark_Ok, "Spark_Repo_Verify exercised");
+
+      Put_Line ("PASS: Test_Pooler_Integration");
+   end Test_Pooler_Integration;
+
 begin
    Test_Types_And_Values;
    Test_Protocol_And_Framing;
    Test_Custom_Query;
    Test_Schema_Validation;
+   Test_Crud_Repository;
+   Test_Pooler_Integration;
    Put_Line ("ALL TESTS PASSED");
 end Test_PG_Data;

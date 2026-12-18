@@ -2,7 +2,6 @@
 --  pg_catalog metadata.
 
 with PG_Data.Values; use PG_Data.Values;
-with PG_Data.Query;  use PG_Data.Query;
 
 package body PG_Data.Schema
   with SPARK_Mode => On
@@ -103,12 +102,14 @@ is
       if Status /= Data_OK then
          return;
       end if;
-      Encode_Query
-        (SQL    => From_String (Catalog_Validate_SQL),
-         Params => Params,
-         Output => Output,
-         Last   => Last,
-         Status => Status);
+      Encode_Extended_Query
+        (SQL              => From_String (Catalog_Validate_SQL),
+         Params           => Params,
+         Output           => Output,
+         Last             => Last,
+         Status           => Status,
+         Result_Format    => Format_Binary,
+         Include_Describe => True);
    end Encode_Validate_Table;
 
    procedure Process_Catalog_Row
