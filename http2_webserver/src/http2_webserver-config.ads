@@ -1,21 +1,94 @@
---  Static configuration bounds and server defaults.
-
-with HTTP2.Types; use HTTP2.Types;
+--  Pure SPARK static configuration types, defaults, and parsing helpers for
+--  the thin serverless Ada4Microservices outer runtime.
 
 package HTTP2_Webserver.Config
   with Pure, SPARK_Mode => On
 is
-   Default_Port : constant Positive := 8080;
+   Default_Host                : constant String   := "0.0.0.0";
+   Default_Port                : constant Positive := 8080;
+   Default_Static_Root         : constant String   := "public";
+   Default_Static_Prefix       : constant String   := "/static";
+   Default_Shutdown_Timeout_Ms : constant Positive := 9_000;
+   Default_Idle_Timeout_Ms     : constant Positive := 2_000;
+   Default_PG_Port             : constant Positive := 5432;
+   Default_PG_User             : constant String   := "postgres";
+   Default_PG_Database         : constant String   := "postgres";
+   Default_PG_Pool_Size        : constant Positive := 4;
 
-   --  Bounded within HTTP2.Streams.Max_Tracked_Streams (128).
-   Server_Max_Concurrent_Streams : constant UInt32 := 100;
+   Max_HTTP_Connections    : constant Positive := 32;
+   Max_Active_File_Streams : constant Positive := 32;
+   Max_PG_Servers          : constant Positive := 8;
+   Max_PG_Clients          : constant Positive := 32;
+   Max_Config_Text         : constant Positive := 256;
+   Max_Unix_Socket_Path    : constant Positive := 107;
+   Max_Timeout_Ms          : constant Positive := 600_000;
+   Max_Echo_Body_Bytes     : constant Positive := 4_096;
 
-   --  Larger than Default_Max_Frame_Size (16_384) + Frame_Header_Size (9)
-   --  so oversized frames (e.g. 16_385 bytes) reach Process_Frame cleanly.
-   Max_Rx_Buffer_Size  : constant := 32_768;
-   Max_Rx_Payload_Size : constant := Max_Rx_Buffer_Size - Frame_Header_Size;
+   subtype Port_Number is Positive range 1 .. 65_535;
+   subtype PG_Pool_Size_Type is Positive range 1 .. Max_PG_Servers;
+   subtype Config_Length is Natural range 0 .. Max_Config_Text;
 
-   --  Maximum buffered request body bytes for /echo responses.
-   Max_Echo_Body_Size : constant := 64;
+   type PG_Transport_Kind is (PG_Disabled, PG_TCP, PG_Unix);
+
+   type Config_String is record
+      Data   : String (1 .. Max_Config_Text) := [others => ' '];
+      Length : Config_Length                 := 0;
+   end record;
+
+   Empty_Config_String : constant Config_String :=
+     (Data => [others => ' '], Length => 0);
+
+   function Make_Config_String (S : String) return Config_String
+     with Pre  => S'Length <= Max_Config_Text,
+          Post => Make_Config_String'Result.Length = S'Length;
+
+   function To_String (CS : Config_String) return String
+     with Post => To_String'Result'First = 1
+                  and then To_String'Result'Length = CS.Length;
+
+   type Runtime_Config is record
+      Host                : Config_String     := Empty_Config_String;
+      Port                : Port_Number       := Default_Port;
+      Static_Root         : Config_String     := Empty_Config_String;
+      Static_Prefix       : Config_String     := Empty_Config_String;
+      Shutdown_Timeout_Ms : Positive          := Default_Shutdown_Timeout_Ms;
+      Idle_Timeout_Ms     : Positive          := Default_Idle_Timeout_Ms;
+      PG_Mode             : PG_Transport_Kind := PG_Disabled;
+      PG_Host             : Config_String     := Empty_Config_String;
+      PG_Port             : Port_Number       := Default_PG_Port;
+      PG_User             : Config_String     := Empty_Config_String;
+      PG_Database         : Config_String     := Empty_Config_String;
+      PG_Password         : Config_String     := Empty_Config_String;
+      PG_Pool_Size        : PG_Pool_Size_Type := Default_PG_Pool_Size;
+   end record;
+
+   function Default_Runtime_Config return Runtime_Config;
+
+   procedure Parse_Positive_Bounded
+     (Raw   : String;
+      Min_V : Positive;
+      Max_V : Positive;
+      Val   : out Positive;
+      OK    : out Boolean)
+     with Pre  => Min_V <= Max_V,
+          Post => (if OK then Val in Min_V .. Max_V else Val = Min_V);
+
+   procedure Parse_Port
+     (Raw  : String;
+      Port : out Port_Number;
+      OK   : out Boolean)
+     with Post => (if not OK then Port = Default_Port);
+
+   --  Builds a Linux AF_UNIX socket path for PostgreSQL.
+   --  Accepts either a direct socket path containing "/.s.PGSQL."
+   --  (e.g. "/cloudsql/proj:region:inst/.s.PGSQL.5432") or a directory path
+   --  (e.g. "/cloudsql/proj:region:inst"), appending "/.s.PGSQL.<PG_Port>".
+   procedure Build_Unix_Socket_Path
+     (PG_Host : Config_String;
+      PG_Port : Port_Number;
+      Path    : out Config_String;
+      OK      : out Boolean)
+     with Post => (if OK then Path.Length in 1 .. Max_Unix_Socket_Path
+                   else Path.Length = 0);
 
 end HTTP2_Webserver.Config;

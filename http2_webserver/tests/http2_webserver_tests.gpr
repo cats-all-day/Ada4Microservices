@@ -1,4 +1,10 @@
 with "http2.gpr";
+with "http2_router.gpr";
+with "json_binder.gpr";
+with "json_parser.gpr";
+with "pg_wire.gpr";
+with "pg_pooler.gpr";
+with "pg_data.gpr";
 
 project Http2_Webserver_Tests is
 

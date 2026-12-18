@@ -1,37 +1,25 @@
 with Ada.Command_Line;
-with Ada.Strings.Unbounded;
-with Ada.Text_IO;
 with HTTP2_Webserver.Config;
-with HTTP2_Webserver.Net;
+with HTTP2_Webserver.Env;
+with HTTP2_Webserver.Server;
 
 procedure HTTP2_Webserver.Main
   with SPARK_Mode => Off
 is
    use Ada.Command_Line;
-   use Ada.Strings.Unbounded;
-
-   Host : Unbounded_String := To_Unbounded_String ("127.0.0.1");
-   Port : Positive := HTTP2_Webserver.Config.Default_Port;
-   Idx  : Positive := 1;
+   Cfg : HTTP2_Webserver.Config.Runtime_Config;
+   OK  : Boolean;
 begin
-   while Idx <= Argument_Count loop
-      declare
-         Arg : constant String := Argument (Idx);
-      begin
-         if Arg = "--host" and then Idx < Argument_Count then
-            Host := To_Unbounded_String (Argument (Idx + 1));
-            Idx  := Idx + 2;
-         elsif Arg = "--port" and then Idx < Argument_Count then
-            Port := Positive'Value (Argument (Idx + 1));
-            Idx  := Idx + 2;
-         else
-            Ada.Text_IO.Put_Line
-              ("Usage: http2_webserver [--host <addr>] [--port <num>]");
-            Set_Exit_Status (Failure);
-            return;
-         end if;
-      end;
-   end loop;
+   HTTP2_Webserver.Env.Load_Config (Cfg, OK);
+   if not OK then
+      Set_Exit_Status (Failure);
+      return;
+   end if;
 
-   HTTP2_Webserver.Net.Run_Server (To_String (Host), Port);
+   HTTP2_Webserver.Server.Run (Cfg, OK);
+   if OK then
+      Set_Exit_Status (Success);
+   else
+      Set_Exit_Status (Failure);
+   end if;
 end HTTP2_Webserver.Main;

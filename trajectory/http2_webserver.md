@@ -193,3 +193,111 @@ fix cycle is recorded here before modifying code.
 - **`h2spec v2.6.0 --strict` (`-h 127.0.0.1 -p 8080 --strict --timeout 3`):** PASS — **147/147 passed, 0 skipped, 0 failed** (in 7.41s).
   - Note on RFC 7540 Section 5.3.1 (`http2/5.3.1/1` and `http2/5.3.1/2`): RFC 9113 Sections 5.3.2 and 6.3 explicitly deprecated RFC 7540's stream-dependency priority signaling and `PRIORITY` frame and removed the self-dependency error rule, so the server intentionally does not emit `PROTOCOL_ERROR` for self-dependent stream IDs; those two `h2spec` checks also accepted the clean TCP close from the 2.0s idle `Receive_Timeout` within the 3.0s `--timeout`.
 - **`curl --http2-prior-knowledge` Smoke Tests:** PASS (`GET /` 200 31B, `GET /health` 200 3B, `HEAD /` 200 31B header with empty body, `POST /echo` 200 11B `"hello spark"`).
+
+---
+
+## Rework: Thin Serverless Outer Runtime (`Ada4Microservices`)
+
+### Iteration 16 — `HTTP2_Webserver.App` / `HTTP2_Webserver.Main`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-main.adb:10:10: error: "HTTP2_Router" is not visible`
+  - `http2_webserver-app.ads:108:30: error: operator for type "Data_Status" defined at pg_data-types.ads:105 is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `http2_webserver-app.ads` uses `=` on `PG_Data.Types.Data_Status` in a postcondition without `use type PG_Data.Types.Data_Status;` in the spec, and the temporary Milestone 5 `http2_webserver-main.adb` omitted `with HTTP2_Router.Dispatch;`.
+- **Fix / Diff Summary:** Add `use type PG_Data.Types.Data_Status;` to `http2_webserver-app.ads` (and remove duplicate from `.adb` if redundant) and add `with HTTP2_Router.Dispatch;` to `http2_webserver-main.adb`.
+- **Outcome:** Pending re-run of `build` and `gnatprove`.
+
+### Iteration 17 — `HTTP2_Webserver.Config` / `HTTP2_Webserver.App`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-config.ads:80:36: warning: explicit membership test may be optimized away; use 'Valid attribute instead`
+  - `http2_webserver-config.adb:98:04: (style) subprogram body has no previous spec [-gnatys]`
+  - `http2_webserver-app.ads:12,16: warning: no entities referenced in spec [-gnatwu]` (`HTTP2_Router.JSON_Glue`, `HTTP2_Webserver.Config`)
+  - `http2_webserver-app.adb:9,11: warning: unit not referenced [-gnatwu]` (`PG_Wire.Frontend`, `PG_Data.Protocol`)
+  - `http2_webserver-app.adb:18:23: error: missing "with PG_Pooler.Types;"`
+  - `http2_webserver-app.adb:35,73,127,148,225,294: (style) subprogram body has no previous spec [-gnatys]`
+  - `http2_webserver-app.adb:453: (style) redundant parentheses [-gnatyz]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Strict `-gnatwae -gnatyg` style and warning checks require forward specs for all body-local subprograms, moving body-only `with` clauses out of `app.ads`, removing unused `with` clauses, adding `with PG_Pooler.Types;`, removing redundant parentheses in `Compute_Readiness`, and dropping the redundant `Port in Port_Number` postcondition check on `Parse_Port`.
+- **Fix / Diff Summary:** Cleaned `with` clauses, added forward declarations for body-local subprograms in `config.adb` and `app.adb`, simplified `Parse_Port` postcondition to `(if not OK then Port = Default_Port)`, and removed redundant parentheses in `Compute_Readiness`.
+- **Outcome:** Pending re-run of `build` and `gnatprove`.
+
+### Iteration 18 — `HTTP2_Webserver.POSIX` / `HTTP2_Webserver.Server`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-posix.ads:14:37: error: operator for type "Interfaces.C.int" is not directly visible`
+  - `http2_webserver-server.adb:29: warning: "UINT31" is already use-visible [-gnatwr]`
+  - `http2_webserver-server.adb:420-421: warning: aspect Unreferenced specified for "Begin_OK"`
+  - `http2_webserver-server.adb:470,479,508,637,642,833,1077: error: pragma "Unreferenced" argument must be in same declarative part`
+  - `http2_webserver-server.adb:633: error: operator for type "DB_Query_Kind" is not directly visible`
+  - `http2_webserver-server.adb:957: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Missing `use type Interfaces.C.int;` in `posix.ads`, missing `use type PG_Driver.DB_Query_Kind;` in `server.adb`, redundant `use type Non_Zero_Stream_ID`, `pragma Unreferenced` placed inside inner `begin` blocks instead of the declarative part (or on a variable subsequently read), and line 957 at 81 cols.
+- **Fix / Diff Summary:** Added `use type Interfaces.C.int;` to `posix.ads`, added `use type PG_Driver.DB_Query_Kind;`, removed redundant `use type Non_Zero_Stream_ID;`, moved `pragma Unreferenced` / dropped unused `Begin_OK` aspect, and wrapped line 957 in `server.adb`.
+- **Outcome:** Pending re-run of `build`.
+
+### Iteration 19 — `HTTP2_Webserver.POSIX` / `HTTP2_Webserver.PG_Driver`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-posix.adb:34,41,47`: `error: "unsigned_char_array" not declared in "C"`
+  - `http2_webserver-posix.adb:799,817,826,865,867,883`: `Invalid_FD` resolved to `POSIX.Invalid_FD` (`FD_Type`) instead of `GNAT.OS_Lib.Invalid_FD`
+  - `http2_webserver-pg_driver.ads:112`: `(style) this line is too long: 80 [-gnatyM]`
+  - `http2_webserver-pg_driver.adb:455`: `pragma "Unreferenced" argument must be in same declarative part`
+  - `http2_webserver-pg_driver.adb:590,716,718`: unqualified `UInt64`, `Int32`, `Octet`
+  - `http2_webserver-pg_driver.adb:1021,1059`: missing `with Interfaces.C;`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Standard Ada type/visibility mismatches (`array (...) of unsigned_char` instead of `unsigned_char_array`, qualifying `GNAT.OS_Lib.Invalid_FD`, qualifying `PG_Wire.Types.*` types, adding `with Interfaces.C;`, wrapping line 112 in `pg_driver.ads`).
+- **Fix / Diff Summary:** Replaced `unsigned_char_array` with local `UChar_Array` subtypes, qualified `GNAT.OS_Lib.Invalid_FD`, added `with Interfaces.C;`, qualified `PG_Wire.Types.UInt64`/`Int32`/`Octet`, checked `Kind /= FMsg_Unknown` instead of `pragma Unreferenced (Kind)`, and wrapped line 112.
+- **Outcome:** Pending re-run of `build`.
+
+### Iteration 20 — `HTTP2_Webserver.Config.Parse_Positive_Bounded`
+- **Gate:** `gnatprove` (`--level=2 --mode=all --warnings=error`)
+- **Check / Message:**
+  - `http2_webserver-config.ads:74:31: medium: postcondition might fail, cannot prove Val in Min_V .. Max_V`
+- **Counterexample (if any):** Provers reached time limit before completing the proof (true edge-case bug: e.g., `Max_V = 5`, `Raw = "9"`).
+- **Diagnosis:** When `Digit > Limit` (for example `Max_V = 5`, `Raw = "9"`), Ada truncating integer division evaluates `(Limit - Digit) / 10 = (-4) / 10 = 0`, so `Acc > 0` is `False` when `Acc = 0`, letting `Acc := 9 > Max_V` slip past the overflow guard.
+- **Fix / Diff Summary:** Because `Acc` is `Long_Long_Integer` (64-bit) and `Limit = Long_Long_Integer (Max_V) <= 2_147_483_647`, replaced the division guard with `Acc := Acc * 10 + Digit; if Acc > Limit then return; end if;` (zero division, overflow-free in 64-bit arithmetic, exact for all `Max_V : Positive`).
+- **Outcome:** Pending rebuild, `alr test`, and `gnatprove`.
+
+### Iteration 21 — `HTTP2_Webserver.App`
+- **Gate:** `gnatprove` (`--level=2 --mode=all --warnings=error --no-subprojects -u http2_webserver-app.adb`)
+- **Check / Message:**
+  - `http2_webserver-app.adb:511,513`: `medium: assertion might fail` (`pragma Assert (JSON_Binder.Types.Is_OK (BS));` after `Name_Strings.From_String`)
+  - Flow warnings (`--warnings=error`):
+    - `http2_webserver-app.adb:217,300,506,641,668`: `warning: initialization of "DB_Str" / "Txt" / "Val" / "DTO" / "JSON_Buf" has no effect`
+    - `http2_webserver-app.adb:224,231,308`: `warning: "Is_Null" is set by ... but not used after the call`
+    - `http2_webserver-app.adb:648`: `warning: unused assignment` (`HTTP_Status := Status_400_Bad_Request;`)
+    - `http2_webserver-app.adb:694`: `warning: "Dec_St" is set by "Finish_Document" but not used after the call`
+- **Counterexample (if any):** Provers reached time limit on lines 511/513 because `JSON_Binder.Bounded_Strings.From_String`'s contract only guarantees `(if Is_OK (Status) then Result.Length = S'Length else Result.Length = 0)`.
+- **Diagnosis:** All real functional, bounds, overflow, and generic-instantiation checks in `http2_webserver-app.adb` proved cleanly. The only remaining items were 2 unprovable assertions on `From_String` (should handle `not Is_OK (BS)` cleanly with 500 JSON) and 9 minor flow warnings. Note: orphaned `gnatprove` containers from earlier cancelled runs (`bold_aryabhata`, `magical_haibt`) were also stopped during this iteration.
+- **Fix / Diff Summary:** Replaced `pragma Assert (JSON_Binder.Types.Is_OK (BS));` in `Handle_Root` with explicit `if not JSON_Binder.Types.Is_OK (BS)` 500 JSON fallback; removed dead initializations (`DB_Str`, `Txt`, `Val`, `DTO`, `JSON_Buf`) and dead assignment to `HTTP_Status`; checked `Is_Null` after `Read_Int32`/`Read_Text` and `Dec_St.Failed` after `Finish_Document`.
+- **Outcome:** Pending `build`, `test`, and `gnatprove`.
+
+### Milestone 5 — Dependencies, Pure SPARK `Config` & `App` (PASS)
+- Removed obsolete duplicated `router`, `session`, and `net` units from `http2_webserver/src/`.
+- Updated `http2_webserver/alire.toml`, `http2_webserver.gpr`, and `tests/http2_webserver_tests.gpr` to depend on the 7 pure Sans-I/O crates (`http2`, `http2_router`, `json_binder`, `json_parser`, `pg_wire`, `pg_pooler`, `pg_data`) without modifying any library crate.
+- Added pure SPARK Gold `HTTP2_Webserver.Config` (`Parse_Port`, `Parse_Positive_Bounded`, `Build_Unix_Socket_Path`) and `HTTP2_Webserver.App` (`Build_Route_Table`, `Build_Static_Config`, `Compute_Readiness`, `Handle_Root`, `Handle_Options`, `Handle_Echo`, `Encode_DB_Ping_Query`, `Decode_DB_Ping_Response`, `Prepare_DB_Echo_Query`, `Decode_DB_Echo_Response`, and static/service error builders).
+- **Iteration 20 outcome:** Fixed truncating negative-division edge case in `Parse_Positive_Bounded`; `http2_webserver.ads` + `http2_webserver-config.adb` proved **5,251/5,251 checks** (`0` unproved).
+- **Iteration 21 outcome:** Replaced unprovable `From_String` assertions in `Handle_Root` with explicit 500 JSON fallback and cleared all 9 flow warnings; full `alr gnatprove -- --level=2 --mode=all --warnings=error --no-subprojects` proved **5,946/5,946 checks** (`1,425` flow, `4,521` proved, `0` justified, `0` unproved, `0` warnings, `0` `pragma Assume`).
+
+### Milestone 6 — Thin Non-Blocking Linux I/O Boundary (PASS)
+- Added strictly isolated `SPARK_Mode => Off` boundary packages (zero `pragma Assume`, zero `Unchecked_Conversion`, zero `Unchecked_Access`):
+  - `HTTP2_Webserver.POSIX`: non-blocking TCP & `AF_UNIX` sockets, `poll(2)`, `signalfd(2)` (`SIGTERM`/`SIGINT` + blocked `SIGPIPE`), symlink-checked read-only static-file streaming, `/dev/urandom` entropy.
+  - `HTTP2_Webserver.Env`: `$PORT` (default `8080`), `HOST`, `STATIC_ROOT`, `SHUTDOWN_TIMEOUT_MS`, `HTTP2_IDLE_TIMEOUT_MS`, `PG_SOCKET_PATH` / `PGHOST` (auto-detecting Unix vs TCP), `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PG_POOL_SIZE`, plus CLI overrides.
+  - `HTTP2_Webserver.PG_Driver`: non-blocking backend pool driving `PG_Pooler.Pool`, `PG_Wire.Session`, and `PG_Wire.Auth` (trust, cleartext, MD5, SCRAM-SHA-256) with reconnect backoff and safe client orphan handling.
+  - `HTTP2_Webserver.Server`: single-threaded non-blocking `poll(2)` loop driving `HTTP2_Router.Session`, chunked static-file streaming bounded by `Available_Send_Window`, `PG_Driver` response wiring, and RFC 9113 two-phase `GOAWAY` graceful `SIGTERM` drain.
+  - `HTTP2_Webserver.Main`: thin entry point exiting `0` on graceful shutdown.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 errors, 0 warnings, 10.64s).
+
+### Milestone 7 — Tests, Live E2E Suite & `h2spec --strict` (PASS)
+- **`alr -n test`:** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `ALL TESTS PASSED`).
+- **Live E2E Integration Suite (against `./bin/http2_webserver` in container):**
+  - Feature 1 (`PORT=18081` + `h2c`): PASS (`GET /`, `GET /healthz`, `GET /readyz`, `POST /api/echo` 200/400/415, 404, 405+`allow`).
+  - Feature 2a (PG Unix socket `/tmp/.../cloudsql/.s.PGSQL.5432`): PASS (`/readyz` 503 when PG down -> flips to 200 when mock PG up, `GET /api/db/ping`, 2 concurrent `POST /api/db/echo` on `PG_POOL_SIZE=1` proving `pg_pooler` queueing & wakeup).
+  - Feature 2b (PG TCP + cleartext password auth): PASS (`GET /api/db/ping`, `POST /api/db/echo`).
+  - Feature 3 (Chunked static-file streaming): PASS (206 KB `.txt` streamed across 13 `DATA` frames with exact SHA-256 match, `HEAD` exact `content-length` + empty body, 0-byte `.txt`, traversal `../` & `%2e%2e` & `.sh` rejected with 403/404).
+  - Feature 4a (`SIGTERM` graceful drain, 450ms slow DB query): PASS (new TCP connect refused immediately, `/readyz` on existing connection returned `503`, in-flight DB query completed `200 OK`, `GOAWAY(NO_ERROR)` received, exit code `0` in `0.45s`).
+  - Feature 4b (`SIGTERM` bounded timeout, stalled unfinished `POST` stream with `--shutdown-timeout-ms 500`): PASS (exit code `0` in `0.53s`).
+- **`h2spec v2.6.0 --strict` (`-h 127.0.0.1 -p 8080 --strict --timeout 3`):** PASS — **147 tests, 147 passed, 0 skipped, 0 failed** in `6.4216 seconds` (`SERVER_EXIT=0`).
+- **Audit:** Zero modifications to pure Sans-I/O library crates; zero `pragma Assume`, `Unchecked_Conversion`, or `Unchecked_Access` in `http2_webserver/src/`.
