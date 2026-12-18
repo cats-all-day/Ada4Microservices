@@ -87,6 +87,30 @@ is recorded here before modifying code.
 
 ---
 
+### Iteration 7 — `HTTP2_Router.Static_Files` (`Default_Web_Assets_Config` & `Extension_Matches`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `http2_router-static_files.adb:69..77`: `warning: "OK" is set by "Add_Allowed_Extension" but not used after the call` (treated as errors under `--warnings=error`).
+  - `http2_router-static_files.adb:114:32: medium: overflow check might fail, cannot prove upper bound for Last_Dot + 1` (provers timed out).
+  - (All other checks in `HTTP2_Router.Health` and `HTTP2_Router.Static_Files` — including the entire `Decode_And_Validate_Relative` dot-segment/traversal/null-byte proof and `Build_Stream_Descriptor`/`Next_Chunk_Plan` — proved on the first attempt.)
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `Default_Web_Assets_Config` overwrote `OK` across 10 sequential `Add_Allowed_Extension` calls without checking intermediate values.
+  2. `Last_Dot` and `Last_Slash` in `Extension_Matches` were declared as `Natural` instead of `Path_Length_Type`, so the loop did not carry `Last_Dot <= Rel.Length` to `Last_Dot + 1`.
+- **Fix / Diff Summary:**
+  1. Populated `Cfg.Allowed_Extensions (1 .. 10)` directly with `Cfg.Allowed_Ext_Count := 10` in `Default_Web_Assets_Config`.
+  2. Tightened `Last_Slash` and `Last_Dot` to `Path_Length_Type` in `Extension_Matches`.
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Milestone 2 — `HTTP2_Router.Health` and `HTTP2_Router.Static_Files` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4584/4584 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`)
+
+---
+
+
+
 
 
 

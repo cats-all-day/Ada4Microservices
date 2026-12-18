@@ -5,15 +5,20 @@ with Interfaces;
 with HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP2.Fields;
-with HTTP2_Router.Types;    use HTTP2_Router.Types;
-with HTTP2_Router.Dispatch; use HTTP2_Router.Dispatch;
+with HTTP2_Router.Types;        use HTTP2_Router.Types;
+with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
+with HTTP2_Router.Health;       use HTTP2_Router.Health;
+with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 
 procedure Test_HTTP2_Router is
    use type Interfaces.Unsigned_32;
+   use type Interfaces.Unsigned_64;
 
    procedure Check (Cond : Boolean; Msg : String);
    procedure Test_Types_And_Head;
    procedure Test_Dispatch;
+   procedure Test_Health;
+   procedure Test_Static_Files;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -231,8 +236,262 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_Dispatch");
    end Test_Dispatch;
 
+   procedure Test_Health is
+      Headers : HTTP2.HPACK.Field_List;
+      Body_B  : HTTP2.Types.Octet_Array (1 .. Max_Health_Body_Size);
+      Body_L  : Natural;
+      Code    : HTTP_Status_Code;
+      Ready_S : Readiness_State := Default_Readiness;
+   begin
+      Handle_Liveness (Method_GET, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_200_OK and then Headers.Count = 5
+               and then HTTP2.Fields.Octets_Equal_String
+                 (Body_B (1 .. Body_L), "{""status"":""alive""}"),
+             "GET /healthz 200 alive");
+
+      Handle_Liveness (Method_HEAD, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_200_OK and then Body_L = 0,
+             "HEAD /healthz 200 empty body");
+
+      Handle_Liveness (Method_POST, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_405_Method_Not_Allowed and then Headers.Count = 6,
+             "POST /healthz 405");
+
+      --  Readiness: all healthy
+      Ready_S.Available_Pool_Slots := 7;
+      Handle_Readiness (Method_GET, Ready_S, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_200_OK and then Body_L > 0,
+             "GET /readyz 200 ready");
+
+      --  Readiness: pool down -> 503
+      Ready_S.Pool_Ready := False;
+      Handle_Readiness (Method_GET, Ready_S, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_503_Service_Unavailable and then Body_L > 0,
+             "GET /readyz 503 pool down");
+
+      --  Readiness: backend down -> 503
+      Ready_S.Pool_Ready    := True;
+      Ready_S.Backend_Ready := False;
+      Handle_Readiness (Method_HEAD, Ready_S, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_503_Service_Unavailable and then Body_L = 0,
+             "HEAD /readyz 503 backend down empty body");
+
+      --  Readiness: shutting down -> 503
+      Ready_S.Backend_Ready := True;
+      Ready_S.Shutting_Down := True;
+      Handle_Readiness (Method_GET, Ready_S, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_503_Service_Unavailable,
+             "GET /readyz 503 shutting down");
+
+      --  Readiness: POST -> 405
+      Handle_Readiness (Method_POST, Ready_S, Headers, Body_B, Body_L, Code);
+      Check (Code = Status_405_Method_Not_Allowed,
+             "POST /readyz 405");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Health");
+   end Test_Health;
+
+   procedure Test_Static_Files is
+      Cfg     : Static_Mount_Config := Default_Web_Assets_Config;
+      Rel     : Bounded_Path;
+      St      : Path_Validation_Status;
+      Meta    : Static_File_Metadata;
+      Desc    : Stream_Descriptor;
+      Headers : HTTP2.HPACK.Field_List;
+      Code    : HTTP_Status_Code;
+      D_St    : Descriptor_Status;
+      Plan    : Chunk_Plan;
+   begin
+      Cfg.Chunk_Size := 4_096;
+
+      --  Valid nested asset and default index
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/js/app.js"), False, Rel, St);
+      Check (St = Path_Valid
+               and then Paths_Equal (Rel, Make_Path ("js/app.js")),
+             "Valid /static/js/app.js");
+
+      Resolve_Static_Path (Cfg, Make_Path ("/static"), False, Rel, St);
+      Check (St = Path_Valid
+               and then Paths_Equal (Rel, Make_Path ("index.html")),
+             "Valid default index /static");
+
+      Resolve_Static_Path (Cfg, Make_Path ("/static/"), False, Rel, St);
+      Check (St = Path_Valid
+               and then Paths_Equal (Rel, Make_Path ("index.html")),
+             "Valid default index /static/");
+
+      --  Case-insensitive extension allowlist
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/LOGO.PNG"), False, Rel, St);
+      Check (St = Path_Valid, "Case-insensitive .PNG allowed");
+
+      --  Outside prefix
+      Resolve_Static_Path (Cfg, Make_Path ("/other/app.js"), False, Rel, St);
+      Check (St = Path_Outside_Prefix, "Outside prefix rejected");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static_evil/app.js"), False, Rel, St);
+      Check (St = Path_Outside_Prefix,
+             "Prefix boundary /static_evil rejected");
+
+      --  Traversal attacks
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/../secret.txt"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected
+               and then Map_Path_Error_To_HTTP (St) = Status_403_Forbidden,
+             "Reject .. traversal");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/js/../../etc/passwd"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject nested .. traversal");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/./app.js"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject . segment");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/a//app.js"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject double slash");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/a\b.js"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject raw backslash");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/%2e%2e/secret.txt"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject %2e%2e traversal");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/%2E%2E%2fsecret.txt"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject %2E%2E%2f traversal");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/a%5cb.js"), False, Rel, St);
+      Check (St = Path_Traversal_Rejected, "Reject %5c encoded backslash");
+
+      --  Double-encoding & malformed encoding & null bytes
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/%252e%252e/secret.txt"), False, Rel, St);
+      Check (St = Path_Invalid_Encoding
+               and then Map_Path_Error_To_HTTP (St) = Status_400_Bad_Request,
+             "Reject %25 double encoding");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/bad%2.js"), False, Rel, St);
+      Check (St = Path_Invalid_Encoding, "Reject truncated percent encoding");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/app.js%00.png"), False, Rel, St);
+      Check (St = Path_Null_Byte_Rejected, "Reject %00 null byte");
+
+      declare
+         Raw_Nul : Bounded_Path := Make_Path ("/static/appX.js");
+      begin
+         Raw_Nul.Data (12) := 0;
+         Resolve_Static_Path (Cfg, Raw_Nul, False, Rel, St);
+         Check (St = Path_Null_Byte_Rejected, "Reject raw NUL byte");
+      end;
+
+      --  Colon / invalid char & forbidden extension
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/c:/win.ini"), False, Rel, St);
+      Check (St = Path_Invalid_Character, "Reject colon");
+
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/secret.env"), False, Rel, St);
+      Check (St = Path_Extension_Forbidden
+               and then Map_Path_Error_To_HTTP (St) = Status_403_Forbidden,
+             "Reject forbidden .env extension");
+
+      --  URI too long
+      Resolve_Static_Path (Cfg, Empty_Path, True, Rel, St);
+      Check (St = Path_Too_Long, "Reject overlong static path");
+
+      --  Stream descriptor & chunked streaming plan
+      Resolve_Static_Path
+        (Cfg, Make_Path ("/static/js/app.js"), False, Rel, St);
+      Check (St = Path_Valid, "Resolve js/app.js for descriptor");
+
+      Meta :=
+        (Exists            => True,
+         File_Size         => 10_000,
+         Has_ETag          => True,
+         ETag              => Make_Header_Text ("""abc123"""),
+         Has_Cache_Control => False,
+         Cache_Control     => Empty_Header_Text);
+
+      Build_Stream_Descriptor
+        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
+      Check (D_St = Desc_OK and then Code = Status_200_OK
+               and then Desc.Valid and then Headers.Count = 6,
+             "Build_Stream_Descriptor 200 with ETag + Cache-Control");
+
+      --  Chunk 1: 4096 bytes
+      Next_Chunk_Plan (Desc, 16_384, Plan);
+      Check (not Plan.Done and then Plan.Offset = 0
+               and then Plan.Length = 4_096 and then not Plan.Is_Final,
+             "Chunk 1 plan (4096)");
+      Advance_Stream (Desc, Plan.Length);
+
+      --  Chunk 2: limited by flow-control window (2000 bytes)
+      Next_Chunk_Plan (Desc, 2_000, Plan);
+      Check (not Plan.Done and then Plan.Offset = 4_096
+               and then Plan.Length = 2_000 and then not Plan.Is_Final,
+             "Chunk 2 window-capped plan (2000)");
+      Advance_Stream (Desc, Plan.Length);
+
+      --  Zero window pauses cleanly
+      Next_Chunk_Plan (Desc, 0, Plan);
+      Check (Plan.Done and then not Plan.Is_Final and then Plan.Length = 0,
+             "Zero window pauses without final");
+
+      --  Chunk 3: final 3904 bytes
+      Next_Chunk_Plan (Desc, 16_384, Plan);
+      Check (not Plan.Done and then Plan.Offset = 6_096
+               and then Plan.Length = 3_904 and then Plan.Is_Final,
+             "Chunk 3 final plan (3904)");
+      Advance_Stream (Desc, Plan.Length);
+
+      Next_Chunk_Plan (Desc, 16_384, Plan);
+      Check (Plan.Done and then Plan.Is_Final, "Stream complete");
+
+      --  HEAD descriptor produces Done/Is_Final immediately
+      Build_Stream_Descriptor
+        (Cfg, Method_HEAD, Rel, Meta, Desc, Headers, Code, D_St);
+      Check (D_St = Desc_OK and then Desc.Head_Only, "HEAD descriptor");
+      Next_Chunk_Plan (Desc, 16_384, Plan);
+      Check (Plan.Done and then Plan.Is_Final, "HEAD chunk plan done");
+
+      --  Missing file -> 404, oversized -> 413, POST -> 405
+      Meta.Exists := False;
+      Build_Stream_Descriptor
+        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
+      Check (D_St = Desc_Not_Found and then Code = Status_404_Not_Found,
+             "Missing file 404");
+
+      Meta.Exists    := True;
+      Meta.File_Size := Cfg.Max_File_Size + 1;
+      Build_Stream_Descriptor
+        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
+      Check (D_St = Desc_File_Too_Large
+               and then Code = Status_413_Payload_Too_Large,
+             "Oversized file 413");
+
+      Meta.File_Size := 100;
+      Build_Stream_Descriptor
+        (Cfg, Method_POST, Rel, Meta, Desc, Headers, Code, D_St);
+      Check (D_St = Desc_Method_Not_Allowed
+               and then Code = Status_405_Method_Not_Allowed,
+             "POST static file 405");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Static_Files");
+   end Test_Static_Files;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
+   Test_Health;
+   Test_Static_Files;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;
