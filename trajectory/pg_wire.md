@@ -1,0 +1,92 @@
+# Trajectory Log — `pg_wire` (PostgreSQL Wire Protocol v3.2 SPARK Gold)
+
+Append-only engineering and formal verification log following `AGENTS.md`.
+Every non-trivial compiler, prover, or test failure -> diagnosis -> fix cycle
+is recorded here before modifying code.
+
+---
+
+## Environment Setup
+- **Container:** `localhost/spark-ada-env:latest` inside WSL
+  `podman-machine-default` (Ubuntu 24.04 LTS, Alire 2.1.0, FSF GNAT 16.1.0,
+  GPRbuild 26.0.1, GNATprove 16.2.0 with Alt-Ergo, CVC5, Z3).
+- **Gates:**
+  - `alr -n build -- -gnatwae -gnatyg -gnat2022`
+  - `alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`
+  - `alr -n test`
+
+---
+
+## Hill-Climbing Iterations
+
+### Iteration 1 — `PG_Wire.Types` & `PG_Wire.Codec`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_wire-types.ads:251:32`: `error: operator for type "Interfaces.Integer_16" is not directly visible`
+  - `pg_wire-types.ads:333:80`: `(style) this line is too long: 80 [-gnatyM]`
+  - `pg_wire-codec.ads` & `pg_wire-codec.adb`: `error: operator for type "Interfaces.Integer_16" / "Integer_32" / "Integer_64" is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Subtypes `Int16`, `Int32`, and `Int64` alias `Interfaces.Integer_16`/`32`/`64` whose operators (`=`, `<`, `>=`, `+`, `-`) require `use type` visibility in Ada, and line 333 of `pg_wire-types.ads` reached 80 columns (exceeding the 79-column `-gnatyg` limit).
+- **Fix / Diff Summary:** Added `use type Interfaces.Integer_16` to `pg_wire-types.ads`, wrapped line 333 in `pg_wire-types.ads`, and added `use type Interfaces.Integer_16/32/64` to `pg_wire-codec.ads`.
+- **Outcome:** Re-running gates.
+
+### Iteration 2 — `PG_Wire.Codec` (`Encode_Int64`, `Write_Typed_Header`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-codec.ads:165:19: medium: postcondition might fail` (`Decode_Int64 (Buf, Offset) = Value` on `Encode_Int64`, provers timed out)
+  - `pg_wire-codec.ads:263:19: medium: postcondition might fail, cannot prove Output (Offset) = Tag` (on `Write_Typed_Header`, provers timed out)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:**
+  1. `UInt64_To_Int64` proved `Int64_To_UInt64 (UInt64_To_Int64'Result) = U`, but `Int64_To_UInt64` lacked the dual round-trip postcondition `UInt64_To_Int64 (Int64_To_UInt64'Result) = V`, forcing the solver to unfold 64-bit signed/unsigned arithmetic inside `Encode_Int64`.
+  2. `Encode_UInt16/32/64` and `Encode_Int16/32/64` take `Buf : in out Octet_Array` without a frame condition stating that indices outside `Offset .. Offset + W - 1` are unchanged; consequently `Write_Typed_Header` could not prove `Output (Offset)` remained `Tag` after `Encode_Int32 (Output, Offset + 1, ...)`.
+- **Fix / Diff Summary:** Added `UInt16/32/64_To_Int16/32/64` round-trip postconditions to `Int16/32/64_To_UInt16/32/64` and added array frame postconditions (`(for all K in Buf'Range => (if K < Offset or else K > Offset + N then Buf (K) = Buf'Old (K)))`) to `Encode_UInt16/32/64` and `Encode_Int16/32/64` in `pg_wire-codec.ads`.
+- **Outcome:** Re-running gates.
+
+### Iteration 3 — `PG_Wire.Codec` (`Int16/32/64_To_UInt16/32/64`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-codec.ads:24,28,33,38,43,49`: `medium: implicit aspect Always_Terminates ... are mutually recursive`
+  - `pg_wire-codec.ads:24,33,43,49`: `medium: postcondition might fail` (provers timed out due to circular `Post` contracts between `IntN_To_UIntN` and `UIntN_To_IntN`)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** Calling `UIntN_To_IntN` inside `IntN_To_UIntN`'s `Post` while `UIntN_To_IntN`'s `Post` calls `IntN_To_UIntN` created mutual recursion in the contract call graph, breaking `Always_Terminates` and inductive contract proofs. (`Encode_Int64` and `Write_Typed_Header` both proved once the frame conditions were added.)
+- **Fix / Diff Summary:** Replaced the mutual call in `Int16/32/64_To_UInt16/32/64`'s `Post` aspects with direct, non-recursive range and inverse arithmetic postconditions so the dependency graph `UIntN_To_IntN -> IntN_To_UIntN` is strictly acyclic.
+- **Outcome:** Re-running gates.
+
+### Iteration 4 — `PG_Wire.Codec.UInt64_To_Int64`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_wire-codec.ads:70:19: medium: postcondition might fail` (`Int64_To_UInt64 (UInt64_To_Int64'Result) = U`, provers reached time limit; all other checks proved)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** In `UInt64_To_Int64`, combining 64-bit modular bitvector subtraction (`UInt64'Last - U`) with signed `Int64` negation and conversion back to `UInt64` in a single expression function exceeded the SMT solver timeout on the negative branch (`U > 2**63`).
+- **Fix / Diff Summary:** Moved `UInt64_To_Int64` to a body in `pg_wire-codec.adb` with explicit step-by-step `pragma Assert` hints breaking down `D := UInt64'Last - U` and `V := -Int64 (D) - 1`, and added explicit branch postconditions on `UInt64_To_Int64` in `pg_wire-codec.ads` so `Encode_Int64` retains full visibility of the mapping.
+- **Outcome:** Re-running gates.
+
+### Iteration 5 — `PG_Wire.Codec.UInt64_To_Int64`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_wire-codec.ads:68:08: medium: postcondition might fail, cannot prove Int64_To_UInt64 (UInt64_To_Int64'Result) = U` (provers reached time limit)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** Because `Int64_To_UInt64` carries an explicit `Post` aspect, GNATprove abstracts calls to `Int64_To_UInt64` using its `Post` rather than unfolding its body; `Int64_To_UInt64`'s `Post` stated `-Int64 (UInt64'Last - Result) - 1 = V` without the direct equality `Result = UInt64'Last - UInt64 (-(V + 1))`, forcing solvers to invert `Int64(...)` back to `UInt64`.
+- **Fix / Diff Summary:** Added direct equality postconditions (`Int64_To_UInt64'Result = UInt64 (V)` and `Int64_To_UInt64'Result = UInt64'Last - UInt64 (-(V + 1))`) to `Int64_To_UInt64` in `pg_wire-codec.ads`, and added branch assertions (`V < 0 and then V /= Int64'First`, `Int64_To_UInt64 (V) = UInt64'Last - UInt64 (-(V + 1))`, `Int64_To_UInt64 (V) = U`) in `UInt64_To_Int64` in `pg_wire-codec.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 6 — `Test_PG_Wire` (`tests/src/test_pg_wire.adb`)
+- **Gate:** `test` (after `build` PASS and `gnatprove` PASS with 317/317 checks proved)
+- **Check / Message:**
+  - `test_pg_wire.adb:73,74,75: warning: condition is always True [-gnatwc]`
+  - `test_pg_wire.adb:130,133: warning: "Frame" / "Startup" is not modified, could be declared constant [-gnatwk]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Because `Is_Valid_Cancel_Key` is an expression function, passing compile-time-known `K.Key_Length` and `Protocol_Version_3_2`/`3_0` allowed GNAT's constant folder to statically evaluate the `Assert` condition under `-gnatwae`, and `Frame` and `Startup` were mutable variables never modified.
+- **Fix / Diff Summary:** Declared `Frame` and `Startup` as `constant`, and added a local `Check_Cancel_Key` helper procedure (with forward spec) so `Is_Valid_Cancel_Key` is tested dynamically without `-gnatwc` constant-folding warnings.
+- **Outcome:** Re-running `test` gate.
+
+### Iteration 7 — `Test_PG_Wire.Test_Types` (`tests/src/test_pg_wire.adb`)
+- **Gate:** `test` (after `build` PASS and `gnatprove` PASS with 317/317 checks proved)
+- **Check / Message:** `test_pg_wire.adb:89,90,91: warning: condition is always True [-gnatwc]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Comparing constant `Cancel_Request_Code` / `SSL_Request_Code` / `GSSENC_Request_Code` directly to numeric literals triggers GNAT's static constant-condition warning under `-gnatwae`.
+- **Fix / Diff Summary:** Added a `Check_UInt32 (Actual, Expected : UInt32; Msg : String)` test helper in `tests/src/test_pg_wire.adb` and routed those three assertions through it.
+- **Outcome:** Re-running `test` gate.
+
+### Milestone 1 — Crate Scaffold, `PG_Wire.Types`, & `PG_Wire.Codec` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (317/317 checks proved, 0 unproved)
+- **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec` covering v3.2/v3.0/v3.9999 version negotiation, v3.2 variable-length cancel key rules, signed/unsigned 16/32/64-bit big-endian round-trips at boundary extremes, C-string encoding/decoding, typed & startup frame inspection)

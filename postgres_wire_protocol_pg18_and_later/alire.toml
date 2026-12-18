@@ -1,0 +1,25 @@
+name = "pg_wire"
+description = "Formally verified SPARK Gold PostgreSQL Wire Protocol v3.2 library"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["postgresql", "postgres", "wire-protocol", "spark", "verification"]
+
+project-files = ["pg_wire.gpr"]
+
+[[depends-on]]
+gnatprove = "^16.2.0"
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/pg_wire_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_pg_wire"]
