@@ -10,6 +10,7 @@ with PG_Data.Types;     use PG_Data.Types;
 with PG_Data.Values;    use PG_Data.Values;
 with PG_Data.Protocol;  use PG_Data.Protocol;
 with PG_Data.Query;     use PG_Data.Query;
+with PG_Data.Schema;    use PG_Data.Schema;
 
 procedure Test_PG_Data is
    use type Interfaces.Integer_16;
@@ -51,6 +52,7 @@ procedure Test_PG_Data is
    procedure Test_Types_And_Values;
    procedure Test_Protocol_And_Framing;
    procedure Test_Custom_Query;
+   procedure Test_Schema_Validation;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -658,9 +660,224 @@ procedure Test_PG_Data is
       Put_Line ("PASS: Test_Custom_Query");
    end Test_Custom_Query;
 
+   procedure Test_Schema_Validation is
+      Table      : Expected_Table;
+      Bad_Table  : Expected_Table;
+      Batch_Sch  : Expected_Schema;
+      Batch      : Schema_Batch_Validator;
+      Wire_Out   : Octet_Array (1 .. 1024) := [others => 0];
+      Last       : Byte_Count;
+      Status     : Data_Status;
+      Safe       : Boolean;
+      Frames     : Natural;
+
+      Cat_Cols   : Column_Meta_Array :=
+        [others =>
+           (Name           => (Length => 0, Data => [others => 0]),
+            Type_OID       => OID_Unspecified,
+            Format         => Format_Text,
+            Name_Truncated => False)];
+      Resp       : Octet_Array (1 .. 2048) := [others => 0];
+      Len        : Byte_Count := 0;
+      V_Buf      : Octet_Array (1 .. 128) := [others => 0];
+      Cells      : Nullable_Span_Array (1 .. 3);
+      Res        : Schema_Validation_Result;
+      Used       : Byte_Count;
+
+      procedure Append_Cat_Row
+        (Col_Name : String;
+         Type_OID : OID;
+         Nullable : Boolean);
+
+      procedure Append_Cat_Row
+        (Col_Name : String;
+         Type_OID : OID;
+         Nullable : Boolean)
+      is
+         N_Len : constant Natural := Col_Name'Length;
+      begin
+         V_Buf (1 .. N_Len) := From_String (Col_Name);
+         Encode_UInt32 (V_Buf, N_Len + 1, Type_OID);
+         V_Buf (N_Len + 5) := (if Nullable then 1 else 0);
+         Cells (1) :=
+           (Is_Null => False, Span => (First => 1, Length => N_Len));
+         Cells (2) :=
+           (Is_Null => False, Span => (First => N_Len + 1, Length => 4));
+         Cells (3) :=
+           (Is_Null => False, Span => (First => N_Len + 5, Length => 1));
+         Append_Data_Row_Frame (Resp, Len, Cells, V_Buf);
+      end Append_Cat_Row;
+   begin
+      Table.Schema_Name  := Make_Ident ("public");
+      Table.Table_Name   := Make_Ident ("users");
+      Table.Column_Count := 2;
+      Table.Columns (1)  :=
+        (Name => Make_Ident ("id"), Expected_OID => OID_Int8,
+         Nullable => False);
+      Table.Columns (2)  :=
+        (Name => Make_Ident ("email"), Expected_OID => OID_Text,
+         Nullable => True);
+      Check (Is_Valid_Expected_Table (Table), "valid expected table");
+      Check (Catalog_Validate_SQL (1 .. 6) = "SELECT",
+             "catalog validation SQL is read-only SELECT");
+
+      Encode_Validate_Table (Table, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode validate table");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Safe, Frames, Status);
+      Check (Status = Data_OK and then Safe and then Frames = 5,
+             "validate table is pooler-safe unnamed batch");
+
+      Cat_Cols (1) := (Name => Make_Ident ("attname"), Type_OID => OID_Text,
+                       Format => Format_Binary, Name_Truncated => False);
+      Cat_Cols (2) := (Name => Make_Ident ("atttypid"), Type_OID => OID_OID,
+                       Format => Format_Binary, Name_Truncated => False);
+      Cat_Cols (3) := (Name => Make_Ident ("nullable"), Type_OID => OID_Bool,
+                       Format => Format_Binary, Name_Truncated => False);
+
+      --  1. Valid table (including an extra unvalidated DB column).
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cat_Row ("id", OID_Int8, False);
+      Append_Cat_Row ("email", OID_Text, True);
+      Append_Cat_Row ("extra_col", OID_Bool, True);
+      Append_Cmd_Complete (Resp, Len, "SELECT 3");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Valid
+             and then Res.Has_Ready
+             and then Res.Tx_Status = Tx_Idle
+             and then Res.Observed_Column_Count = 3
+             and then Used = Len,
+             "schema valid with extra DB column");
+
+      --  2. Missing table (0 rows).
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cmd_Complete (Resp, Len, "SELECT 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Missing_Table and then Res.Has_Ready,
+             "schema missing table");
+
+      --  3. Missing column.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cat_Row ("id", OID_Int8, False);
+      Append_Cmd_Complete (Resp, Len, "SELECT 1");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Missing_Column
+             and then Res.Mismatch_Column_Index = 2
+             and then Ident_Equals (Res.Mismatch_Column_Name,
+                                    Make_Ident ("email"))
+             and then Res.Has_Ready,
+             "schema missing column");
+
+      --  4. Type mismatch.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cat_Row ("id", OID_Int4, False);
+      Append_Cat_Row ("email", OID_Text, True);
+      Append_Cmd_Complete (Resp, Len, "SELECT 2");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Type_Mismatch
+             and then Res.Mismatch_Column_Index = 1
+             and then Res.Expected_OID = OID_Int8
+             and then Res.Actual_OID = OID_Int4
+             and then Res.Has_Ready,
+             "schema type mismatch");
+
+      --  5. Nullability mismatch.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cat_Row ("id", OID_Int8, True);
+      Append_Cat_Row ("email", OID_Text, True);
+      Append_Cmd_Complete (Resp, Len, "SELECT 2");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Nullability_Mismatch
+             and then Res.Mismatch_Column_Index = 1
+             and then not Res.Expected_Nullable
+             and then Res.Actual_Nullable
+             and then Res.Has_Ready,
+             "schema nullability mismatch");
+
+      --  6. Backend error + ReadyForQuery('E').
+      Len := 0;
+      Append_Error_Frame (Resp, Len, "42501", "permission denied");
+      Append_Ready (Resp, Len, Tx_Failed_Transaction);
+      Decode_Validate_Table_Response (Table, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Backend_Error
+             and then Res.Has_Ready
+             and then Res.Tx_Status = Tx_Failed_Transaction,
+             "schema backend error");
+
+      --  7. Truncated response -> Schema_Protocol_Error, Has_Ready = False.
+      Decode_Validate_Table_Response
+        (Table, Resp (1 .. Len - 6), Res, Used);
+      Check (Res.Kind = Schema_Protocol_Error and then not Res.Has_Ready,
+             "schema truncated protocol error");
+
+      --  8. Multi-table batch validation.
+      Bad_Table := Table;
+      Bad_Table.Table_Name := Make_Ident ("orders");
+      Batch_Sch.Table_Count := 2;
+      Batch_Sch.Tables (1)  := Table;
+      Batch_Sch.Tables (2)  := Bad_Table;
+      Start_Batch (Batch, Batch_Sch);
+      Encode_Current_Table (Batch, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "batch table 1 encode");
+
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cat_Row ("id", OID_Int8, False);
+      Append_Cat_Row ("email", OID_Text, True);
+      Append_Cmd_Complete (Resp, Len, "SELECT 2");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Process_Current_Response (Batch, Resp (1 .. Len), Res, Used);
+      Check (Res.Kind = Schema_Valid and then not Batch.Completed
+             and then Batch.Current_Idx = 2,
+             "batch advances to table 2");
+
+      Encode_Current_Table (Batch, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "batch table 2 encode");
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cat_Cols, 3);
+      Append_Cmd_Complete (Resp, Len, "SELECT 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+      Process_Current_Response (Batch, Resp (1 .. Len), Res, Used);
+      Check (Batch.Completed
+             and then not Batch.All_Valid
+             and then Batch.First_Result.Kind = Schema_Missing_Table,
+             "batch stops with missing table on table 2");
+
+      Put_Line ("PASS: Test_Schema_Validation");
+   end Test_Schema_Validation;
+
 begin
    Test_Types_And_Values;
    Test_Protocol_And_Framing;
    Test_Custom_Query;
+   Test_Schema_Validation;
    Put_Line ("ALL TESTS PASSED");
 end Test_PG_Data;

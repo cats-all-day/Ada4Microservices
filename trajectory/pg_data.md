@@ -162,3 +162,50 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3135/3135 checks proved, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`)
+
+### Iteration 11 — `PG_Data.Schema`
+- **Gate:** `build`
+- **Check / Message:** `pg_data-schema.ads:9:13`: `warning: no entities of "PG_Wire.Frontend" are referenced [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Frontend_Tag_Parse` and `Frontend_Tag_Sync` come from `PG_Wire.Types`, so `with PG_Wire.Frontend;` in `pg_data-schema.ads` was unused.
+- **Fix / Diff Summary:** Removed `with PG_Wire.Frontend; use PG_Wire.Frontend;` from `pg_data-schema.ads`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 12 — `PG_Data.Schema.Feed_Validation_Frame` & `PG_Data.Protocol.Step_Backend`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_data-schema.ads:240:48`: `medium: postcondition might fail, cannot prove Consumed <= Data'Length`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Step_Backend`'s postcondition in `pg_data-protocol.ads` constrained `Event.Consumed <= Data'Length` on `Event_Data_Row`, `Event_Completed`, `Event_Need_More_Data`, and `else`, but omitted `and then Event.Consumed = 0` on the `Event_Protocol_Error` branch (even though `Fail_Exchange` always sets `Consumed => 0`). Callers like `Feed_Validation_Frame` that assign `Consumed := Event.Consumed` therefore lacked an upper bound on `Consumed` in the `Event_Protocol_Error` case.
+- **Fix / Diff Summary:** Added `and then Event.Consumed = 0` to the `Event_Protocol_Error` branch of `Step_Backend`'s postcondition in `pg_data-protocol.ads`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 13 — `PG_Data.Protocol.Step_Backend` & `Fail_Exchange`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_data-protocol.ads:188:18`: `medium: postcondition might fail, cannot prove Event.Consumed = 0`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Fail_Exchange` is a contracted local procedure (`pg_data-protocol.adb:381`), so GNATprove verifies callers using only its `Post` contract rather than inlining its body. `Fail_Exchange`'s `Post` omitted `and then Event.Consumed = 0`, preventing `Step_Backend` from proving `Event.Consumed = 0` on `Event_Protocol_Error` paths.
+- **Fix / Diff Summary:** Added `and then Event.Consumed = 0` to `Fail_Exchange`'s `Post` in `pg_data-protocol.adb`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 14 — `PG_Data.Protocol.Step_Backend` & `Handle_Async_Frame`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_data-protocol.ads:188:18`: `medium: postcondition might fail, cannot prove Event.Consumed = 0`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Handle_Async_Frame` is also a contracted local procedure (`pg_data-protocol.adb:420`), and its `Post` branch for `Event.Kind = Event_Protocol_Error` omitted `and then Event.Consumed = 0`, leaving `Step_Backend`'s async-frame path unable to prove `Event.Consumed = 0`.
+- **Fix / Diff Summary:** Added `and then Event.Consumed = 0` to the `Event_Protocol_Error` branch of `Handle_Async_Frame`'s `Post` in `pg_data-protocol.adb`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 15 — `Test_PG_Data.Test_Schema_Validation` (`tests/src/test_pg_data.adb`)
+- **Gate:** `test`
+- **Check / Message:**
+  - `test_pg_data.adb:687:07`: `(style) subprogram body has no previous spec [-gnatys]`
+  - `test_pg_data.adb:697:80`: `(style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Nested helper `Append_Cat_Row` lacked a forward spec and line 697 was 80 characters long.
+- **Fix / Diff Summary:** Added a forward spec for `Append_Cat_Row` and wrapped line 697 in `tests/src/test_pg_data.adb`.
+- **Outcome:** Pending re-run of `alr -n test`.
+
+### Milestone 3 — `PG_Data.Schema` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3235/3235 checks proved, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`, `Test_Schema_Validation`)

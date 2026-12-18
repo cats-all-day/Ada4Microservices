@@ -228,7 +228,9 @@ is
             if Step_Used = 0 then
                if not R.Finished then
                   Result.Outcome := Outcome_Protocol_Error;
-                  Result.Status  := Data_Incomplete_Response;
+                  Result.Status  :=
+                    (if Step_Stat = Data_OK then Data_Incomplete_Response
+                     else Step_Stat);
                   return;
                end if;
                exit;
@@ -404,7 +406,9 @@ is
             if Step_Used = 0 then
                if not R.Finished then
                   Result.Outcome := Outcome_Protocol_Error;
-                  Result.Status  := Data_Incomplete_Response;
+                  Result.Status  :=
+                    (if Step_Stat = Data_OK then Data_Incomplete_Response
+                     else Step_Stat);
                   return;
                end if;
                exit;

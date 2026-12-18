@@ -393,6 +393,7 @@ is
                   and then Ex.Phase = Ex_Protocol_Error
                   and then not Ex.Has_Ready
                   and then Event.Kind = Event_Protocol_Error
+                  and then Event.Consumed = 0
                   and then not Event.Has_Ready;
 
    procedure Fail_Exchange
@@ -433,6 +434,7 @@ is
                   and then
                     (if Event.Kind = Event_Protocol_Error then
                        Ex.Phase = Ex_Protocol_Error
+                       and then Event.Consumed = 0
                        and then not Ex.Has_Ready
                        and then not Event.Has_Ready
                      else

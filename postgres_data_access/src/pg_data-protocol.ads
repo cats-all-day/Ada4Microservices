@@ -185,7 +185,8 @@ is
                  and then Event.Consumed > 0
                  and then Event.Consumed <= Data'Length
                elsif Event.Kind = Event_Protocol_Error then
-                 not Ex.Has_Ready
+                 Event.Consumed = 0
+                 and then not Ex.Has_Ready
                  and then not Event.Has_Ready
                  and then Ex.Phase = Ex_Protocol_Error
                elsif Event.Kind = Event_Need_More_Data then
