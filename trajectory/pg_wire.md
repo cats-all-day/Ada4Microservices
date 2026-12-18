@@ -172,3 +172,59 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1541/1541 checks proved, 0 unproved)
 - **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend` covering SSL/GSS pre-auth responses with CVE-2021-23222 & CVE-2024-10977 checks, all Authentication* types & SASL mechanism iterator, v3.2 32B/256B and v3.0 4B BackendKeyData, NegotiateProtocolVersion, ParameterStatus, ReadyForQuery, CommandComplete tag parsing, all 18 ErrorResponse/NoticeResponse fields + unknown field tolerance, RowDescription, DataRow, ParameterDescription, CopyResponse text/binary validation, CopyData, NotificationResponse, and FunctionCallResponse)
+
+### Iteration 15 — `PG_Wire.Crypto` & `PG_Wire.Auth`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_wire-auth.adb:10,11,13` & `pg_wire-crypto.adb:52,56`: `error: non-preelaborable call not allowed in preelaborated unit`
+  - `pg_wire-auth.ads:168:48`: `error: there is no applicable operator "+" for type "Interfaces.Unsigned_64"`
+  - `pg_wire-crypto.adb:624:19`: `warning: condition is always True [-gnatwc]` (`Rem_B >= 3` inside `while Rem_B >= 3`)
+  - `pg_wire-crypto.ads:60:80`: `(style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Both `PG_Wire.Crypto` and `PG_Wire.Auth` are `Pure` (preelaborated), so package-level constants cannot call the non-static `From_String` function; `PG_Wire.Auth` spec lacked `use type Interfaces.Unsigned_64`; `Base64_Encode` repeated `Rem_B >= 3` inside the `while Rem_B >= 3` loop invariant; and line 60 of `pg_wire-crypto.ads` reached 80 columns.
+- **Fix / Diff Summary:** Replaced `From_String` package-level constants in `pg_wire-crypto.adb` and `pg_wire-auth.adb` with static `Octet_Array` byte-literal aggregates; added `use type Interfaces.Unsigned_64;` to `pg_wire-auth.ads`; wrapped line 60 in `pg_wire-crypto.ads`; and removed redundant `Rem_B >= 3` from `Base64_Encode`'s `Loop_Invariant`.
+- **Outcome:** Re-running gates.
+
+### Iteration 16 — `PG_Wire.Auth`
+- **Gate:** `build`
+- **Check / Message:** `pg_wire-auth.adb:8:04: warning: "Unsigned_64" is already use-visible through previous use_type_clause at pg_wire-auth.ads:13 [-gnatwr]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Adding `use type Interfaces.Unsigned_64` to `pg_wire-auth.ads` made the duplicate `use type Interfaces.Unsigned_64` inside `pg_wire-auth.adb` redundant under `-gnatwae`.
+- **Fix / Diff Summary:** Removed redundant `use type Interfaces.Unsigned_64;` from `pg_wire-auth.adb`.
+- **Outcome:** Re-running gates.
+
+### Iteration 17 — `PG_Wire.Crypto` & `PG_Wire.Auth`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-crypto.ads:50,111: medium: "Digest" might not be initialized in "SHA256_Final" / "MD5_Final"`
+  - `pg_wire-crypto.adb:347,372,377,404,409,442,447,551: warning: "Ctx" is set by "SHA256_Final" / "MD5_Final" but not used after the call`
+  - `pg_wire-crypto.adb:801,811,813: medium: array index check might fail` (`Output (Out_Pos + 1)` / `Output (Out_Pos + 2)` in `Base64_Decode`)
+  - `pg_wire-auth.adb:47:16: medium: postcondition might fail, cannot prove Pos >= Pos'Old` (`Append_Escaped_Username`)
+  - `pg_wire-auth.adb:181:07: medium: implicit aspect Always_Terminates on "Select_SASL_Mechanism" could be incorrect, loop might be nonterminating`
+  - `pg_wire-auth.adb:341,345,348,352,361: warning: initialization of "Salt_Len" / "GS2_CB_Len" / "C_B64_Len" / "Final_Len" / "Prf_Len" has no effect`
+  - `pg_wire-auth.adb:776,777,782,783: warning: "Ctx" / "Len" / "St" is set ... but not used after the call`
+- **Counterexample (if any):** Provers reached time limit on `Base64_Decode` final-quantum output bounds and `Append_Escaped_Username` monotonicity.
+- **Diagnosis:**
+  1. `SHA256_Final` and `MD5_Final` wrote `Digest` inside a loop without zero-initializing it first, and took `Ctx` as `in out` even though callers do not reuse `Ctx` after finalization.
+  2. In `Base64_Decode`, `Loop_Invariant` related `Output'Last - Out_Pos + 1` to `3 - Pad` on the final quantum (`Q = Quanta`), but `Pad` (computed before the loop) was not explicitly linked to `P2`/`P3` on `Q = Quanta`.
+  3. `Append_Escaped_Username` lacked `Pos >= Pos'Loop_Entry` in its `Loop_Invariant`; `Select_SASL_Mechanism` lacked `pragma Loop_Variant (Increases => Cur)`; `SCRAM_Process_Server_First` had redundant `:= 0` initializations on out-bound length variables; and `Compute_MD5_Password` did not inspect `Len` (or `St` on the first `To_Hex_Lower`).
+- **Fix / Diff Summary:**
+  1. Changed `Ctx` to `in` mode in `SHA256_Final` and `MD5_Final` (copying state/buffer to local variables), zero-initialized `Digest`, and added contracts on `SHA256_Compress`, `MD5_Compress`, `HMAC_Prepare_Key`.
+  2. Linked `Pad` to `P2`/`P3` at `Q = Quanta` via `pragma Assert` in `Base64_Decode`.
+  3. Added `Pos >= Pos'Loop_Entry` in `Append_Escaped_Username`, `pragma Loop_Variant (Increases => Cur)` in `Select_SASL_Mechanism`, a contract on `Is_Valid_SCRAM_Nonce`, removed redundant `:= 0` initializations in `SCRAM_Process_Server_First`, and checked `Is_OK (St) and then Len = 32` in `Compute_MD5_Password`.
+- **Outcome:** Re-running gates.
+
+### Iteration 18 — `PG_Wire.Crypto.Base64_Decode` (`Decode_B64_Char`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-crypto.adb:786:28: medium: assertion might fail` (`P3 = (Input (Input'Last) = Character'Pos ('='))`)
+  - `pg_wire-crypto.adb:788:16: medium: assertion might fail` (`P2 = (Input (Input'Last - 1) = Character'Pos ('='))`)
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Decode_B64_Char` carried a `Post` contract constraining `Val` without stating `Is_Pad = (Ch = Character'Pos ('='))`, so `Base64_Decode` could not relate `P2`/`P3` back to `Input (Input'Last - 1)` / `Input (Input'Last)`. (`PG_Wire.Auth` and all remaining `PG_Wire.Crypto` checks proved with 0 warnings.)
+- **Fix / Diff Summary:** Added `Is_Pad = (Ch = Character'Pos ('='))` to `Decode_B64_Char`'s `Post` in `pg_wire-crypto.adb`.
+- **Outcome:** Re-running gates.
+
+### Milestone 4 — `PG_Wire.Crypto` & `PG_Wire.Auth` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2162/2162 checks proved, 0 unproved)
+- **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend`, `Test_Crypto`, `Test_Auth` covering NIST FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 4648 strict Base64, constant-time equality, official RFC 7677 Section 3 SCRAM-SHA-256 byte-for-byte vector, SCRAM-SHA-256-PLUS `tls-server-end-point`, OAUTHBEARER token & discovery, and legacy PostgreSQL MD5 password computation)

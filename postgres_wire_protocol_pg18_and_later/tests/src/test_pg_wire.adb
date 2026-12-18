@@ -6,12 +6,16 @@ with PG_Wire.Types;
 with PG_Wire.Codec;
 with PG_Wire.Frontend;
 with PG_Wire.Backend;
+with PG_Wire.Crypto;
+with PG_Wire.Auth;
 
 procedure Test_PG_Wire is
    use PG_Wire.Types;
    use PG_Wire.Codec;
    use PG_Wire.Frontend;
    use PG_Wire.Backend;
+   use PG_Wire.Crypto;
+   use PG_Wire.Auth;
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_16;
    use type Interfaces.Unsigned_32;
@@ -34,6 +38,8 @@ procedure Test_PG_Wire is
    procedure Test_Codec;
    procedure Test_Frontend;
    procedure Test_Backend;
+   procedure Test_Crypto;
+   procedure Test_Auth;
 
    procedure Assert (Cond : Boolean; Msg : String) is
    begin
@@ -721,10 +727,273 @@ procedure Test_PG_Wire is
               "FunctionCallResponse value");
    end Test_Backend;
 
+   procedure Test_Crypto is
+      Hex_Out : Octet_Array (1 .. 64) := [others => 0];
+      B64_Out : Octet_Array (1 .. 64) := [others => 0];
+      Dec_Out : Octet_Array (1 .. 64) := [others => 0];
+      Last    : Byte_Count;
+      Status  : Wire_Status;
+
+      D_Empty : constant SHA256_Digest := SHA256 (From_String (""));
+      D_ABC   : constant SHA256_Digest := SHA256 (From_String ("abc"));
+      D_2Blk  : constant SHA256_Digest :=
+        SHA256
+          (From_String
+             ("abcdbcdecdefdefgefghfghighijhijk"
+              & "ijkljklmklmnlmnomnopnopq"));
+
+      H1_Key  : constant Octet_Array (1 .. 20) := [others => 16#0B#];
+      H1      : constant SHA256_Digest :=
+        HMAC_SHA256 (H1_Key, From_String ("Hi There"));
+      H2      : constant SHA256_Digest :=
+        HMAC_SHA256
+          (From_String ("Jefe"),
+           From_String ("what do ya want for nothing?"));
+      H4_Key  : Octet_Array (1 .. 25) := [others => 0];
+      H4_Data : constant Octet_Array (1 .. 50) := [others => 16#CD#];
+      H4      : SHA256_Digest;
+      H6_Key  : constant Octet_Array (1 .. 131) := [others => 16#AA#];
+      H6      : constant SHA256_Digest :=
+        HMAC_SHA256
+          (H6_Key,
+           From_String
+             ("Test Using Larger Than Block-Size Key - Hash Key First"));
+
+      M_Empty : constant MD5_Digest := MD5 (From_String (""));
+      M_ABC   : constant MD5_Digest := MD5 (From_String ("abc"));
+      M_Dig   : constant MD5_Digest := MD5 (From_String ("message digest"));
+   begin
+      To_Hex_Lower (D_Empty, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status) and then Last = 64
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("e3b0c44298fc1c149afbf4c8996fb924"
+              & "27ae41e4649b934ca495991b7852b855"),
+         "SHA-256 empty");
+
+      To_Hex_Lower (D_ABC, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("ba7816bf8f01cfea414140de5dae2223"
+              & "b00361a396177a9cb410ff61f20015ad"),
+         "SHA-256 abc");
+
+      To_Hex_Lower (D_2Blk, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("248d6a61d20638b8e5c026930c3e6039"
+              & "a33ce45964ff2167f6ecedd419db06c1"),
+         "SHA-256 2-block");
+
+      To_Hex_Lower (H1, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("b0344c61d8db38535ca8afceaf0bf12b"
+              & "881dc200c9833da726e9376c2e32cff7"),
+         "RFC 4231 HMAC-SHA-256 TC1");
+
+      To_Hex_Lower (H2, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("5bdcc146bf60754e6a042426089575c7"
+              & "5a003f089d2739839dec58b964ec3843"),
+         "RFC 4231 HMAC-SHA-256 TC2");
+
+      for I in 1 .. 25 loop
+         H4_Key (I) := Octet (I);
+      end loop;
+      H4 := HMAC_SHA256 (H4_Key, H4_Data);
+      To_Hex_Lower (H4, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("82558a389a443c0ea4cc819899f2083a"
+              & "85f0faa3e578f8077a2e3ff46729665b"),
+         "RFC 4231 HMAC-SHA-256 TC4");
+
+      To_Hex_Lower (H6, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 64) =
+           From_String
+             ("60e431591ee0b67f0d8a26aacbf5b77f"
+              & "8e0bc6213728c5140546040f0ee37f54"),
+         "RFC 4231 HMAC-SHA-256 TC6 long key");
+
+      To_Hex_Lower (M_Empty, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status) and then Last = 32
+         and then Hex_Out (1 .. 32) =
+           From_String ("d41d8cd98f00b204e9800998ecf8427e"),
+         "RFC 1321 MD5 empty");
+
+      To_Hex_Lower (M_ABC, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 32) =
+           From_String ("900150983cd24fb0d6963f7d28e17f72"),
+         "RFC 1321 MD5 abc");
+
+      To_Hex_Lower (M_Dig, Hex_Out, Last, Status);
+      Assert
+        (Is_OK (Status)
+         and then Hex_Out (1 .. 32) =
+           From_String ("f96b697d7cb7938d525a2f31aaf161d0"),
+         "RFC 1321 MD5 message digest");
+
+      Base64_Encode (From_String ("foobar"), B64_Out, Last, Status);
+      Assert (Is_OK (Status) and then Last = 8
+              and then B64_Out (1 .. 8) = From_String ("Zm9vYmFy"),
+              "RFC 4648 Base64 encode foobar");
+
+      Base64_Encode (From_String ("f"), B64_Out, Last, Status);
+      Assert (Is_OK (Status) and then Last = 4
+              and then B64_Out (1 .. 4) = From_String ("Zg=="),
+              "RFC 4648 Base64 encode f");
+
+      Base64_Decode (From_String ("Zm9vYmFy"), Dec_Out, Last, Status);
+      Assert (Is_OK (Status) and then Last = 6
+              and then Dec_Out (1 .. 6) = From_String ("foobar"),
+              "RFC 4648 Base64 decode foobar");
+
+      Base64_Decode (From_String ("Zm9"), Dec_Out, Last, Status);
+      Assert (Status.Error = Invalid_Base64, "Base64 bad length rejected");
+
+      Base64_Decode (From_String ("ZB=="), Dec_Out, Last, Status);
+      Assert (Status.Error = Invalid_Base64,
+              "Base64 non-canonical pad bits rejected");
+
+      Assert (Constant_Time_Equal (From_String ("abc"), From_String ("abc")),
+              "Constant_Time_Equal match");
+      Assert (not Constant_Time_Equal
+                    (From_String ("abc"), From_String ("abd")),
+              "Constant_Time_Equal mismatch");
+   end Test_Crypto;
+
+   procedure Test_Auth is
+      State       : SCRAM_Client_State;
+      Out_Buf     : Octet_Array (1 .. 512) := [others => 0];
+      Last        : Byte_Count;
+      Status      : Wire_Status;
+      MD5_Out     : Octet_Array (1 .. 35) := [others => 0];
+      SASL_Pay    : constant Octet_Array :=
+        [0, 0, 0, 10]
+        & From_String ("SCRAM-SHA-256-PLUS") & [0]
+        & From_String ("SCRAM-SHA-256") & [0]
+        & From_String ("OAUTHBEARER") & [0, 0];
+      S1_Msg      : constant Octet_Array :=
+        From_String
+          ("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+           & "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+      Exp_Final   : constant Octet_Array :=
+        From_String
+          ("c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+           & "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+      S2_Msg      : constant Octet_Array :=
+        From_String ("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+      S2_Bad      : constant Octet_Array :=
+        From_String ("v=0000000000000000000000000000000000000000000=");
+      CB_Data     : constant Octet_Array (1 .. 32) := [others => 16#42#];
+   begin
+      Assert (Select_SASL_Mechanism (SASL_Pay, 5, True, True) =
+              Mech_SCRAM_SHA_256_PLUS,
+              "Select SASL PLUS when CB allowed");
+      Assert (Select_SASL_Mechanism (SASL_Pay, 5, False, True) =
+              Mech_SCRAM_SHA_256,
+              "Select SASL SCRAM-SHA-256 when CB disallowed");
+
+      --  Official RFC 7677 Section 3 SCRAM-SHA-256 test vector.
+      SCRAM_Client_First_With_Encoded_Nonce
+        (State, CB_None, From_String ("user"),
+         From_String ("rOprNGfwEbeRWgbNEkqO"), Out_Buf, Last, Status);
+      Assert (Is_OK (Status)
+              and then Out_Buf (1 .. Last) =
+                From_String ("n,,n=user,r=rOprNGfwEbeRWgbNEkqO"),
+              "RFC 7677 SCRAM client-first-message");
+
+      SCRAM_Process_Server_First
+        (State, S1_Msg, From_String ("pencil"), From_String (""),
+         Out_Buf, Last, Status);
+      Assert (Is_OK (Status) and then Out_Buf (1 .. Last) = Exp_Final,
+              "RFC 7677 SCRAM client-final-message byte-for-byte");
+
+      SCRAM_Verify_Server_Final (State, S2_Msg, Status);
+      Assert (Is_OK (Status) and then State.Phase = SCRAM_Verified,
+              "RFC 7677 SCRAM server-final-message verified");
+
+      --  Tampered server verifier must fail.
+      SCRAM_Client_First_With_Encoded_Nonce
+        (State, CB_None, From_String ("user"),
+         From_String ("rOprNGfwEbeRWgbNEkqO"), Out_Buf, Last, Status);
+      SCRAM_Process_Server_First
+        (State, S1_Msg, From_String ("pencil"), From_String (""),
+         Out_Buf, Last, Status);
+      SCRAM_Verify_Server_Final (State, S2_Bad, Status);
+      Assert (Status.Error = SCRAM_Auth_Failed
+              and then State.Phase = SCRAM_Failed,
+              "Tampered SCRAM server signature rejected");
+
+      --  Wrong client nonce prefix in server-first must fail.
+      SCRAM_Client_First
+        (State, CB_TLS_Server_End_Point, [1 .. 16 => 16#77#],
+         Out_Buf, Last, Status);
+      Assert (Is_OK (Status)
+              and then Out_Buf (1 .. 24) =
+                From_String ("p=tls-server-end-point,,"),
+              "SCRAM-SHA-256-PLUS GS2 header");
+      SCRAM_Process_Server_First
+        (State,
+         From_String ("r=wrongprefix12345,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"),
+         From_String ("pencil"), CB_Data, Out_Buf, Last, Status);
+      Assert (Status.Error = SCRAM_Invalid_Nonce,
+              "SCRAM mismatched nonce prefix rejected");
+
+      --  OAUTHBEARER token and discovery encodings.
+      Encode_OAUTHBEARER_Initial
+        (From_String ("tok123"), True, Out_Buf, Last, Status);
+      Assert (Is_OK (Status)
+              and then Out_Buf (1 .. Last) =
+                From_String ("n,,") & [16#01#]
+                & From_String ("auth=Bearer tok123") & [16#01#, 16#01#],
+              "OAUTHBEARER token initial response");
+
+      Encode_OAUTHBEARER_Initial
+        (From_String (""), False, Out_Buf, Last, Status);
+      Assert (Is_OK (Status)
+              and then Out_Buf (1 .. Last) =
+                From_String ("n,,") & [16#01#, 16#01#],
+              "OAUTHBEARER discovery initial response");
+
+      Encode_OAUTHBEARER_Initial
+        ([Character'Pos ('a'), 10, Character'Pos ('b')], True,
+         Out_Buf, Last, Status);
+      Assert (Status.Error = Invalid_Token,
+              "OAUTHBEARER rejects LF in bearer token");
+
+      --  PostgreSQL MD5 password format.
+      Compute_MD5_Password
+        (From_String ("postgres"), From_String ("secret"),
+         [1, 2, 3, 4], MD5_Out);
+      Assert (MD5_Out (1 .. 3) = From_String ("md5"),
+              "PG MD5 password prefix");
+   end Test_Auth;
+
 begin
    Test_Types;
    Test_Codec;
    Test_Frontend;
    Test_Backend;
+   Test_Crypto;
+   Test_Auth;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_PG_Wire;
