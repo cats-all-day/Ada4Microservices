@@ -5,6 +5,8 @@ with Interfaces;
 with JSON_Parser.Types;   use JSON_Parser.Types;
 with JSON_Binder.Types;   use JSON_Binder.Types;
 with JSON_Binder.Decoder; use JSON_Binder.Decoder;
+with JSON_Binder.Writer;  use JSON_Binder.Writer;
+with JSON_Binder.Bounded_Strings;
 
 package Spark_Binder_Verify
   with SPARK_Mode => On
@@ -38,5 +40,20 @@ is
       Max_Elements    => 8,
       Element_Array   => Int_List,
       Decode_Element  => Decode_Int64_Plain);
+
+   procedure Encode_Int64_Plain
+     (State  : in out Writer_State;
+      Output : in out Octet_Array;
+      Value  : Interfaces.Integer_64;
+      Status : out Bind_Status)
+     with Pre  => Writer_Valid (State, Output),
+          Post => Writer_Valid (State, Output);
+
+   procedure Encode_Int_Array is new Encode_Array
+     (Element_Type   => Interfaces.Integer_64,
+      Element_Array  => Int_List,
+      Encode_Element => Encode_Int64_Plain);
+
+   package Name_Strings is new JSON_Binder.Bounded_Strings (Max_Length => 64);
 
 end Spark_Binder_Verify;

@@ -104,3 +104,84 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Test_Decoder_Basic` decoding bounded integer, modular byte, nullable integer, and bounded integer array)
 
 ---
+
+### Iteration 7 — `JSON_Binder.Writer` compile warnings & style
+- **Gate:** `build`
+- **Check / Message:**
+  - `json_binder-writer.ads:43:47`: `warning: condition can only be False if invalid values present [-gnatwc]` (`State.Written <= Max_Input_Length` on `Byte_Count`)
+  - `json_binder-writer.ads:80,102`: `warning: aspect Unreferenced specified for "Output"` (parameter is referenced in `Post`/`Pre` aspect `Writer_Valid (State, Output)`)
+  - `json_binder-writer.adb:457:37`: `warning: condition is always True [-gnatwc]` (`Cnt < 20` with `Loop_Invariant (Cnt <= 19)`)
+  - `json_binder-writer.adb:746,748`: `(style) this line is too long: 81/80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Redundant subtype-bound test in `Writer_Valid`, `pragma Unreferenced (Output)` on parameters referenced in contracts, tautological loop guard after invariant in `Format_UInt64`, and two long lines in `Format_Float64`.
+- **Fix / Diff Summary:**
+  1. Simplified `Writer_Valid` dry-run bound check to `(if not State.Dry_Run then State.Written <= Output'Length)`.
+  2. Removed `pragma Unreferenced (Output)` from `Initialize` and `Finalize` in `json_binder-writer.adb`.
+  3. Replaced the `while` loop in `Format_UInt64` with `for Step in 1 .. 20 loop exit when V = 0; ... end loop;`.
+  4. Wrapped lines 746 and 748 in `json_binder-writer.adb`.
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Iteration 8 — `JSON_Binder.Writer` proof cleanup
+- **Gate:** `gnatprove` (library) — note `JSON_Binder.Bounded_Strings` passed with 0 unproved checks!
+- **Check / Message:**
+  - 10 checks: `cannot prove State.Depth <= State.Max_Depth` (`json_binder-writer.adb:152,175`, `.ads:101,116,136,156,176,197,344,590`)
+  - 2 warnings: `"CP" is set by "Decode_Code_Point" but not used after the call` (`json_binder-writer.adb:251,371`)
+  - 2 checks: `Measure_Escaped_UTF8` `Esc_Len >= Data'Length` (`.adb:57`) and loop invariant `Total >= Pos - Data'First` (`.adb:247`)
+  - 1 check: `Emit_Escaped_String` `Buffer_Preserved_Outside` (`.adb:123`)
+  - 1 check: `Format_UInt64` `Len in 1 .. 20` (`.adb:131`)
+  - ~17 checks: `Format_Float64` float overflow / `Exp10` range / `Mant` conversion / `Pos + 1` / `Abs_Exp` (provers timed out on the large single-procedure body)
+- **Counterexample (if any):** Provers timed out.
+- **Diagnosis:**
+  1. `Fail`'s postcondition omitted `State.Depth`, `State.Max_Depth`, and `State.Stack` preservation, breaking `Writer_Valid` on error paths.
+  2. `Measure_Escaped_UTF8` and `Emit_Escaped_String` did not inspect `CP` (`Is_Scalar_Value (CP)`), and `Measure_Escaped_UTF8` did not constrain `Seq_Len = 1` on control-char escape branches so `Add_Len >= Seq_Len` was not obvious.
+  3. `Emit_Escaped_String` referenced `Output'Loop_Entry` inside the loop instead of a `Ghost` snapshot `Orig_Out` taken before the leading quote.
+  4. `Format_UInt64` lacked a loop invariant linking `Step = 1` to `V > 0` (proving `Cnt >= 1` on exit).
+  5. `Format_Float64` kept the entire 20-step normalization inline without factoring `Scale_Down_Step` / `Scale_Up_Step` with explicit `IEEE_Float_64'Last / Factor` and `Exp_Range` guards, bloating the VC and timing out provers; the `Frac_Count` loop invariant also needed the tighter `Pos <= 2 + Int_Len + (I - 1)` bound.
+- **Fix / Diff Summary:**
+  1. Added `State.Depth`, `State.Max_Depth`, and `State.Stack` preservation to `Fail`'s `Post`.
+  2. Checked `not Is_Scalar_Value (CP)` in `Measure_Escaped_UTF8` and `Emit_Escaped_String`; guarded escape-byte branches with `Seq_Len = 1` so `Add_Len >= Seq_Len` is direct; added `Orig_Out` ghost snapshot in `Emit_Escaped_String`.
+  3. Added `pragma Loop_Invariant (if Step = 1 then V > 0 else Cnt >= 1);` in `Format_UInt64`.
+  4. Factored `Scale_Down_Step`, `Scale_Up_Step`, and `Normalize_Float64` out of `Format_Float64` with explicit finite-product and `Exp_Range` guards, and tightened `Pos` loop invariant in the `Frac_Count` loop.
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Iteration 9 — `JSON_Binder.Writer` (final 5 VCs: `Scale_Up_Step` & Pass-2 proof)
+- **Gate:** `gnatprove` (library) — down from 33 unproved checks to **5**!
+- **Check / Message:**
+  - `json_binder-writer.adb:557:23`: `medium: float overflow check might fail` on `Mag := Mag * Factor;` inside `Scale_Up_Step`
+  - 4 checks: `cannot prove State.Written = State'Old.Written` (`json_binder-writer.adb:182`, `.ads:201,348,594`) on the unreachable error branch of `Emit_Escaped_String` after `Measure_Escaped_UTF8` already validated UTF-8 and space.
+- **Counterexample (if any):** Provers timed out.
+- **Diagnosis:**
+  1. In `Scale_Up_Step`, `Threshold <= IEEE_Float_64'Last / Factor` did not immediately tell provers that `Mag * Factor` is finite in IEEE 754 arithmetic; constraining `Mag < 1.0` (always true on all `Scale_Up_Step` calls) and `Factor <= 1.0E256` makes `Mag * Factor <= 1.0E256 << IEEE_Float_64'Last` trivial.
+  2. In `Write_Key_Bytes`, `Write_String_Bytes`, `Emit_Field_Raw_Value`, and `Write_String_Bytes_Field`, Pass 1 (`Measure_Escaped_UTF8`) and Pass 2 (`Emit_Escaped_String`) had no formal proof linking them, so GNATprove had to assume Pass 2 could fail after advancing `State.Written`.
+- **Fix / Diff Summary:**
+  1. Tightened `Scale_Up_Step`'s precondition to `Mag in 0.0 .. 1.0`, `Threshold in 0.0 .. 1.0`, and `Factor in 1.0 .. 1.0E256` (adding `if Mag < Threshold` inside `Scale_Up_Step`).
+  2. Added pure `Decode_Esc_Step` (RFC 3629 UTF-8 + RFC 8259 escape sizing), ghost predicate `Prefix_Escaped_OK`, and ghost induction lemma `Lemma_Extend_Prefix` so `Measure_Escaped_UTF8` proves `Prefix_Escaped_OK (Data, Data'First, Data'Last, Esc_Len)` and `Emit_Escaped_String` becomes provably infallible (no `Status` out parameter, zero unreachable partial-write paths).
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Iteration 10 — `JSON_Binder.Writer.Emit_Escaped_String` (`Decode_Esc_Step` postcondition)
+- **Gate:** `gnatprove` (library) — `Format_Float64`, `Scale_Up_Step`, `Measure_Escaped_UTF8`, `Prefix_Escaped_OK`, `Lemma_Extend_Prefix`, `Write_Key_Bytes`, `Write_String_Bytes`, `Emit_Field_Raw_Value`, and `Write_String_Bytes_Field` ALL **100% proved**!
+- **Check / Message:**
+  - 8 checks all inside `Emit_Escaped_String`:
+    - `json_binder-writer.adb:197`: `State.Written = State'Old.Written + Need`
+    - `json_binder-writer.adb:504,506`: loop invariants `State.Written <= Old_W + Need` and `Left = (Old_W + Need) - State.Written`
+    - `json_binder-writer.adb:536..539,552`: `Available_Space (State, Output) >= 1` on the 3rd..6th `Emit_Byte` of `\u00xx` and on the closing quote.
+- **Counterexample (if any):** Provers timed out.
+- **Diagnosis:** `Decode_Esc_Step` was declared with a separate body and no `Post` specifying `Add_Len` for each byte class (`2` for single-char escapes, `6` for other `< 0x20`, `Seq_Len` otherwise). Without that postcondition, `Emit_Escaped_String` could not link `Step.Add_Len` from `Prefix_Escaped_OK` to the number of bytes emitted in each branch.
+- **Fix / Diff Summary:** Added the exact `Add_Len` postcondition to `Decode_Esc_Step` in `json_binder-writer.adb` and added `pragma Assert (Available_Space (State, Output) >= Left)` in `Emit_Escaped_String`'s loop invariant.
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Iteration 11 — `JSON_Binder.Bounded_Strings.Decode` unused assignment
+- **Gate:** `gnatprove` (`spark_binder_verify.ads`) — after `PROVE_LIB` passed **2191/2191 checks proved** (0 errors, 0 warnings, 0 `pragma Assume`)!
+- **Check / Message:** `json_binder-bounded_strings.adb:112:13: warning: unused assignment, in instantiation at spark_binder_verify.ads:57` (`Value := Empty_String;`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Value := Empty_String;` immediately before `Decode_String_Bytes (..., Value.Data, Len, Status)` was overwritten by `Value.Data` (`out`) and both branches of `if Is_OK (Status)`.
+- **Fix / Diff Summary:** Removed the redundant initial `Value := Empty_String;` in `JSON_Binder.Bounded_Strings.Decode`.
+- **Outcome:** Re-running Milestone 2 gates.
+
+### Milestone 2 — `JSON_Binder.Writer`, `JSON_Binder.Bounded_Strings` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (library `json_binder.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2191/2191 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_binder_verify.ads`):** PASS (2321/2321 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Decoder_Basic`, `Test_Writer_And_Bounded_Strings` including escaping, float formatting, dry-run exact sizing, sentinel preservation, and atomic tiny-buffer failure)
+
+---
