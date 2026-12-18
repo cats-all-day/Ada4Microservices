@@ -1,0 +1,3 @@
+[submodule "json_parser/tests/JSONTestSuite"]
+	path = json_parser/tests/JSONTestSuite
+	url = https://github.com/nst/JSONTestSuite.git

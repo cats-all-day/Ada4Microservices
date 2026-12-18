@@ -237,3 +237,40 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1236/1236 checks proved, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`Test_Types`, `Test_UTF8`, `Test_Strings`, `Test_Numbers`, `Test_Reader`, `Test_Document` covering both RFC 8259 Section 13 examples, self-containment after zeroing `Input`, escaped/duplicate keys, node/pool capacity errors, and out-of-order Ada record deserialization)
+
+---
+
+### Iteration 20 — `JSONTestSuite_Runner`
+- **Gate:** `test` (building `tests/json_parser_tests.gpr` under `-gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `jsontestsuite_runner.adb:21:04`: `warning: use clause for type "Interfaces.Unsigned_8" has no effect [-gnatwu]`
+  - `jsontestsuite_runner.adb:180:19, 180:37`: `warning: condition can only be False if invalid values present [-gnatwc]` (`Line >= 1 and then Col >= 1`)
+  - `jsontestsuite_runner.adb:232:23, 237:23, 305:23, 317:23`: `warning: condition is always True [-gnatwc]` (`I_Val >= Interfaces.Integer_64'First`, `U_Val <= Interfaces.Unsigned_64'Last`)
+  - `jsontestsuite_runner.adb:558:10`: `warning: possibly useless assignment to "Copy", value might not be referenced [-gnatwm]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `Interfaces.Unsigned_8` operators are already visible via `use JSON_Parser.Types;`.
+  2. Comparing `Positive`, `Integer_64`, and `Unsigned_64` values against their own subtype bounds (`>= 1`, `>= 'First`, `<= 'Last`) is statically True under `-gnatwc`.
+  3. Zeroing `Copy := [others => 0];` without subsequently referencing `Copy` triggers `-gnatwm` dead-store warning.
+- **Fix / Diff Summary:** Removed redundant `use type Interfaces.Unsigned_8;`, replaced tautological range checks with meaningful semantic invariants (`Line <= Data'Length + 1 and then Col <= Data'Length + 1`, sign/leading-zero invariants on parsed `Int64`/`UInt64` values), and asserted `(for all B of Copy => B = 0)` after zeroing `Copy` before `Exercise_DOM_Tree`.
+- **Outcome:** Re-running `build` and `test` gates.
+
+### Iteration 21 — `JSONTestSuite_Runner` (`Interfaces.Unsigned_8` visibility)
+- **Gate:** `test` (building `tests/json_parser_tests.gpr`)
+- **Check / Message:**
+  - `jsontestsuite_runner.adb:232, 238, 320, 564`: `error: operator for type "Interfaces.Unsigned_8" is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** The new `Octet` comparisons introduced in Iteration 20 (`= 16#2D#`, `/= 16#30#`, `= 0`) require `use type Interfaces.Unsigned_8;` (and `JSON_Parser.Types` only exports `use type Interfaces.Unsigned_8` internally, not to clients via `use JSON_Parser.Types`).
+- **Fix / Diff Summary:** Restored `use type Interfaces.Unsigned_8;` in `jsontestsuite_runner.adb`.
+- **Outcome:** Re-running `build` and `test` gates.
+
+### Milestone 6 — JSONTestSuite Conformance & Robustness Verification (PASS)
+- **Submodule:** Added `https://github.com/nst/JSONTestSuite` at `json_parser/tests/JSONTestSuite` (`1ef36fa01286573e846ac449e8683f8833c5b26a`).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1236/1236 checks proved, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS
+  - Existing unit tests (`Test_Types`, `Test_UTF8`, `Test_Strings`, `Test_Numbers`, `Test_Reader`, `Test_Document`): PASS
+  - `JSONTestSuite/test_parsing/` (318 files): `95/95` `y_*` accepted, `188/188` `n_*` rejected, `35/35` `i_*` handled per safety policy (`10` `i_number_*` accepted at syntax/DOM layer with bounded typed-conversion rejections, `25` rejected: invalid UTF-8/UTF-16, surrogates, depth 500, leading BOM).
+  - `JSONTestSuite/test_transform/` (22 files): `16` accepted (numbers, NFC/NFD keys, duplicate keys, escaped NUL), `6` rejected (escaped/raw lone surrogates).
+  - Verified 100% status/offset agreement across `Validate_JSON`, `Initialize`+`Next_Event`, `Initialize`+`Skip_Value`, and `Document.Parse` plus all accessors across all 6 `JSON_Parser` packages.
+- **Decisions Log:** Documented in `json_parser/JSONTESTSUITE_DECISIONS.md`.

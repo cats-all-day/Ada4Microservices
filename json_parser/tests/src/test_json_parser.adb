@@ -7,6 +7,7 @@ with JSON_Parser.Strings;
 with JSON_Parser.Numbers;
 with JSON_Parser.Reader;
 with JSON_Parser.Document;
+with JSONTestSuite_Runner;
 
 procedure Test_JSON_Parser is
    use type Interfaces.Unsigned_8;
@@ -968,5 +969,6 @@ begin
    Test_Numbers;
    Test_Reader;
    Test_Document;
+   JSONTestSuite_Runner.Run_All;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_JSON_Parser;
