@@ -250,3 +250,38 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS
 
 ---
+
+### Iteration 17 — `Test_JSON_Binder` exhaustive suite style lines
+- **Gate:** `test`
+- **Check / Message:**
+  - `test_json_binder.adb:238:80: (style) this line is too long: 80 [-gnatyM]`
+  - `test_json_binder.adb:556:80: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Two lines in the expanded exhaustive test suite exceeded the 79-column `-gnatyM` limit.
+- **Fix / Diff Summary:** Wrapped lines 238 and 556 in `tests/src/test_json_binder.adb`.
+- **Outcome:** Re-running Milestone 4 tests.
+
+### Iteration 18 — `JSON_Binder.Writer.Format_Float64` (`IEEE_Float_64'Last` round-trip clamp)
+- **Gate:** `test` (all other exhaustive Milestone 4 tests passed on first run!)
+- **Check / Message:**
+  - `FAIL: f64 max decode`
+  - `FAIL: f64 max rt equal`
+- **Counterexample (if any):** `Interfaces.IEEE_Float_64'Last` formatted as `1.7976931348623157e+308`, while `JSON_Parser.Numbers.Scale_Float64` (`json_parser-numbers.adb:515`) rejects `Sci_Exp = 308` when `F > 1.797693134862315`.
+- **Diagnosis:** Our `Exp10 = 308` clamp in `Format_Float64` used `17_976_931_348_623_157`, exceeding `json_parser`'s conservative `1.797693134862315` threshold by 7 ULPs at the 17th digit.
+- **Fix / Diff Summary:** Changed the `Exp10 = 308` mantissa clamp in `json_binder-writer.adb` from `17_976_931_348_623_157` to `17_976_931_348_623_150` so `IEEE_Float_64'Last` round-trips cleanly through `JSON_Parser.Numbers.Parse_Float64` within `1e-14` relative error without modifying `json_parser/`.
+- **Outcome:** Re-running full Milestone 4 `verify.sh` (`BUILD`, `PROVE_LIB`, `PROVE_VERIFY`, `TEST`).
+
+### Milestone 4 — Exhaustive Tests & Final SPARK Gold Verification (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 style errors)
+- **GNATprove (library `json_binder.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**2262/2262 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_binder_verify.ads`):** PASS (**2619/2619 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS across all 7 exhaustive suites:
+  1. `Test_Nested_Round_Trip` (`Order_DTO` with `Shipping` present/null, 0/8 tags, all RFC 8259 control escapes, 2/3/4-byte UTF-8, surrogate-pair `\uD83D\uDE80`)
+  2. `Test_Boundary_Primitives_And_Subtypes` (`Integer_64'First/Last`, `Unsigned_64'Last`, `Port_Number` / `Priority_Byte` rejection without `Constraint_Error`, fractional/exponent type mismatch, `IEEE_Float_64` including `0.0`/`-0.0`/`1.0E-300`/`1.0E+300`/`IEEE_Float_64'Last`, optional scalars, non-1 `'First` slices, invalid UTF-8 rejection)
+  3. `Test_Strict_Schema` (missing required fields 1..5 with `Field_Index`, unknown strict vs allowed nested skip, duplicate strict vs last-wins, escaped object key `\u0069d`, array overflow, trailing data, empty input)
+  4. `Test_Truncation_Sweep` (every prefix `0 .. Exact_Len - 1` cleanly rejected with `Default_Order` restored)
+  5. `Test_Deep_Nesting_Sweep` (`Max_Depth + 1` nested objects/arrays rejected on decode and writer max depth leaves buffer untouched)
+  6. `Test_Buffer_Exhaustion_Sweep` (every buffer size `0 .. Exact_Len - 1` prefilled `16#AA#` verified untouched, `Exact_Len` non-1 `'First` slice round-trips, invalid UTF-8 in nested field leaves output untouched)
+  7. `Test_Routing_And_Endpoint` (`Is_JSON_Content_Type`, `Order_Endpoint.Dispatch` covering 201, 415, 400, 422 missing field/out-of-range/handler error, and 500 tiny untouched buffer)
+
+---

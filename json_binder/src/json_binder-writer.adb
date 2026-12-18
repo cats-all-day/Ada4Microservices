@@ -783,8 +783,8 @@ is
          Mant := 99_999_999_999_999_999;
       end if;
 
-      if Exp10 = 308 and then Mant > 17_976_931_348_623_157 then
-         Mant := 17_976_931_348_623_157;
+      if Exp10 = 308 and then Mant > 17_976_931_348_623_150 then
+         Mant := 17_976_931_348_623_150;
       end if;
 
       --  Extract 17 decimal digits from Mant.
