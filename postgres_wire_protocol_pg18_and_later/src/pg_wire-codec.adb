@@ -140,6 +140,10 @@ is
             pragma Loop_Invariant
               (for all K in 0 .. I - 1 =>
                  Output (Offset + K) = Value (Value'First + K));
+            pragma Loop_Invariant
+              (for all K in Output'Range =>
+                 (if K < Offset or else K >= Offset + I then
+                    Output (K) = Output'Loop_Entry (K)));
             Output (Offset + I) := Value (Value'First + I);
          end loop;
       end if;

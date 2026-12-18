@@ -90,3 +90,58 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (317/317 checks proved, 0 unproved)
 - **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec` covering v3.2/v3.0/v3.9999 version negotiation, v3.2 variable-length cancel key rules, signed/unsigned 16/32/64-bit big-endian round-trips at boundary extremes, C-string encoding/decoding, typed & startup frame inspection)
+
+### Iteration 8 — `PG_Wire.Frontend`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_wire-frontend.ads:12:04: warning: use clause for type "Interfaces.Unsigned_16" has no effect [-gnatwu]`
+  - `pg_wire-frontend.ads:16:04: warning: use clause for type "Interfaces.Integer_64" has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Wire.Frontend` does not directly invoke operators of `Interfaces.Unsigned_16` or `Interfaces.Integer_64`, triggering unused `use type` warnings under `-gnatwae`.
+- **Fix / Diff Summary:** Removed `use type Interfaces.Unsigned_16` and `use type Interfaces.Integer_64` from `pg_wire-frontend.ads`.
+- **Outcome:** Re-running gates.
+
+### Iteration 9 — `PG_Wire.Codec.Encode_CString` & `PG_Wire.Frontend`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-codec.ads:250:24: medium: postcondition might fail, cannot prove Output (K) = Output'Old (K)`
+  - `pg_wire-frontend.adb:128,137,145,158: warning: unused assignment, in call inlined at pg_wire-frontend.adb:319`
+- **Counterexample (if any):** Provers reached time limit on `Encode_CString` frame postcondition.
+- **Diagnosis:**
+  1. Adding the frame postcondition to `Encode_CString` in `pg_wire-codec.ads` required a matching frame `Loop_Invariant` inside `Encode_CString`'s byte-copy loop in `pg_wire-codec.adb`.
+  2. `Copy_Bytes`, `Write_Int16_Checked`, `Write_Int32_Checked`, and `Write_UInt32_Checked` in `pg_wire-frontend.adb` had no explicit `Pre`/`Post` contracts, causing GNATprove to inline `Copy_Bytes` into `Encode_Bytes_Typed` where `Next_Pos` was not read afterward (`--warnings=error`).
+- **Fix / Diff Summary:**
+  1. Added the frame `Loop_Invariant` to `Encode_CString` in `pg_wire-codec.adb`.
+  2. Added explicit `Pre`/`Post` contracts (including frame conditions) to `Copy_Bytes`, `Write_Int16_Checked`, `Write_Int32_Checked`, and `Write_UInt32_Checked` in `pg_wire-frontend.adb`, and used `Next_Pos` in `Encode_Bytes_Typed` to compute `Pay_Len`.
+- **Outcome:** Re-running gates.
+
+### Iteration 10 — `PG_Wire.Frontend.Encode_Bytes_Typed`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-frontend.adb:361:47: high: overflow check might fail, cannot prove upper bound for Output'First + 5`
+  - `pg_wire-frontend.adb:361:47: high: range check might fail, cannot prove lower bound for Output'First + 5`
+- **Counterexample (if any):** `Output'First = Integer'Last - 4, Output'Last = 0` (when `Output` is empty)
+- **Diagnosis:** `Next_Pos : Cursor_Index := Output'First + 5` in `Encode_Bytes_Typed` evaluated `Output'First + 5` at declarative elaboration before checking `Output'Length < 5 + Data'Length`, so when `Output` is empty (`Output'First` up to `Byte_Index'Last` or unconstrained empty array), `Output'First + 5` could exceed `Cursor_Index` (and `Output'First` could be unconstrained if empty). Initializing `Next_Pos : Cursor_Index := 1` avoids computing `Output'First + 5` until after `Output'Length >= 5 + Data'Length` is verified.
+- **Fix / Diff Summary:** Changed `Next_Pos : Cursor_Index := Output'First + 5;` to `Next_Pos : Cursor_Index := 1;` in `Encode_Bytes_Typed` (`pg_wire-frontend.adb`).
+- **Outcome:** Re-running gates.
+
+### Iteration 11 — `PG_Wire.Frontend.Encode_Bytes_Typed`
+- **Gate:** `gnatprove`
+- **Check / Message:** `pg_wire-frontend.adb:361:07: warning: initialization of "Next_Pos" has no effect` (`--warnings=error`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Assigning `Next_Pos := Output'First + 5;` after the buffer-size check made the default initialization `:= 1` on declaration unused on all control-flow paths, triggering GNATprove's unused-initialization warning under `--warnings=error`. (All proof checks passed.)
+- **Fix / Diff Summary:** Removed `:= 1` from `Next_Pos : Cursor_Index;` in `Encode_Bytes_Typed` (`pg_wire-frontend.adb`).
+- **Outcome:** Re-running gates.
+
+### Iteration 12 — `Test_PG_Wire.Test_Frontend` (`tests/src/test_pg_wire.adb`)
+- **Gate:** `test` (after `build` PASS and `gnatprove` PASS with 968/968 checks proved)
+- **Check / Message:** `FAIL: Encode_SASL_Initial_Response with initial data` (`raised PROGRAM_ERROR`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** In `tests/src/test_pg_wire.adb`, the assertion checked `Decode_Int32 (Buf, 1 + 4 + 14) = 11` for the initial-response length field; because `Buf` is 1-based (`'p'` at 1, length at 2..5, `"SCRAM-SHA-256\0"` at 6..19), the 4-byte `Int32` length starts at offset `20` (`6 + 14`), not `19`.
+- **Fix / Diff Summary:** Corrected the test offset from `1 + 4 + 14` to `1 + 4 + 14 + 1` (`20`) in `tests/src/test_pg_wire.adb`.
+- **Outcome:** Re-running `build` and `test` gates.
+
+### Milestone 2 — `PG_Wire.Frontend` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (968/968 checks proved, 0 unproved)
+- **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend` covering SSLRequest, GSSENCRequest, v3.2 32B/256B and v3.0 4B CancelRequest, StartupMessage with `_pq_.*` options, Simple Startup, Password/SASL/GSS responses, Query, Parse, Bind, Describe, Execute, Close, Flush, Sync, CopyData/Done/Fail, FunctionCall, and startup packet classification)

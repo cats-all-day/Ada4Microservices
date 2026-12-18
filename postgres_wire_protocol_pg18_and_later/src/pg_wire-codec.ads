@@ -243,7 +243,11 @@ is
                and then Output (Offset + Value'Length) = 0
                and then
                  (for all K in 0 .. Value'Length - 1 =>
-                    Output (Offset + K) = Value (Value'First + K)));
+                    Output (Offset + K) = Value (Value'First + K))
+               and then
+                 (for all K in Output'Range =>
+                    (if K < Offset or else K > Offset + Value'Length then
+                       Output (K) = Output'Old (K))));
 
    procedure Decode_CString
      (Payload : Octet_Array;
@@ -317,6 +321,10 @@ is
                  and then Payload_Length <= Max_Frame_Payload,
           Post => Output (Offset) = Tag
                   and then Decode_Int32 (Output, Offset + 1) =
-                           Int32 (Payload_Length + 4);
+                           Int32 (Payload_Length + 4)
+                  and then
+                    (for all K in Output'Range =>
+                       (if K < Offset or else K > Offset + 4 then
+                          Output (K) = Output'Old (K)));
 
 end PG_Wire.Codec;
