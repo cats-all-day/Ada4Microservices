@@ -1,0 +1,666 @@
+--  Test suite for PG_Data (Types, Values, Protocol, Query, Schema, CRUD).
+
+with Ada.Text_IO;       use Ada.Text_IO;
+with Interfaces;
+with PG_Wire.Types;     use PG_Wire.Types;
+with PG_Wire.Codec;     use PG_Wire.Codec;
+with PG_Wire.Frontend;  use PG_Wire.Frontend;
+with PG_Wire.Backend;   use PG_Wire.Backend;
+with PG_Data.Types;     use PG_Data.Types;
+with PG_Data.Values;    use PG_Data.Values;
+with PG_Data.Protocol;  use PG_Data.Protocol;
+with PG_Data.Query;     use PG_Data.Query;
+
+procedure Test_PG_Data is
+   use type Interfaces.Integer_16;
+   use type Interfaces.Integer_32;
+   use type Interfaces.Integer_64;
+   use type Interfaces.Unsigned_8;
+   use type Interfaces.Unsigned_32;
+
+   procedure Check (Cond : Boolean; Msg : String);
+   procedure Append_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Tag     : Octet;
+      Payload : Octet_Array);
+   procedure Append_Row_Desc_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Cols    : Column_Meta_Array;
+      Count   : Column_Count_Type);
+   procedure Append_Data_Row_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Cells   : Nullable_Span_Array;
+      Val_Buf : Octet_Array);
+   procedure Append_Cmd_Complete
+     (Buf : in out Octet_Array;
+      Pos : in out Byte_Count;
+      Tag : String);
+   procedure Append_Ready
+     (Buf : in out Octet_Array;
+      Pos : in out Byte_Count;
+      Tx  : Transaction_Status);
+   procedure Append_Error_Frame
+     (Buf      : in out Octet_Array;
+      Pos      : in out Byte_Count;
+      SQLSTATE : String;
+      Message  : String;
+      Constr   : String := "");
+   procedure Test_Types_And_Values;
+   procedure Test_Protocol_And_Framing;
+   procedure Test_Custom_Query;
+
+   procedure Check (Cond : Boolean; Msg : String) is
+   begin
+      if not Cond then
+         Put_Line ("FAIL: " & Msg);
+         raise Program_Error with Msg;
+      end if;
+   end Check;
+
+   procedure Append_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Tag     : Octet;
+      Payload : Octet_Array)
+   is
+      Off : constant Byte_Index := Buf'First + Pos;
+   begin
+      Write_Typed_Header (Buf, Off, Tag, Payload'Length);
+      if Payload'Length > 0 then
+         Buf (Off + 5 .. Off + 4 + Payload'Length) := Payload;
+      end if;
+      Pos := Pos + 5 + Payload'Length;
+   end Append_Frame;
+
+   procedure Append_Row_Desc_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Cols    : Column_Meta_Array;
+      Count   : Column_Count_Type)
+   is
+      Pay : Octet_Array (1 .. 1024) := [others => 0];
+      P   : Cursor_Index := 3;
+      Nxt : Cursor_Index;
+      W   : Wire_Status;
+   begin
+      Encode_Int16 (Pay, 1, Int16 (Count));
+      for I in 1 .. Count loop
+         Encode_CString
+           (Cols (I).Name.Data (1 .. Cols (I).Name.Length),
+            Pay, P, Nxt, W);
+         Check (Is_OK (W), "row desc name");
+         P := Nxt;
+         Encode_UInt32 (Pay, P, 0);
+         Encode_Int16 (Pay, P + 4, Int16 (I));
+         Encode_UInt32 (Pay, P + 6, Cols (I).Type_OID);
+         Encode_Int16 (Pay, P + 10, 4);
+         Encode_Int32 (Pay, P + 12, -1);
+         Encode_Int16 (Pay, P + 16, To_Wire (Cols (I).Format));
+         P := P + 18;
+      end loop;
+      Append_Frame (Buf, Pos, Backend_Tag_Row_Description, Pay (1 .. P - 1));
+   end Append_Row_Desc_Frame;
+
+   procedure Append_Data_Row_Frame
+     (Buf     : in out Octet_Array;
+      Pos     : in out Byte_Count;
+      Cells   : Nullable_Span_Array;
+      Val_Buf : Octet_Array)
+   is
+      Pay : Octet_Array (1 .. 1024) := [others => 0];
+      P   : Cursor_Index := 3;
+   begin
+      Encode_Int16 (Pay, 1, Int16 (Cells'Length));
+      for I in Cells'Range loop
+         if Cells (I).Is_Null then
+            Encode_Int32 (Pay, P, -1);
+            P := P + 4;
+         else
+            Encode_Int32 (Pay, P, Int32 (Cells (I).Span.Length));
+            P := P + 4;
+            if Cells (I).Span.Length > 0 then
+               Pay (P .. P + Cells (I).Span.Length - 1) :=
+                 Val_Buf (Cells (I).Span.First ..
+                          Cells (I).Span.First + Cells (I).Span.Length - 1);
+               P := P + Cells (I).Span.Length;
+            end if;
+         end if;
+      end loop;
+      Append_Frame (Buf, Pos, Backend_Tag_Data_Row, Pay (1 .. P - 1));
+   end Append_Data_Row_Frame;
+
+   procedure Append_Cmd_Complete
+     (Buf : in out Octet_Array;
+      Pos : in out Byte_Count;
+      Tag : String)
+   is
+      Pay : Octet_Array (1 .. 128) := [others => 0];
+      Nxt : Cursor_Index;
+      W   : Wire_Status;
+   begin
+      Encode_CString (From_String (Tag), Pay, 1, Nxt, W);
+      Check (Is_OK (W), "cmd complete tag");
+      Append_Frame
+        (Buf, Pos, Backend_Tag_Command_Complete, Pay (1 .. Nxt - 1));
+   end Append_Cmd_Complete;
+
+   procedure Append_Ready
+     (Buf : in out Octet_Array;
+      Pos : in out Byte_Count;
+      Tx  : Transaction_Status)
+   is
+      Pay : constant Octet_Array (1 .. 1) := [1 => To_Wire (Tx)];
+   begin
+      Append_Frame (Buf, Pos, Backend_Tag_Ready_For_Query, Pay);
+   end Append_Ready;
+
+   procedure Append_Error_Frame
+     (Buf      : in out Octet_Array;
+      Pos      : in out Byte_Count;
+      SQLSTATE : String;
+      Message  : String;
+      Constr   : String := "")
+   is
+      Pay : Octet_Array (1 .. 512) := [others => 0];
+      P   : Cursor_Index := 1;
+      Nxt : Cursor_Index;
+      W   : Wire_Status;
+   begin
+      Pay (P) := Err_Field_Severity_Unloc;
+      Encode_CString (From_String ("ERROR"), Pay, P + 1, Nxt, W);
+      Check (Is_OK (W), "err sev");
+      P := Nxt;
+
+      Pay (P) := Err_Field_Code;
+      Encode_CString (From_String (SQLSTATE), Pay, P + 1, Nxt, W);
+      Check (Is_OK (W), "err sqlstate");
+      P := Nxt;
+
+      Pay (P) := Err_Field_Message;
+      Encode_CString (From_String (Message), Pay, P + 1, Nxt, W);
+      Check (Is_OK (W), "err message");
+      P := Nxt;
+
+      if Constr'Length > 0 then
+         Pay (P) := Err_Field_Constraint_Name;
+         Encode_CString (From_String (Constr), Pay, P + 1, Nxt, W);
+         Check (Is_OK (W), "err constr");
+         P := Nxt;
+      end if;
+
+      Pay (P) := 0;
+      Append_Frame (Buf, Pos, Backend_Tag_Error_Response, Pay (1 .. P));
+   end Append_Error_Frame;
+
+   procedure Test_Types_And_Values is
+      Id     : Bounded_Ident;
+      Status : Data_Status;
+      Params : Param_List;
+      Row    : Row_View;
+      Buf    : Octet_Array (1 .. 256) := [others => 0];
+
+      V_Bool   : Boolean;
+      V_I16    : Int16;
+      V_I32    : Int32;
+      V_I64    : Int64;
+      V_OID    : OID;
+      V_Text   : String (1 .. 16);
+      V_Bytes  : Octet_Array (1 .. 16);
+      V_UUID   : UUID_Bytes;
+      V_Ts     : Int64;
+      V_Ident  : Bounded_Ident;
+      Len      : Natural;
+      Is_Null  : Boolean;
+
+      Sample_UUID : constant UUID_Bytes :=
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+      Err_Info    : Backend_Error_Info;
+      Err_Payload : Octet_Array (1 .. 128) := [others => 0];
+      Err_Fields  : Error_Notice_Fields;
+      Next_Pos    : Cursor_Index;
+      W_Status    : Wire_Status;
+   begin
+      To_Ident ("users_2026", Id, Status);
+      Check (Status = Data_OK and then Id.Length = 10, "valid ident");
+      To_Ident ("1bad", Id, Status);
+      Check (Status = Data_Invalid_Identifier, "leading digit rejected");
+      To_Ident ("bad-name", Id, Status);
+      Check (Status = Data_Invalid_Identifier, "hyphen rejected");
+      To_Ident ("", Id, Status);
+      Check (Status = Data_Invalid_Identifier, "empty ident rejected");
+
+      Check (Classify_SQLSTATE ("23505") = Constraint_Unique, "23505");
+      Check (Classify_SQLSTATE ("23503") = Constraint_Foreign_Key, "23503");
+      Check (Classify_SQLSTATE ("23502") = Constraint_Not_Null, "23502");
+      Check (Classify_SQLSTATE ("23514") = Constraint_Check, "23514");
+      Check (Classify_SQLSTATE ("23P01") = Constraint_Exclusion, "23P01");
+      Check (Classify_SQLSTATE ("42P01") = Constraint_None, "42P01");
+      Check (Tx_Status_Char (Tx_Idle) = 'I'
+             and then Tx_Status_Char (Tx_In_Transaction) = 'T'
+             and then Tx_Status_Char (Tx_Failed_Transaction) = 'E',
+             "tx status char");
+
+      Err_Payload (1) := Err_Field_Code;
+      Encode_CString (From_String ("23505"), Err_Payload, 2, Next_Pos,
+                      W_Status);
+      Check (Is_OK (W_Status), "err code");
+      Err_Payload (Next_Pos) := Err_Field_Message;
+      Encode_CString (From_String ("duplicate key"), Err_Payload,
+                      Next_Pos + 1, Next_Pos, W_Status);
+      Check (Is_OK (W_Status), "err msg");
+      Err_Payload (Next_Pos) := Err_Field_Constraint_Name;
+      Encode_CString (From_String ("users_email_key"), Err_Payload,
+                      Next_Pos + 1, Next_Pos, W_Status);
+      Check (Is_OK (W_Status), "err constraint");
+      Err_Payload (Next_Pos) := 0;
+      Decode_Error_Or_Notice (Err_Payload (1 .. Next_Pos), Err_Fields,
+                              W_Status);
+      Check (Is_OK (W_Status), "decode error payload");
+      Populate_Backend_Error (Err_Payload (1 .. Next_Pos), Err_Fields,
+                              Err_Info);
+      Check (Is_Constraint_Violation (Err_Info)
+             and then Err_Info.Constraint_Kind = Constraint_Unique
+             and then Ident_Equals (Err_Info.Constraint_Name,
+                                    Make_Ident ("users_email_key")),
+             "populate backend error");
+
+      Clear (Params);
+      Bind_Bool (Params, True, Status);
+      Check (Status = Data_OK, "bind bool");
+      Bind_Int16 (Params, -123, Status);
+      Check (Status = Data_OK, "bind i16");
+      Bind_Int32 (Params, 456_789, Status);
+      Check (Status = Data_OK, "bind i32");
+      Bind_Int64 (Params, Int64'First, Status);
+      Check (Status = Data_OK, "bind i64 min");
+      Bind_OID (Params, OID_Text, Status);
+      Check (Status = Data_OK, "bind oid");
+      Bind_String (Params, "hello", Status);
+      Check (Status = Data_OK, "bind string");
+      Bind_Bytea (Params, [16#AA#, 16#BB#], Status);
+      Check (Status = Data_OK, "bind bytea");
+      Bind_UUID (Params, Sample_UUID, Status);
+      Check (Status = Data_OK, "bind uuid");
+      Bind_Timestamp (Params, 999_999, Status);
+      Check (Status = Data_OK, "bind ts");
+      Bind_Null (Params, OID_Text, Status);
+      Check (Status = Data_OK and then Params.Count = 10, "bind null");
+      Check (Is_Valid_Params (Params), "valid params invariant");
+
+      Row.Has_Meta     := True;
+      Row.Column_Count := 10;
+
+      Row.Meta (1)   := (Name => Make_Ident ("b"), Type_OID => OID_Bool,
+                         Format => Format_Binary, Name_Truncated => False);
+      Buf (1)        := 1;
+      Row.Values (1) := (Is_Null => False, Span => (First => 1, Length => 1));
+
+      Row.Meta (2)   := (Name => Make_Ident ("i16"), Type_OID => OID_Int2,
+                         Format => Format_Binary, Name_Truncated => False);
+      Encode_Int16 (Buf, 2, -123);
+      Row.Values (2) := (Is_Null => False, Span => (First => 2, Length => 2));
+
+      Row.Meta (3)   := (Name => Make_Ident ("i32"), Type_OID => OID_Int4,
+                         Format => Format_Binary, Name_Truncated => False);
+      Encode_Int32 (Buf, 4, 456_789);
+      Row.Values (3) := (Is_Null => False, Span => (First => 4, Length => 4));
+
+      Row.Meta (4)   := (Name => Make_Ident ("i64"), Type_OID => OID_Int8,
+                         Format => Format_Text, Name_Truncated => False);
+      declare
+         Min_Txt : constant Octet_Array :=
+           From_String ("-9223372036854775808");
+      begin
+         Buf (8 .. 8 + Min_Txt'Length - 1) := Min_Txt;
+         Row.Values (4) :=
+           (Is_Null => False,
+            Span    => (First => 8, Length => Min_Txt'Length));
+      end;
+
+      Row.Meta (5)   := (Name => Make_Ident ("o"), Type_OID => OID_OID,
+                         Format => Format_Text, Name_Truncated => False);
+      declare
+         Oid_Txt : constant Octet_Array := From_String ("25");
+      begin
+         Buf (30 .. 31) := Oid_Txt;
+         Row.Values (5) :=
+           (Is_Null => False, Span => (First => 30, Length => 2));
+      end;
+
+      Row.Meta (6)   := (Name => Make_Ident ("txt"), Type_OID => OID_Text,
+                         Format => Format_Binary, Name_Truncated => False);
+      Buf (32 .. 36) := From_String ("hello");
+      Row.Values (6) := (Is_Null => False, Span => (First => 32, Length => 5));
+
+      Row.Meta (7)   := (Name => Make_Ident ("bin"), Type_OID => OID_Bytea,
+                         Format => Format_Binary, Name_Truncated => False);
+      Buf (37 .. 38) := [16#AA#, 16#BB#];
+      Row.Values (7) := (Is_Null => False, Span => (First => 37, Length => 2));
+
+      Row.Meta (8)   := (Name => Make_Ident ("uid"), Type_OID => OID_UUID,
+                         Format => Format_Binary, Name_Truncated => False);
+      Buf (39 .. 54) := Sample_UUID;
+      Row.Values (8) :=
+        (Is_Null => False, Span => (First => 39, Length => 16));
+
+      Row.Meta (9)   :=
+        (Name => Make_Ident ("ts"), Type_OID => OID_Timestamptz,
+         Format => Format_Binary, Name_Truncated => False);
+      Encode_Int64 (Buf, 55, 999_999);
+      Row.Values (9) := (Is_Null => False, Span => (First => 55, Length => 8));
+
+      Row.Meta (10)   := (Name => Make_Ident ("nul"), Type_OID => OID_Text,
+                          Format => Format_Binary, Name_Truncated => False);
+      Row.Values (10) := (Is_Null => True, Span => (First => 1, Length => 0));
+
+      Read_Bool (Row, Buf, 1, False, V_Bool, Is_Null, Status);
+      Check (Status = Data_OK and then V_Bool, "read bool");
+      Read_Int16 (Row, Buf, 2, False, V_I16, Is_Null, Status);
+      Check (Status = Data_OK and then V_I16 = -123, "read i16");
+      Read_Int32 (Row, Buf, 3, False, V_I32, Is_Null, Status);
+      Check (Status = Data_OK and then V_I32 = 456_789, "read i32");
+      Read_Int64 (Row, Buf, 4, False, V_I64, Is_Null, Status);
+      Check (Status = Data_OK and then V_I64 = Int64'First,
+             "read i64 min txt");
+      Read_OID (Row, Buf, 5, False, V_OID, Is_Null, Status);
+      Check (Status = Data_OK and then V_OID = OID_Text, "read oid txt");
+      Read_Text (Row, Buf, 6, False, V_Text, Len, Is_Null, Status);
+      Check (Status = Data_OK and then Len = 5
+             and then V_Text (1 .. 5) = "hello", "read text");
+      Read_Ident (Row, Buf, 6, False, V_Ident, Is_Null, Status);
+      Check (Status = Data_OK
+             and then Ident_Equals (V_Ident, Make_Ident ("hello")),
+             "read ident");
+      Read_Bytes (Row, Buf, 7, False, V_Bytes, Len, Is_Null, Status);
+      Check (Status = Data_OK and then Len = 2 and then V_Bytes (1) = 16#AA#,
+             "read bytes");
+      Read_UUID (Row, Buf, 8, False, V_UUID, Is_Null, Status);
+      Check (Status = Data_OK and then V_UUID = Sample_UUID, "read uuid");
+      Read_Timestamp (Row, Buf, 9, False, V_Ts, Is_Null, Status);
+      Check (Status = Data_OK and then V_Ts = 999_999, "read timestamp");
+
+      Read_Text (Row, Buf, 10, False, V_Text, Len, Is_Null, Status);
+      Check (Status = Data_Unexpected_Null, "unexpected null rejected");
+      Read_Text (Row, Buf, 10, True, V_Text, Len, Is_Null, Status);
+      Check (Status = Data_OK and then Is_Null and then Len = 0,
+             "nullable column accepted");
+
+      declare
+         Tiny_Str : String (1 .. 2);
+      begin
+         Read_Text (Row, Buf, 6, False, Tiny_Str, Len, Is_Null, Status);
+         Check (Status = Data_Buffer_Overflow,
+                "small dest buffer overflow");
+      end;
+
+      Put_Line ("PASS: Test_Types_And_Values");
+   end Test_Types_And_Values;
+
+   procedure Test_Protocol_And_Framing is
+      Params      : Param_List;
+      Wire_Out    : Octet_Array (1 .. 512) := [others => 0];
+      Last        : Byte_Count;
+      Status      : Data_Status;
+      Safe        : Boolean;
+      Frame_Cnt   : Natural;
+      Named_Buf   : Octet_Array (1 .. 256) := [others => 0];
+      Seg         : Byte_Count;
+      W_Status    : Wire_Status;
+
+      Resp        : Octet_Array (1 .. 512) := [others => 0];
+      Resp_Len    : Byte_Count := 0;
+      Cmd_Res     : Command_Result;
+      Consumed    : Byte_Count;
+
+      Ex          : Query_Exchange;
+      Ev          : Exchange_Event;
+      Row         : Row_View;
+   begin
+      Clear (Params);
+      Bind_Int32 (Params, 42, Status);
+      Check (Status = Data_OK, "bind 42");
+      Encode_Query
+        (From_String ("SELECT id FROM t WHERE id = $1"),
+         Params, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode query");
+      Verify_Pooler_Safe_Batch
+        (Wire_Out (1 .. Last), Safe, Frame_Cnt, Status);
+      Check (Status = Data_OK and then Safe and then Frame_Cnt = 5,
+             "query batch is pooler safe (unnamed + Sync)");
+
+      --  Named prepared statement must be flagged as unsafe for pooler.
+      Encode_Parse
+        (From_String ("stmt_1"), From_String ("SELECT 1"), [],
+         Named_Buf, Seg, W_Status);
+      Check (Is_OK (W_Status), "encode named parse");
+      Encode_Sync (Named_Buf (Seg + 1 .. Named_Buf'Last), Last, W_Status);
+      Check (Is_OK (W_Status), "encode sync");
+      Verify_Pooler_Safe_Batch
+        (Named_Buf (1 .. Seg + Last), Safe, Frame_Cnt, Status);
+      Check (Status = Data_OK and then not Safe,
+             "named statement rejected by pooler safety audit");
+
+      --  Transaction commands emit unnamed extended query + Sync.
+      Encode_Transaction_Command (Tx_Cmd_Begin, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "encode BEGIN");
+      Verify_Pooler_Safe_Batch
+        (Wire_Out (1 .. Last), Safe, Frame_Cnt, Status);
+      Check (Status = Data_OK and then Safe and then Frame_Cnt = 4,
+             "BEGIN batch safe");
+
+      --  Backend command framing with interleaved Notice + ReadyForQuery('T').
+      Resp_Len := 0;
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      declare
+         Notice_Pay : Octet_Array (1 .. 32) := [others => 0];
+         Nxt        : Cursor_Index;
+      begin
+         Notice_Pay (1) := Err_Field_Message;
+         Encode_CString
+           (From_String ("ok"), Notice_Pay, 2, Nxt, W_Status);
+         Check (Is_OK (W_Status), "notice msg");
+         Notice_Pay (Nxt) := 0;
+         Append_Frame
+           (Resp, Resp_Len, Backend_Tag_Notice_Response,
+            Notice_Pay (1 .. Nxt));
+      end;
+      Append_Cmd_Complete (Resp, Resp_Len, "BEGIN");
+      Append_Ready (Resp, Resp_Len, Tx_In_Transaction);
+
+      Decode_Command_Response (Resp (1 .. Resp_Len), Cmd_Res, Consumed);
+      Check (Cmd_Res.Outcome = Outcome_OK
+             and then Cmd_Res.Has_Ready
+             and then Cmd_Res.Tx_Status = Tx_In_Transaction
+             and then Consumed = Resp_Len,
+             "BEGIN response complete with Tx='T'");
+
+      --  Truncated response (missing ReadyForQuery) must NOT report complete.
+      Decode_Command_Response
+        (Resp (1 .. Resp_Len - 6), Cmd_Res, Consumed);
+      Check (Cmd_Res.Outcome = Outcome_Protocol_Error
+             and then not Cmd_Res.Has_Ready
+             and then Cmd_Res.Status = Data_Incomplete_Response,
+             "missing ReadyForQuery reports incomplete");
+
+      --  Out-of-order frame (BindComplete before ParseComplete) fails.
+      Resp_Len := 0;
+      Append_Frame (Resp, Resp_Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Begin_Exchange (Ex, Expect_Describe => False);
+      Step_Backend (Ex, Resp (1 .. Resp_Len), Ev, Row);
+      Check (Ev.Kind = Event_Protocol_Error and then not Ex.Has_Ready,
+             "out-of-order BindComplete rejected");
+
+      --  ErrorResponse still waits for ReadyForQuery('E').
+      Resp_Len := 0;
+      Append_Error_Frame (Resp, Resp_Len, "42P01", "missing relation");
+      Begin_Exchange (Ex, Expect_Describe => True);
+      Step_Backend (Ex, Resp (1 .. Resp_Len), Ev, Row);
+      Check (Ev.Kind = Event_Error_Response and then not Ex.Has_Ready,
+             "ErrorResponse waits for ReadyForQuery");
+      Append_Ready (Resp, Resp_Len, Tx_Failed_Transaction);
+      Step_Backend (Ex, Resp (Ev.Consumed + 1 .. Resp_Len), Ev, Row);
+      Check (Ev.Kind = Event_Completed
+             and then Ex.Has_Ready
+             and then Ex.Phase = Ex_Completed_With_Error
+             and then Ex.Tx_Status = Tx_Failed_Transaction,
+             "ErrorResponse completes only on ReadyForQuery('E')");
+
+      Put_Line ("PASS: Test_Protocol_And_Framing");
+   end Test_Protocol_And_Framing;
+
+   type Pair_Row is record
+      Id   : Int64  := 0;
+      Name : String (1 .. 16) := [others => ' '];
+      Len  : Natural := 0;
+   end record;
+
+   Default_Pair : constant Pair_Row :=
+     (Id => 0, Name => [others => ' '], Len => 0);
+
+   procedure Map_Pair
+     (Row    : Row_View;
+      Data   : Octet_Array;
+      Item   : out Pair_Row;
+      Status : out Data_Status);
+
+   procedure Map_Pair
+     (Row    : Row_View;
+      Data   : Octet_Array;
+      Item   : out Pair_Row;
+      Status : out Data_Status)
+   is
+      Is_Null : Boolean;
+   begin
+      Item := Default_Pair;
+      Read_Int64 (Row, Data, 1, False, Item.Id, Is_Null, Status);
+      if Status /= Data_OK then
+         return;
+      end if;
+      Read_Text (Row, Data, 2, False, Item.Name, Item.Len, Is_Null, Status);
+   end Map_Pair;
+
+   package Pair_Bounded_Query is new Bounded_Query
+     (Row_Type        => Pair_Row,
+      Default_Row     => Default_Pair,
+      Max_Rows        => 2,
+      Overflow_Policy => Reject_Overflow,
+      Map_Row         => Map_Pair);
+
+   package Pair_Single_Query is new Single_Query
+     (Row_Type    => Pair_Row,
+      Default_Row => Default_Pair,
+      Map_Row     => Map_Pair);
+
+   procedure Test_Custom_Query is
+      Cols    : Column_Meta_Array :=
+        [others =>
+           (Name           => (Length => 0, Data => [others => 0]),
+            Type_OID       => OID_Unspecified,
+            Format         => Format_Text,
+            Name_Truncated => False)];
+      Resp    : Octet_Array (1 .. 1024) := [others => 0];
+      Len     : Byte_Count := 0;
+      V_Buf   : Octet_Array (1 .. 64) := [others => 0];
+      Cells   : Nullable_Span_Array (1 .. 2);
+      B_Res   : Pair_Bounded_Query.Query_Result;
+      S_Res   : Pair_Single_Query.Single_Result;
+      Used    : Byte_Count;
+   begin
+      Cols (1) := (Name => Make_Ident ("id"), Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (2) := (Name => Make_Ident ("name"), Type_OID => OID_Text,
+                   Format => Format_Binary, Name_Truncated => False);
+
+      --  1. Single row result.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 2);
+      Encode_Int64 (V_Buf, 1, 77);
+      V_Buf (9 .. 13) := From_String ("alice");
+      Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+      Cells (2) := (Is_Null => False, Span => (First => 9, Length => 5));
+      Append_Data_Row_Frame (Resp, Len, Cells, V_Buf);
+      Append_Cmd_Complete (Resp, Len, "SELECT 1");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Pair_Single_Query.Decode_Response (Resp (1 .. Len), S_Res, Used);
+      Check (S_Res.Outcome = Outcome_OK
+             and then S_Res.Has_Ready
+             and then S_Res.Tx_Status = Tx_Idle
+             and then S_Res.Item.Id = 77
+             and then S_Res.Item.Len = 5
+             and then S_Res.Item.Name (1 .. 5) = "alice"
+             and then Used = Len,
+             "Single_Query OK");
+
+      Pair_Bounded_Query.Decode_Response (Resp (1 .. Len), B_Res, Used);
+      Check (B_Res.Outcome = Outcome_OK
+             and then B_Res.Count = 1
+             and then B_Res.Rows (1).Id = 77
+             and then B_Res.Has_Ready,
+             "Bounded_Query 1 row OK");
+
+      --  2. Empty result -> Outcome_Empty / Outcome_Not_Found.
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 2);
+      Append_Cmd_Complete (Resp, Len, "SELECT 0");
+      Append_Ready (Resp, Len, Tx_Idle);
+
+      Pair_Bounded_Query.Decode_Response (Resp (1 .. Len), B_Res, Used);
+      Check (B_Res.Outcome = Outcome_Empty
+             and then B_Res.Count = 0
+             and then B_Res.Has_Ready,
+             "Bounded_Query empty");
+
+      Pair_Single_Query.Decode_Response (Resp (1 .. Len), S_Res, Used);
+      Check (S_Res.Outcome = Outcome_Not_Found and then S_Res.Has_Ready,
+             "Single_Query not found");
+
+      --  3. 3 rows -> Bounded_Query overflow + Single_Query Too_Many_Rows,
+      --     both draining cleanly to ReadyForQuery('T').
+      Len := 0;
+      Append_Frame (Resp, Len, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, Len, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, Len, Cols, 2);
+      for R in 1 .. 3 loop
+         Encode_Int64 (V_Buf, 1, Int64 (R));
+         V_Buf (9 .. 11) := From_String ("bob");
+         Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+         Cells (2) := (Is_Null => False, Span => (First => 9, Length => 3));
+         Append_Data_Row_Frame (Resp, Len, Cells, V_Buf);
+      end loop;
+      Append_Cmd_Complete (Resp, Len, "SELECT 3");
+      Append_Ready (Resp, Len, Tx_In_Transaction);
+
+      Pair_Bounded_Query.Decode_Response (Resp (1 .. Len), B_Res, Used);
+      Check (B_Res.Outcome = Outcome_Buffer_Overflow
+             and then B_Res.Status = Data_Row_Limit_Exceeded
+             and then B_Res.Has_Ready
+             and then B_Res.Tx_Status = Tx_In_Transaction
+             and then Used = Len,
+             "Bounded_Query overflow still drains to ReadyForQuery");
+
+      Pair_Single_Query.Decode_Response (Resp (1 .. Len), S_Res, Used);
+      Check (S_Res.Outcome = Outcome_Too_Many_Rows
+             and then S_Res.Has_Ready
+             and then S_Res.Tx_Status = Tx_In_Transaction
+             and then Used = Len,
+             "Single_Query too many rows still drains to ReadyForQuery");
+
+      Put_Line ("PASS: Test_Custom_Query");
+   end Test_Custom_Query;
+
+begin
+   Test_Types_And_Values;
+   Test_Protocol_And_Framing;
+   Test_Custom_Query;
+   Put_Line ("ALL TESTS PASSED");
+end Test_PG_Data;
