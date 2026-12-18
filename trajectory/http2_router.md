@@ -80,16 +80,6 @@ is recorded here before modifying code.
 - **Fix / Diff Summary:** Removed unused `use type Interfaces.Unsigned_8;` (and `Unsigned_64` if unused) and added forward declarations for `Check`, `Test_Types_And_Head`, and `Test_Dispatch`.
 - **Outcome:** Re-running `test` gate.
 
-### Milestone 4 — `HTTP2_Router.Session` & End-to-End HTTP/2 Wire Tests (PASS)
-- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`0.78s`, 0 warnings/errors)
-- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4807/4807 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **GNATprove (generic instantiations `spark_router_verify.ads`):** PASS (**5050/5050 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`, `Test_Session_E2E` — `ALL TESTS PASSED`)
-- **Anti-Cheating / Sans-I/O Audit (`http2_router/src/`):** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode (Off)`, 0 heap allocators, 0 sockets/file I/O/C bindings.
-
----
-
-
 ### Milestone 1 — `http2_router` Scaffold, `Types`, and `Dispatch` (PASS)
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4333/4333 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
@@ -160,16 +150,6 @@ is recorded here before modifying code.
 - **Fix / Diff Summary:** Added forward spec for `To_Octets`, removed `Small_B`, and replaced the placeholder check with a real `Build_JSON_Error_Response` test verifying both body output and `Head_Only => True`.
 - **Outcome:** Re-running `test` gate.
 
-### Milestone 4 — `HTTP2_Router.Session` & End-to-End HTTP/2 Wire Tests (PASS)
-- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`0.78s`, 0 warnings/errors)
-- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4807/4807 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **GNATprove (generic instantiations `spark_router_verify.ads`):** PASS (**5050/5050 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`, `Test_Session_E2E` — `ALL TESTS PASSED`)
-- **Anti-Cheating / Sans-I/O Audit (`http2_router/src/`):** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode (Off)`, 0 heap allocators, 0 sockets/file I/O/C bindings.
-
----
-
-
 ### Milestone 3 — `JSON_Glue`, `JSON_Endpoint`, and `Spark_Router_Verify` (PASS)
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4612/4612 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
@@ -213,16 +193,6 @@ is recorded here before modifying code.
 - **Diagnosis:** `HTTP2.Types` is `with`ed without `use`.
 - **Fix / Diff Summary:** Qualified `Client` as `HTTP2.Types.Client` in `Initialize (Cli, HTTP2.Types.Client)`.
 - **Outcome:** Re-running `test` gate.
-
-### Milestone 4 — `HTTP2_Router.Session` & End-to-End HTTP/2 Wire Tests (PASS)
-- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`0.78s`, 0 warnings/errors)
-- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4807/4807 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **GNATprove (generic instantiations `spark_router_verify.ads`):** PASS (**5050/5050 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
-- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`, `Test_Session_E2E` — `ALL TESTS PASSED`)
-- **Anti-Cheating / Sans-I/O Audit (`http2_router/src/`):** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode (Off)`, 0 heap allocators, 0 sockets/file I/O/C bindings.
-
----
-
 
 ### Iteration 15 — `Test_HTTP2_Router.Test_Session_E2E` (unused `use`)
 - **Gate:** `test`
