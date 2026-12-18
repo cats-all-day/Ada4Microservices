@@ -1,0 +1,29 @@
+name = "json_binder"
+description = "Pure SPARK Gold zero-allocation JSON record binder over json_parser"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["json", "binding", "serialization", "spark", "verification"]
+
+project-files = ["json_binder.gpr"]
+
+[[depends-on]]
+json_parser = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+json_parser = { path = "../json_parser" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/json_binder_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_json_binder"]
