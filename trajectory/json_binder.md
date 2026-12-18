@@ -185,3 +185,68 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Test_Decoder_Basic`, `Test_Writer_And_Bounded_Strings` including escaping, float formatting, dry-run exact sizing, sentinel preservation, and atomic tiny-buffer failure)
 
 ---
+
+### Iteration 12 — `JSON_Binder.Endpoint` & `JSON_Binder.Codec` (`Pure` preelaboration)
+- **Gate:** `build` (`JSON_Binder.Codec` and `JSON_Binder.Routing` compiled cleanly on first try)
+- **Check / Message:**
+  - `json_binder-endpoint.adb:30,55:24: error: non-static object name in preelaborated unit` (`Default_Request` / `Default_Response` passed as generic actuals to `JSON_Binder.Codec` inside a `Pure` unit)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** In Ada (RM 10.2.1 / RM 4.9), a generic unit declared `with Pure` cannot instantiate another generic with a composite formal object (`Default_Request`, `Default_Response`). Removing `Pure` while keeping `with SPARK_Mode => On` matches `PG_Data.Repository` and lets callers instantiate `Codec` and `Endpoint` with any record default constant.
+- **Fix / Diff Summary:** Changed `with Pure, SPARK_Mode => On` to `with SPARK_Mode => On` on `json_binder-codec.ads` and `json_binder-endpoint.ads`.
+- **Outcome:** Re-running Milestone 3 gates.
+
+### Iteration 13 — `JSON_Binder.Routing.Encode_Error_Body` atomic buffer proof
+- **Gate:** `gnatprove` (library)
+- **Check / Message:**
+  - `json_binder-routing.adb:81:40`: `medium: postcondition might fail, cannot prove State.Written = State'Old.Written` (`Emit_Error_Payload`)
+  - `json_binder-routing.ads:76:43`: `medium: postcondition might fail, cannot prove Output = Output'Old` (`Encode_Error_Body`)
+  - `json_binder-routing.adb:144,162`: `warning: "Dry" / "Real" is set by "Finalize" but not used after the call`
+- **Counterexample (if any):** Provers timed out because Pass 1 (`Dry`) and Pass 2 (`Real`) were not formally connected.
+- **Diagnosis:** Because `Error_Code_Name` is bounded lowercase ASCII (`1 .. 32` chars) and `Offset`/`Field_Index` are bounded naturals (`<= 10` decimal digits each), formatting the entire structured JSON error object into a statically bounded stack buffer (`1 .. 96`) and checking `Len <= Output'Length` before copying proves `Output = Output'Old` on failure trivially without needing a two-pass `Writer_State` proof.
+- **Fix / Diff Summary:** Replaced `Emit_Error_Payload` + two-pass `Writer_State` in `json_binder-routing.adb` with direct stack formatting into `Tmp : Octet_Array (1 .. 96)`, checking `Len > Output'Length` before copying `Tmp (1 .. Len)` into `Output`.
+- **Outcome:** Re-running Milestone 3 gates.
+
+### Iteration 14 — `JSON_Binder.Codec`, `JSON_Binder.Writer.Finalize`, `JSON_Binder.Endpoint`, `Spark_Binder_Verify`
+- **Gate:** `gnatprove` (`spark_binder_verify.ads`) — after `PROVE_LIB` passed **2262/2262 checks proved** (0 errors, 0 warnings, 0 `pragma Assume`)!
+- **Check / Message:**
+  - 3 checks: `json_binder-codec.ads:46:43`: `medium: postcondition might fail, cannot prove Written <= Output'Length` (in `Order_Codec`, `Request_Codec`, `Response_Codec`)
+  - 3 warnings: `json_binder-codec.adb:15`: `unused assignment` (`Value := Default_Value;`)
+  - 9 warnings: `json_binder-codec.adb:36,69,116`: `"State" is set by "Finish_Document" / "Finalize" but not used after the call`
+  - 1 warning: `json_binder-endpoint.adb:75`: `unused assignment` (`Response_Length := 0;`)
+  - 1 warning: `spark_binder_verify.adb:409`: `unused assignment` (`Response := Default_Order_Response;`)
+- **Counterexample (if any):** Provers timed out because `Writer.Finalize`'s postcondition omitted `State.Dry_Run = State'Old.Dry_Run`, so `Codec.Encode` could not deduce `State.Written <= Output'Length` after `Finalize`.
+- **Diagnosis:**
+  1. `JSON_Binder.Writer.Finalize` did not state `State.Dry_Run = State'Old.Dry_Run` in its postcondition.
+  2. Redundant initializations of `out` parameters (`Value`, `Response_Length`, `Response`) and uninspected `State` after `Finish_Document`/`Finalize` triggered flow warnings under `--warnings=error`.
+- **Fix / Diff Summary:**
+  1. Added `and then State.Dry_Run = State'Old.Dry_Run` to `JSON_Binder.Writer.Finalize`'s `Post` in `json_binder-writer.ads`.
+  2. Removed redundant initial `Value := Default_Value;` and checked `State.Reader.Phase /= State_Finished` / `State.Phase /= Writer_Finished` after `Finish_Document` / `Finalize` in `json_binder-codec.adb`.
+  3. Removed redundant initial `Response_Length := 0;` in `json_binder-endpoint.adb` and redundant `Response := Default_Order_Response;` in `spark_binder_verify.adb`.
+- **Outcome:** Re-running Milestone 3 gates.
+
+### Iteration 15 — `JSON_Binder.Codec.Encode` (`State.Dry_Run` defensive check)
+- **Gate:** `gnatprove` (`spark_binder_verify.ads`) — after `PROVE_LIB` passed **2262/2262 checks proved** (0 errors, 0 warnings, 0 `pragma Assume`)!
+- **Check / Message:**
+  - 3 checks: `json_binder-codec.ads:46:43: medium: postcondition might fail, cannot prove Written <= Output'Length` (in `Order_Codec`, `Request_Codec`, `Response_Codec`)
+- **Counterexample (if any):** Provers timed out because the formal `Encode_Value` callback does not state `State.Dry_Run = State'Old.Dry_Run` in its postcondition.
+- **Diagnosis:** Without checking `or else State.Dry_Run` after calling the formal `Encode_Value`, GNATprove cannot rule out `State.Dry_Run` flipping to `True` before `Finalize`.
+- **Fix / Diff Summary:** Added `or else State.Dry_Run` to the defensive check right after `Encode_Value (State, Output, Value, Status);` in `json_binder-codec.adb`.
+- **Outcome:** Re-running Milestone 3 gates.
+
+### Iteration 16 — `Spark_Binder_Verify` style & unused `use type`
+- **Gate:** `test` (after `PROVE_LIB` **2262/2262** and `PROVE_VERIFY` **2619/2619** checks proved!)
+- **Check / Message:**
+  - `spark_binder_verify.ads:19:04: warning: use clause for type "Interfaces.Unsigned_8" has no effect [-gnatwu]`
+  - `spark_binder_verify.ads:71:80: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Unused `use type Interfaces.Unsigned_8;` and one 81-char record field line in `spark_binder_verify.ads`.
+- **Fix / Diff Summary:** Removed the unused `use type` clause and wrapped line 71 in `tests/src/spark_binder_verify.ads`.
+- **Outcome:** Re-running `test` gate.
+
+### Milestone 3 — `JSON_Binder.Codec`, `JSON_Binder.Routing`, `JSON_Binder.Endpoint` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (library `json_binder.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2262/2262 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_binder_verify.ads` with nested `Order_DTO` / `Address_DTO` / `Order_Codec` / `Order_Endpoint`):** PASS (2619/2619 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS
+
+---

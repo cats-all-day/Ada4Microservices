@@ -99,6 +99,7 @@ is
       Status : out Bind_Status)
      with Pre  => Writer_Valid (State, Output),
           Post => Writer_Valid (State, Output)
+                  and then State.Dry_Run = State'Old.Dry_Run
                   and then (if Is_OK (Status) then
                               State.Phase = Writer_Finished
                               and then State.Depth = 0
