@@ -228,3 +228,37 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2162/2162 checks proved, 0 unproved)
 - **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend`, `Test_Crypto`, `Test_Auth` covering NIST FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 4648 strict Base64, constant-time equality, official RFC 7677 Section 3 SCRAM-SHA-256 byte-for-byte vector, SCRAM-SHA-256-PLUS `tls-server-end-point`, OAUTHBEARER token & discovery, and legacy PostgreSQL MD5 password computation)
+
+### Iteration 19 — `PG_Wire.Session`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-session.ads:266:07: warning: "State" is not modified, could be IN` (`Send_SASL_Response`)
+  - `pg_wire-session.adb:911:49: warning: "Fields" is set by "Decode_Error_Or_Notice" but not used after the call`
+  - `pg_wire-session.adb:1059,1076,1091: warning: "Info" is set by "Decode_Copy_Response" but not used after the call`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** All proof checks in `PG_Wire.Replication` and `PG_Wire.Session` succeeded, leaving only 5 flow-analysis warnings under `--warnings=error`: `Send_SASL_Response` left `State` unchanged, and `On_Backend_Message` did not inspect `Fields` (in `Msg_Error_Response`) or `Info` (in `Msg_Copy_In_Response` / `Msg_Copy_Out_Response` / `Msg_Copy_Both_Response`).
+- **Fix / Diff Summary:**
+  1. Changed `State` mode in `Send_SASL_Response` from `in out` to `in` (`pg_wire-session.ads`/`.adb`).
+  2. Added `Copy_Format : Format_Code` and `Copy_Column_Count : Natural` to `Session_State` and populated them from `Info` in `Msg_Copy_In_Response`, `Msg_Copy_Out_Response`, and `Msg_Copy_Both_Response`; inspected `Fields.Field_Count` in `Msg_Error_Response`.
+- **Outcome:** Re-running full-crate gates.
+
+### Iteration 20 — `Test_PG_Wire.Test_Session` (`tests/src/test_pg_wire.adb`)
+- **Gate:** `test` (after `build` PASS and full-crate `gnatprove` PASS with 2501/2501 checks proved)
+- **Check / Message:** `test_pg_wire.adb:1150:28, 1154:54: error: illegal character`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Used C-style backslash escaping (`\"$user\"`) inside Ada string literals in `Test_Session`, whereas Ada string literals double the quote character (`""$user""`).
+- **Fix / Diff Summary:** Changed `"\"$user\", public"` to `"""$user"", public"` on lines 1150 and 1154 of `tests/src/test_pg_wire.adb`.
+- **Outcome:** Re-running `build` and `test` gates.
+
+### Iteration 21 — `Test_PG_Wire.Test_Session` (`tests/src/test_pg_wire.adb`)
+- **Gate:** `test` (after `build` PASS and full-crate `gnatprove` PASS with 2501/2501 checks proved)
+- **Check / Message:** `test_pg_wire.adb:1256:10: warning: writable actual for "Arg_Buf" overlaps with actual for "Output" [-gnatw.i]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Send_Function_Call` passed `Buf` as both `Arg_Buf` (`in`) and `Output` (`in out`), triggering Ada aliasing detection under `-gnatwae`.
+- **Fix / Diff Summary:** Passed `Empty_Pay` for `Arg_Buf` in `Send_Function_Call` on line 1256 of `tests/src/test_pg_wire.adb`.
+- **Outcome:** Re-running `build` and `test` gates.
+
+### Milestone 5 — `PG_Wire.Replication` & `PG_Wire.Session` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2501/2501 checks proved across all library units, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`ALL TESTS PASSED` — `Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend`, `Test_Crypto`, `Test_Auth`, `Test_Replication`, and `Test_Session` covering full TLS + SCRAM + PG 18 ParameterStatus + v3.2 32B BackendKeyData + Simple Query + out-of-band v3.2 CancelRequest + Extended Query pipelining with `Pending_Syncs` and mid-pipeline error recovery + COPY IN / COPY OUT / COPY BOTH half-close in both orders + FunctionCall + NegotiateProtocolVersion downgrade to 3.0 + CVE-2021-23222 / CVE-2024-10977 protections + Terminate)

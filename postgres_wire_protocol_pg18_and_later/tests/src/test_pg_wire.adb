@@ -8,6 +8,8 @@ with PG_Wire.Frontend;
 with PG_Wire.Backend;
 with PG_Wire.Crypto;
 with PG_Wire.Auth;
+with PG_Wire.Replication;
+with PG_Wire.Session;
 
 procedure Test_PG_Wire is
    use PG_Wire.Types;
@@ -16,6 +18,8 @@ procedure Test_PG_Wire is
    use PG_Wire.Backend;
    use PG_Wire.Crypto;
    use PG_Wire.Auth;
+   use PG_Wire.Replication;
+   use PG_Wire.Session;
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_16;
    use type Interfaces.Unsigned_32;
@@ -40,6 +44,8 @@ procedure Test_PG_Wire is
    procedure Test_Backend;
    procedure Test_Crypto;
    procedure Test_Auth;
+   procedure Test_Replication;
+   procedure Test_Session;
 
    procedure Assert (Cond : Boolean; Msg : String) is
    begin
@@ -988,6 +994,319 @@ procedure Test_PG_Wire is
               "PG MD5 password prefix");
    end Test_Auth;
 
+   procedure Test_Replication is
+      Buf    : Octet_Array (1 .. 128) := [others => 0];
+      Last   : Byte_Count;
+      Status : Wire_Status;
+      W_Pay  : Octet_Array (1 .. 30) := [others => 0];
+      W_Msg  : WAL_Data_Message;
+      K_Pay  : Octet_Array (1 .. 18) := [others => 0];
+      K_Msg  : Primary_Keepalive_Message;
+      S_Pay  : Octet_Array (1 .. 33) := [others => 0];
+      S_Msg  : Primary_Status_Message;
+   begin
+      Encode_Standby_Status_Update
+        ((Write_LSN       => 16#0100_0000#,
+          Flush_LSN       => 16#00FF_0000#,
+          Apply_LSN       => 16#00FE_0000#,
+          Client_Time     => 123_456_789,
+          Reply_Requested => True),
+         Buf, Last, Status);
+      Assert (Is_OK (Status) and then Last = 34
+              and then Buf (1) = Repl_Tag_Standby_Status
+              and then Buf (34) = 1,
+              "Encode_Standby_Status_Update");
+
+      Encode_Hot_Standby_Feedback
+        ((Client_Time   => 987_654,
+          Global_Xmin   => 100,
+          Global_Epoch  => 1,
+          Catalog_Xmin  => 90,
+          Catalog_Epoch => 1),
+         Buf, Last, Status);
+      Assert (Is_OK (Status) and then Last = 25
+              and then Buf (1) = Repl_Tag_Hot_Standby_Feedback,
+              "Encode_Hot_Standby_Feedback");
+
+      Encode_Request_Primary_Status (555_666, Buf, Last, Status);
+      Assert (Is_OK (Status) and then Last = 9
+              and then Buf (1) = Repl_Tag_Request_Primary_Status,
+              "Encode_Request_Primary_Status");
+
+      W_Pay (1) := Repl_Tag_WAL_Data;
+      Encode_UInt64 (W_Pay, 2, 16#1234_5678#);
+      Encode_UInt64 (W_Pay, 10, 16#1234_9000#);
+      Encode_Int64 (W_Pay, 18, 42_000);
+      W_Pay (26 .. 30) := From_String ("HELLO");
+      Decode_WAL_Data (W_Pay, W_Msg, Status);
+      Assert (Is_OK (Status) and then W_Msg.Start_LSN = 16#1234_5678#
+              and then W_Msg.Data.Length = 5,
+              "Decode_WAL_Data");
+
+      K_Pay (1) := Repl_Tag_Keepalive;
+      Encode_UInt64 (K_Pay, 2, 16#ABCD#);
+      Encode_Int64 (K_Pay, 10, 77_000);
+      K_Pay (18) := 1;
+      Decode_Primary_Keepalive (K_Pay, K_Msg, Status);
+      Assert (Is_OK (Status) and then K_Msg.Reply_Requested
+              and then K_Msg.Server_WAL_End = 16#ABCD#,
+              "Decode_Primary_Keepalive");
+
+      K_Pay (18) := 2;
+      Decode_Primary_Keepalive (K_Pay, K_Msg, Status);
+      Assert (Status.Error = Malformed_Payload,
+              "Decode_Primary_Keepalive rejects reply=2");
+
+      S_Pay (1) := Repl_Tag_Primary_Status;
+      Encode_UInt64 (S_Pay, 2, 16#5555#);
+      Encode_UInt64 (S_Pay, 10, 100);
+      Encode_UInt64 (S_Pay, 18, 101);
+      Encode_Int64 (S_Pay, 26, 88_000);
+      Decode_Primary_Status_Update (S_Pay, S_Msg, Status);
+      Assert (Is_OK (Status) and then S_Msg.Next_XID_Epoch = 101,
+              "Decode_Primary_Status_Update");
+   end Test_Replication;
+
+   procedure Test_Session is
+      S         : Session_State;
+      Buf       : Octet_Array (1 .. 512) := [others => 0];
+      Last      : Byte_Count;
+      Status    : Wire_Status;
+      Acc       : Boolean;
+      BKD_32    : Octet_Array (1 .. 36) := [others => 16#7C#];
+      BKD_4     : Octet_Array (1 .. 8) := [others => 16#3A#];
+      Empty_Pay : constant Octet_Array (1 .. 0) := [others => 0];
+      SASL_Pay  : constant Octet_Array :=
+        [0, 0, 0, 10] & From_String ("SCRAM-SHA-256") & [0, 0];
+      Neg_Pay   : constant Octet_Array :=
+        [0, 3, 0, 0, 0, 0, 0, 1]
+        & From_String ("_pq_.test_protocol_negotiation") & [0];
+      Copy_Text : constant Octet_Array := [0, 0, 1, 0, 0];
+      Err_Pay   : constant Octet_Array :=
+        [Character'Pos ('S')] & From_String ("ERROR") & [0]
+        & [Character'Pos ('C')] & From_String ("42000") & [0]
+        & [Character'Pos ('M')] & From_String ("boom") & [0, 0];
+   begin
+      --  1. Full v3.2 TLS + SCRAM + Simple Query + CancelRequest + Terminate.
+      Initialize (S);
+      Begin_SSL_Request (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Awaiting_SSL,
+              "Session Begin_SSL_Request");
+      On_SSL_Response (S, [Character'Pos ('S')], Acc, Status);
+      Assert (Is_OK (Status) and then Acc
+              and then S.Phase = Phase_TLS_Handshake,
+              "Session On_SSL_Response 'S'");
+      Complete_Transport_Handshake (S, Status);
+      Assert (Is_OK (Status) and then S.TLS_Active
+              and then S.Phase = Phase_Initial,
+              "Session Complete_Transport_Handshake");
+
+      Send_Simple_Startup
+        (S, From_String ("postgres"), From_String ("appdb"),
+         From_String ("spark_pg"), Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Authenticating,
+              "Session Send_Simple_Startup v3.2");
+
+      On_Backend_Message (S, Msg_Authentication, SASL_Pay, Status);
+      Assert (Is_OK (Status)
+              and then S.Auth_State = Auth_State_Need_SASL_Initial,
+              "Session AuthSASL");
+      Send_SASL_Initial
+        (S, From_String ("SCRAM-SHA-256"), From_String ("n,,n=,r=abc"),
+         True, Buf, Last, Status);
+      Assert (Is_OK (Status)
+              and then S.Auth_State = Auth_State_Need_SASL_Continue,
+              "Session Send_SASL_Initial");
+      On_Backend_Message
+        (S, Msg_Authentication,
+         [0, 0, 0, 11] & From_String ("r=abcxyz,s=AAAA,i=4096"), Status);
+      Assert (Is_OK (Status), "Session AuthSASLContinue");
+      Send_SASL_Response (S, From_String ("c=biws,r=abcxyz,p=xyz"),
+                          Buf, Last, Status);
+      Assert (Is_OK (Status), "Session Send_SASL_Response");
+      On_Backend_Message
+        (S, Msg_Authentication,
+         [0, 0, 0, 12] & From_String ("v=sig"), Status);
+      Assert (Is_OK (Status)
+              and then S.Auth_State = Auth_State_Expect_Ok_After_Final,
+              "Session AuthSASLFinal");
+      On_Backend_Message (S, Msg_Authentication, [0, 0, 0, 0], Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Backend_Starting,
+              "Session AuthOk");
+
+      On_Backend_Message
+        (S, Msg_Parameter_Status,
+         From_String ("server_version") & [0]
+         & From_String ("18.1") & [0],
+         Status);
+      Assert (Is_OK (Status)
+              and then Param_Equals (S.Params.Server_Version,
+                                     From_String ("18.1")),
+              "Session PG 18 server_version tracked");
+
+      On_Backend_Message
+        (S, Msg_Parameter_Status,
+         From_String ("search_path") & [0]
+         & From_String ("""$user"", public") & [0],
+         Status);
+      Assert (Is_OK (Status)
+              and then Param_Equals (S.Params.Search_Path,
+                                     From_String ("""$user"", public")),
+              "Session PG 18 search_path tracked");
+
+      Encode_Int32 (BKD_32, 1, 77_001);
+      On_Backend_Message (S, Msg_Backend_Key_Data, BKD_32, Status);
+      Assert (Is_OK (Status) and then S.Has_Backend_Key
+              and then S.Backend_Key.Key_Length = 32,
+              "Session v3.2 32-byte BackendKeyData");
+
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Ready,
+              "Session ReadyForQuery");
+
+      Send_Simple_Query (S, From_String ("SELECT 1;"), Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Simple_Query,
+              "Session Send_Simple_Query");
+      Send_Cancel_Request (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then Last = 44,
+              "Session out-of-band v3.2 CancelRequest");
+
+      On_Backend_Message
+        (S, Msg_Command_Complete, From_String ("SELECT 1") & [0], Status);
+      Assert (Is_OK (Status), "Session CommandComplete");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Ready,
+              "Session back to Ready");
+
+      --  2. Extended Query Pipelining with 2 Syncs and mid-pipeline error.
+      Send_Parse (S, From_String ("s1"), From_String ("SELECT 1/0"),
+                  [1 .. 0 => 0], Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Extended_Query,
+              "Pipeline Parse 1");
+      Send_Sync (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Pending_Syncs = 1, "Pipeline Sync 1");
+      Send_Parse (S, From_String ("s2"), From_String ("SELECT 2"),
+                  [1 .. 0 => 0], Buf, Last, Status);
+      Send_Sync (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Pending_Syncs = 2, "Pipeline Sync 2");
+
+      On_Backend_Message (S, Msg_Error_Response, Err_Pay, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Extended_Query,
+              "Pipeline ErrorResponse stays in Extended_Query");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+      Assert (Is_OK (Status) and then S.Pending_Syncs = 1
+              and then S.Phase = Phase_Extended_Query,
+              "Pipeline 1st ReadyForQuery leaves Pending_Syncs=1");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+      Assert (Is_OK (Status) and then S.Pending_Syncs = 0
+              and then S.Phase = Phase_Ready,
+              "Pipeline 2nd ReadyForQuery returns to Phase_Ready");
+
+      --  3. COPY IN, COPY OUT with interspersed NoticeResponse, COPY BOTH.
+      Send_Simple_Query
+        (S, From_String ("COPY t FROM STDIN"), Buf, Last, Status);
+      On_Backend_Message (S, Msg_Copy_In_Response, Copy_Text, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Copy_In, "Enter CopyIn");
+      Send_Copy_Data (S, From_String ("row1"), Buf, Last, Status);
+      Assert (Is_OK (Status), "Send_Copy_Data");
+      Send_Copy_Done (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Simple_Query,
+              "Exit CopyIn");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+
+      --  COPY BOTH: client half-close first, then server half-close.
+      Send_Simple_Query
+        (S, From_String ("START_REPLICATION 0/0"), Buf, Last, Status);
+      On_Backend_Message (S, Msg_Copy_Both_Response, Copy_Text, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Copy_Both,
+              "Enter CopyBoth");
+      On_Backend_Message (S, Msg_Notice_Response, Err_Pay, Status);
+      Assert (Is_OK (Status), "Async NoticeResponse during CopyBoth");
+      Send_Copy_Done (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Copy_Out,
+              "CopyBoth client CopyDone -> CopyOut");
+      On_Backend_Message (S, Msg_Copy_Done, Empty_Pay, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Simple_Query,
+              "CopyBoth server CopyDone -> SimpleQuery");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+
+      --  COPY BOTH: server half-close first, then client half-close.
+      Send_Simple_Query
+        (S, From_String ("START_REPLICATION 0/0"), Buf, Last, Status);
+      On_Backend_Message (S, Msg_Copy_Both_Response, Copy_Text, Status);
+      On_Backend_Message (S, Msg_Copy_Done, Empty_Pay, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Copy_In,
+              "CopyBoth server CopyDone -> CopyIn");
+      Send_Copy_Done (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Simple_Query,
+              "CopyBoth client CopyDone -> SimpleQuery");
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+
+      --  4. FunctionCall and Terminate.
+      Send_Function_Call
+        (S, OID_Int4, [1 .. 0 => Format_Text],
+         [(Is_Null => True, Span => (First => 1, Length => 0))],
+         Empty_Pay, Format_Text, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Function_Call,
+              "Session FunctionCall");
+      On_Backend_Message
+        (S, Msg_Function_Call_Response, [255, 255, 255, 255], Status);
+      On_Backend_Message
+        (S, Msg_Ready_For_Query, [Character'Pos ('I')], Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Ready,
+              "Session FunctionCall done");
+
+      Send_Terminate (S, Buf, Last, Status);
+      Assert (Is_OK (Status) and then S.Phase = Phase_Terminated,
+              "Session Terminate");
+      Send_Simple_Query (S, From_String ("SELECT 1;"), Buf, Last, Status);
+      Assert (Status.Error = Protocol_State_Violation,
+              "Query after Terminate rejected");
+
+      --  5. SSL 'N' -> GSS 'N' -> Startup -> NegotiateProtocolVersion -> 3.0.
+      Initialize (S);
+      Begin_SSL_Request (S, Buf, Last, Status);
+      On_SSL_Response (S, [Character'Pos ('N')], Acc, Status);
+      Assert (Is_OK (Status) and then not Acc and then S.SSL_Rejected,
+              "SSL 'N'");
+      Begin_GSSENC_Request (S, Buf, Last, Status);
+      On_GSSENC_Response (S, [Character'Pos ('N')], Acc, Status);
+      Assert (Is_OK (Status) and then not Acc and then S.GSS_Rejected,
+              "GSS 'N'");
+      Send_Simple_Startup
+        (S, From_String ("u"), From_String (""), From_String (""),
+         Buf, Last, Status);
+      On_Backend_Message
+        (S, Msg_Negotiate_Protocol_Version, Neg_Pay, Status);
+      Assert (Is_OK (Status) and then S.Protocol_Downgraded
+              and then S.Negotiated_Version = Protocol_Version_3_0
+              and then S.Rejected_Option_Count = 1,
+              "Session NegotiateProtocolVersion downgrade to 3.0");
+      On_Backend_Message (S, Msg_Authentication, [0, 0, 0, 0], Status);
+      On_Backend_Message (S, Msg_Backend_Key_Data, BKD_32, Status);
+      Assert (Status.Error = Invalid_Cancel_Key_Length,
+              "Downgraded v3.0 rejects 32-byte BackendKeyData");
+      Encode_Int32 (BKD_4, 1, 55);
+      On_Backend_Message (S, Msg_Backend_Key_Data, BKD_4, Status);
+      Assert (Is_OK (Status) and then S.Backend_Key.Key_Length = 4,
+              "Downgraded v3.0 accepts 4-byte BackendKeyData");
+
+      --  6. CVE-2021-23222 buffer stuffing sets Phase_Failed.
+      Initialize (S);
+      Begin_SSL_Request (S, Buf, Last, Status);
+      On_SSL_Response (S, [Character'Pos ('S'), 0], Acc, Status);
+      Assert (Status.Error = Buffer_Stuffing_Detected
+              and then S.Phase = Phase_Failed,
+              "Session CVE-2021-23222 enters Phase_Failed");
+   end Test_Session;
+
 begin
    Test_Types;
    Test_Codec;
@@ -995,5 +1314,7 @@ begin
    Test_Backend;
    Test_Crypto;
    Test_Auth;
+   Test_Replication;
+   Test_Session;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_PG_Wire;
