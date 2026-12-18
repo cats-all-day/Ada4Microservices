@@ -80,6 +80,15 @@ is recorded here before modifying code.
 - **Fix / Diff Summary:** Removed unused `use type Interfaces.Unsigned_8;` (and `Unsigned_64` if unused) and added forward declarations for `Check`, `Test_Types_And_Head`, and `Test_Dispatch`.
 - **Outcome:** Re-running `test` gate.
 
+### Milestone 3 — `JSON_Glue`, `JSON_Endpoint`, and `Spark_Router_Verify` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4612/4612 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_router_verify.ads`):** PASS (4855/4855 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`)
+
+---
+
+
 ### Milestone 1 — `http2_router` Scaffold, `Types`, and `Dispatch` (PASS)
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4333/4333 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
@@ -108,6 +117,60 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`)
 
 ---
+
+### Iteration 8 — `HTTP2_Router.JSON_Glue` (`Pure` categorization & `Status_OK` ambiguity)
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_router-json_glue.adb:4:06: error: cannot depend on "Codec" (wrong categorization); pure unit cannot depend on non-pure unit`
+  - `http2_router-json_glue.adb:68:22: error: "Status_OK" is not visible; multiple use clauses cause hiding` (`http2-types.ads:191` vs `json_binder-types.ads:38`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `JSON_Binder.Codec` is not categorized as `Pure`, and `use HTTP2.Types;` plus `use JSON_Binder.Types;` both export `Status_OK`.
+- **Fix / Diff Summary:** Removed `Pure` from `HTTP2_Router.JSON_Glue` (matching `JSON_Binder.Endpoint` and `HTTP2_Router.JSON_Endpoint`) and qualified `JSON_Binder.Types.Status_OK` in `Check_JSON_Request_Preconditions`.
+- **Outcome:** `build` PASS, `gnatprove` (library) PASS (0 errors, 0 warnings, 0 unproved checks). `spark_router_verify.adb` failed to parse due to mismatched `JSON_Binder.Decoder` helper signatures.
+
+### Iteration 9 — `Spark_Router_Verify.Decode_Create_Item`
+- **Gate:** `gnatprove` (`spark_router_verify.ads`)
+- **Check / Message:**
+  - `spark_router_verify.adb:44:13`: `error: "Field_Key_Equals" is undefined`
+  - `spark_router_verify.adb:45,54:13`: `error: missing argument for parameter "Key_Span" in call to "Mark_Field_Seen"`
+  - `spark_router_verify.adb:64:13`: `error: missing argument for parameter "Status" in call to "Handle_Unknown_Field"`
+  - `spark_router_verify.adb:71:07`: `error: too many arguments in call to "End_Object"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Used guessed helper names/argument orders instead of `JSON_Binder.Decoder`'s actual API (`Key_Equals`, `Mark_Field_Seen (Tracker, Idx, Input, State, Key_Span, Status)`, `Handle_Unknown_Field (Input, State, Key_Span, Status)`, and `Validate_Required_Fields (Tracker, Input, State, Status)`).
+- **Fix / Diff Summary:** Updated `Decode_Create_Item` in `tests/src/spark_router_verify.adb` to match `JSON_Binder.Decoder`'s exact signatures.
+- **Outcome:** `gnatprove` (verify) proved all VCs with 0 unproved checks; 1 flow warning remained in `HTTP2_Router.JSON_Endpoint`.
+
+### Iteration 10 — `HTTP2_Router.JSON_Endpoint.Invoke_Head` (redundant init warning)
+- **Gate:** `gnatprove` (`spark_router_verify.ads`)
+- **Check / Message:** `http2_router-json_endpoint.adb:76:07: warning: initialization of "Req_Buf" has no effect, in instantiation at spark_router_verify.ads:63` (`--warnings=error`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Copy_HTTP2_To_JSON` has `Dst : out` and initializes `Dst := [others => 0]`, making the default initialization on `Req_Buf` dead.
+- **Fix / Diff Summary:** Removed `:= [others => 0]` from `Req_Buf` declaration in `http2_router-json_endpoint.adb`.
+- **Outcome:** `build` PASS, `gnatprove` (lib) PASS (**4612/4612 checks proved**), `gnatprove` (verify) PASS (**4855/4855 checks proved**). `test` failed on 3 warnings in `test_http2_router.adb`.
+
+### Iteration 11 — `Test_HTTP2_Router.Test_JSON_Glue` warnings
+- **Gate:** `test`
+- **Check / Message:**
+  - `test_http2_router.adb:499:07: (style) subprogram body has no previous spec [-gnatys]` (`To_Octets`)
+  - `test_http2_router.adb:509:07: warning: variable "Small_B" is read but never assigned [-gnatwv]`
+  - `test_http2_router.adb:712:39: warning: condition is always True [-gnatwc]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Nested helper lacked forward spec, and placeholder `Small_B` check compared a constant to itself.
+- **Fix / Diff Summary:** Added forward spec for `To_Octets`, removed `Small_B`, and replaced the placeholder check with a real `Build_JSON_Error_Response` test verifying both body output and `Head_Only => True`.
+- **Outcome:** Re-running `test` gate.
+
+### Milestone 3 — `JSON_Glue`, `JSON_Endpoint`, and `Spark_Router_Verify` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS
+- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (4612/4612 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_router_verify.ads`):** PASS (4855/4855 checks proved, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`)
+
+---
+
+
+
+
+
 
 
 

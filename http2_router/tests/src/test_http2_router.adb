@@ -5,10 +5,13 @@ with Interfaces;
 with HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP2.Fields;
+with JSON_Binder.Types;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
 with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
+with HTTP2_Router.JSON_Glue;
+with Spark_Router_Verify;
 
 procedure Test_HTTP2_Router is
    use type Interfaces.Unsigned_32;
@@ -19,6 +22,7 @@ procedure Test_HTTP2_Router is
    procedure Test_Dispatch;
    procedure Test_Health;
    procedure Test_Static_Files;
+   procedure Test_JSON_Glue;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -488,10 +492,300 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_Static_Files");
    end Test_Static_Files;
 
+   procedure Test_JSON_Glue is
+      use Spark_Router_Verify;
+      use HTTP2_Router.JSON_Glue;
+
+      function To_Octets (S : String) return HTTP2.Types.Octet_Array;
+
+      function To_Octets (S : String) return HTTP2.Types.Octet_Array is
+         Res : HTTP2.Types.Octet_Array (1 .. S'Length);
+      begin
+         Copy_String_To_HTTP2 (S, Res);
+         return Res;
+      end To_Octets;
+
+      Fields  : HTTP2.HPACK.Field_List;
+      R_Hdrs  : HTTP2.HPACK.Field_List;
+      R_Body  : HTTP2.Types.Octet_Array (1 .. 1_024);
+      R_Len   : Natural;
+      Code    : HTTP_Status_Code;
+      B_St    : JSON_Binder.Types.Bind_Status;
+      Item    : Create_Item_Response;
+      S_St    : JSON_Binder.Types.Bind_Status;
+   begin
+      --  1. Valid POST -> 201 Created
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "POST");
+      Append_Header (Fields, ":path", "/api/items");
+      Append_Header (Fields, "content-type", "application/json");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      =>
+           To_Octets ("{""name"":""widget"",""quantity"":5}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_201_Created
+               and then JSON_Binder.Types.Is_OK (B_St)
+               and then HTTP2.Fields.Octets_Equal_String
+                 (R_Body (1 .. R_Len),
+                  "{""accepted"":true,""item_id"":5,""name"":""widget""}"),
+             "Valid JSON POST 201");
+
+      --  2. Mixed-case Content-Type with charset parameter
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "POST");
+      Append_Header (Fields, ":path", "/api/items");
+      Append_Header
+        (Fields, "content-type", "APPLICATION/JSON; charset=utf-8");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""ok"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_201_Created, "Mixed-case JSON Content-Type 201");
+
+      --  3. HEAD suppresses body bytes
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "HEAD");
+      Append_Header (Fields, ":path", "/api/items");
+      Append_Header (Fields, "content-type", "application/json");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""ok"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_201_Created and then R_Len = 0,
+             "HEAD JSON endpoint empty body");
+
+      --  4. Malformed JSON -> 400
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "POST");
+      Append_Header (Fields, ":path", "/api/items");
+      Append_Header (Fields, "content-type", "application/json");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""broken"""),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_400_Bad_Request
+               and then not JSON_Binder.Types.Is_OK (B_St),
+             "Malformed JSON 400");
+
+      --  5. Integer range overflow -> 400 (default) and 422 (opt-in)
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      =>
+           To_Octets ("{""name"":""big"",""quantity"":99999}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_400_Bad_Request, "Range overflow 400");
+
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      =>
+           To_Octets ("{""name"":""big"",""quantity"":99999}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St,
+         Map_Schema_To_400 => False);
+      Check (Code = Status_422_Unprocessable_Entity, "Range overflow 422");
+
+      --  6. Missing required field -> 400
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""only""}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_400_Bad_Request, "Missing required field 400");
+
+      --  7. Unknown field -> 400
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets
+           ("{""name"":""a"",""quantity"":1,""extra"":true}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_400_Bad_Request, "Unknown field 400");
+
+      --  8. Oversized body (length > limit) -> 413
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      =>
+           To_Octets ("{""name"":""toolong"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Max_Body_Bytes    => 10,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_413_Payload_Too_Large, "Body > Max_Body_Bytes 413");
+
+      --  9. Body_Overflowed flag -> 413
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{}"),
+         Body_Overflowed   => True,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_413_Payload_Too_Large, "Body_Overflowed 413");
+
+      --  10. Oversized Content-Length header -> 413
+      Append_Header (Fields, "content-length", "9999");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""a"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Max_Body_Bytes    => 100,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_413_Payload_Too_Large,
+             "Content-Length > limit 413");
+
+      --  11. Missing & text/plain Content-Type -> 415
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "POST");
+      Append_Header (Fields, ":path", "/api/items");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""a"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_415_Unsupported_Media_Type,
+             "Missing Content-Type 415");
+
+      Append_Header (Fields, "content-type", "text/plain");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""a"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_415_Unsupported_Media_Type,
+             "text/plain Content-Type 415");
+
+      --  12. Direct Build_JSON_Error_Response check (body and HEAD)
+      Build_JSON_Error_Response
+        (Status_400_Bad_Request,
+         JSON_Binder.Types.Make_Error
+           (JSON_Binder.Types.Error_Malformed_JSON, Offset => 3),
+         Head_Only => False,
+         Headers   => R_Hdrs,
+         Body_Buf  => R_Body,
+         Body_Len  => R_Len);
+      Check (R_Hdrs.Count = 4 and then R_Len > 0,
+             "Build_JSON_Error_Response body");
+
+      Build_JSON_Error_Response
+        (Status_400_Bad_Request,
+         JSON_Binder.Types.Make_Error
+           (JSON_Binder.Types.Error_Malformed_JSON, Offset => 3),
+         Head_Only => True,
+         Headers   => R_Hdrs,
+         Body_Buf  => R_Body,
+         Body_Len  => R_Len);
+      Check (R_Hdrs.Count = 4 and then R_Len = 0,
+             "Build_JSON_Error_Response HEAD empty body");
+
+      --  13. Bad Content-Length -> 400
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Fields, ":method", "POST");
+      Append_Header (Fields, ":path", "/api/items");
+      Append_Header (Fields, "content-type", "application/json");
+      Append_Header (Fields, "content-length", "nope");
+      Create_Item_Endpoint.Invoke
+        (Request_Fields    => Fields,
+         Request_Body      => To_Octets ("{""name"":""a"",""quantity"":1}"),
+         Body_Overflowed   => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Bind_Result       => B_St);
+      Check (Code = Status_400_Bad_Request, "Bad Content-Length 400");
+
+      --  14. Typed GET response encoder
+      Name_Strings.From_String ("gizmo", Item.Name, S_St);
+      Check (JSON_Binder.Types.Is_OK (S_St), "Build gizmo string");
+      Item.Accepted := True;
+      Item.Item_Id  := 42;
+      Encode_Item_GET_Response
+        (Value             => Item,
+         Status_Code       => Status_200_OK,
+         Head_Only         => False,
+         Response_Headers  => R_Hdrs,
+         Response_Body     => R_Body,
+         Response_Body_Len => R_Len,
+         HTTP_Status       => Code,
+         Encode_Status     => B_St);
+      Check (Code = Status_200_OK
+               and then JSON_Binder.Types.Is_OK (B_St)
+               and then HTTP2.Fields.Octets_Equal_String
+                 (R_Body (1 .. R_Len),
+                  "{""accepted"":true,""item_id"":42,""name"":""gizmo""}"),
+             "Encode_Item_GET_Response 200");
+
+      --  15. Map_Bind_Error_To_HTTP direct check
+      Check (Map_Bind_Error_To_HTTP (JSON_Binder.Types.Error_Buffer_Exhausted)
+               = Status_413_Payload_Too_Large,
+             "Error_Buffer_Exhausted -> 413");
+      Check (Map_Bind_Error_To_HTTP (JSON_Binder.Types.Error_Invalid_State)
+               = Status_500_Internal_Server_Error,
+             "Error_Invalid_State -> 500");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_JSON_Glue");
+   end Test_JSON_Glue;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
    Test_Health;
    Test_Static_Files;
+   Test_JSON_Glue;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;
