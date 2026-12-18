@@ -3,14 +3,17 @@
 with Ada.Text_IO;
 with Interfaces;
 with HTTP2.Types;
+with HTTP2.Frames;
 with HTTP2.HPACK;
 with HTTP2.Fields;
+with HTTP2.Connection;
 with JSON_Binder.Types;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
 with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 with HTTP2_Router.JSON_Glue;
+with HTTP2_Router.Session;
 with Spark_Router_Verify;
 
 procedure Test_HTTP2_Router is
@@ -23,6 +26,7 @@ procedure Test_HTTP2_Router is
    procedure Test_Health;
    procedure Test_Static_Files;
    procedure Test_JSON_Glue;
+   procedure Test_Session_E2E;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -781,11 +785,413 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_JSON_Glue");
    end Test_JSON_Glue;
 
+   procedure Test_Session_E2E is
+      use HTTP2.Connection;
+      use HTTP2_Router.Session;
+      use Spark_Router_Verify;
+      use type HTTP2.Types.Octet;
+
+      Cli     : Connection;
+      Server  : Routed_Session;
+      Table   : Route_Table := Empty_Route_Table;
+      Cfg     : Static_Mount_Config := Default_Web_Assets_Config;
+      Ready   : Readiness_State := Default_Readiness;
+      Out_Buf : HTTP2.Types.Octet_Array (1 .. Max_Outbound_Buffer_Size);
+      Out_Len : Natural;
+      Cons    : Natural;
+      OK      : Boolean;
+      Stat    : HTTP2.Types.Protocol_Status;
+
+      Last_Hdrs     : HTTP2.HPACK.Field_List;
+      Last_Body     : HTTP2.Types.Octet_Array (1 .. 16_384) := [others => 0];
+      Last_Body_Len : Natural := 0;
+      Last_End      : Boolean := False;
+
+      procedure To_Octets
+        (S : String; Dst : out HTTP2.Types.Octet_Array);
+      procedure Pump_Client_To_Server;
+      procedure Pump_Server_To_Client;
+      procedure Reset_Captured;
+      function Header_Value
+        (Hdrs : HTTP2.HPACK.Field_List; Name : String) return String;
+      procedure Send_Request
+        (SID    : HTTP2.Types.Non_Zero_Stream_ID;
+         Method : String;
+         Path   : String;
+         CT     : String := "";
+         Body_S : String := "");
+      procedure Serve_Pending_App;
+
+      procedure To_Octets
+        (S : String; Dst : out HTTP2.Types.Octet_Array)
+      is
+      begin
+         Copy_String_To_HTTP2 (S, Dst);
+      end To_Octets;
+
+      procedure Reset_Captured is
+      begin
+         Last_Hdrs     := HTTP2.HPACK.Empty_Field_List;
+         Last_Body     := [others => 0];
+         Last_Body_Len := 0;
+         Last_End      := False;
+      end Reset_Captured;
+
+      function Header_Value
+        (Hdrs : HTTP2.HPACK.Field_List; Name : String) return String
+      is
+      begin
+         for I in 1 .. Hdrs.Count loop
+            declare
+               F : HTTP2.HPACK.Field_Line renames Hdrs.Items (I);
+            begin
+               if HTTP2.Fields.Octets_Equal_String
+                    (F.Name (1 .. F.Name_Len), Name)
+               then
+                  declare
+                     Res : String (1 .. F.Value_Len);
+                  begin
+                     for K in 1 .. F.Value_Len loop
+                        Res (K) := Character'Val (F.Value (K));
+                     end loop;
+                     return Res;
+                  end;
+               end if;
+            end;
+         end loop;
+         return "";
+      end Header_Value;
+
+      procedure Pump_Client_To_Server is
+      begin
+         Drain_Outbound (Cli, Out_Buf, Out_Len);
+         if Out_Len > 0 then
+            Feed_Bytes (Server, Table, Ready, Out_Buf (1 .. Out_Len), Cons);
+            Check (Cons = Out_Len, "Server consumed all client bytes");
+         end if;
+      end Pump_Client_To_Server;
+
+      procedure Pump_Server_To_Client is
+         Pos     : Natural := 0;
+         Hdr     : HTTP2.Frames.Frame_Header;
+         Pay_Len : Natural;
+         Evt     : Inbound_Event;
+      begin
+         Flush_Pending_Responses (Server);
+         Take_Outbound (Server, Out_Buf, Out_Len);
+         while Out_Len - Pos >= HTTP2.Types.Frame_Header_Size loop
+            Hdr := HTTP2.Frames.Decode_Header
+              (Out_Buf (Pos + 1 .. Pos + HTTP2.Types.Frame_Header_Size));
+            Pay_Len := Natural (Hdr.Length);
+            exit when Out_Len - Pos
+              < HTTP2.Types.Frame_Header_Size + Pay_Len;
+            declare
+               P_Start : constant Natural :=
+                 Pos + HTTP2.Types.Frame_Header_Size + 1;
+               P_End   : constant Natural := P_Start + Pay_Len - 1;
+            begin
+               Process_Frame (Cli, Hdr, Out_Buf (P_Start .. P_End), Evt);
+               if Evt.Kind = Event_Headers_Received then
+                  Last_Hdrs := Evt.Fields;
+                  if Evt.End_Stream then
+                     Last_End := True;
+                  end if;
+               elsif Evt.Kind = Event_Data_Received then
+                  declare
+                     D_Start : constant Natural :=
+                       P_Start + Natural (Evt.Data_Offset);
+                     D_Len   : constant Natural := Natural (Evt.Data_Length);
+                  begin
+                     for K in 0 .. D_Len - 1 loop
+                        Last_Body (Last_Body_Len + 1 + K) :=
+                          Out_Buf (D_Start + K);
+                     end loop;
+                     Last_Body_Len := Last_Body_Len + D_Len;
+                  end;
+                  if Evt.End_Stream then
+                     Last_End := True;
+                  end if;
+               end if;
+            end;
+            Pos := Pos + HTTP2.Types.Frame_Header_Size + Pay_Len;
+         end loop;
+         Check (Pos = Out_Len, "Client consumed complete server frames");
+      end Pump_Server_To_Client;
+
+      procedure Send_Request
+        (SID    : HTTP2.Types.Non_Zero_Stream_ID;
+         Method : String;
+         Path   : String;
+         CT     : String := "";
+         Body_S : String := "")
+      is
+         Hdrs : HTTP2.HPACK.Field_List := HTTP2.HPACK.Empty_Field_List;
+      begin
+         Reset_Captured;
+         Append_Header (Hdrs, ":method", Method);
+         Append_Header (Hdrs, ":scheme", "http");
+         Append_Header (Hdrs, ":authority", "localhost");
+         Append_Header (Hdrs, ":path", Path);
+         if CT'Length > 0 then
+            Append_Header (Hdrs, "content-type", CT);
+         end if;
+
+         Queue_Request_Headers
+           (Cli, SID, Hdrs,
+            End_Stream => (Body_S'Length = 0),
+            Use_Huffman => True, Status => Stat);
+         Check (HTTP2.Types.Is_OK (Stat), "Client queued request headers");
+
+         if Body_S'Length > 0 then
+            declare
+               B : HTTP2.Types.Octet_Array (1 .. Body_S'Length);
+            begin
+               To_Octets (Body_S, B);
+               Queue_Data (Cli, SID, B, End_Stream => True, Status => Stat);
+               Check (HTTP2.Types.Is_OK (Stat), "Client queued request body");
+            end;
+         end if;
+
+         Pump_Client_To_Server;
+      end Send_Request;
+
+      procedure Serve_Pending_App is
+         Found     : Boolean;
+         SID       : HTTP2.Types.Non_Zero_Stream_ID;
+         M         : Match_Result;
+         Head      : Request_Head;
+         Req_Body  : HTTP2.Types.Octet_Array (1 .. Max_Request_Body_Size);
+         Req_Len   : Request_Body_Len_Type;
+         Over      : Boolean;
+         R_Hdrs    : HTTP2.HPACK.Field_List;
+         R_Body    : HTTP2.Types.Octet_Array (1 .. Max_Response_Body_Size);
+         R_Len     : Natural;
+         Code      : HTTP_Status_Code;
+         B_St      : JSON_Binder.Types.Bind_Status;
+         Rel       : Bounded_Path;
+         P_St      : Path_Validation_Status;
+         Meta      : Static_File_Metadata;
+         Desc      : Stream_Descriptor;
+         D_St      : Descriptor_Status;
+         Plan      : Chunk_Plan;
+         Asset     : HTTP2.Types.Octet_Array (1 .. 10_000);
+         Send_OK   : Boolean;
+      begin
+         Take_Pending_Request
+           (Server, Found, SID, M, Head, Req_Body, Req_Len, Over);
+         Check (Found, "Expected pending app request");
+
+         if M.Target = Target_Handler and then M.Handler = 1 then
+            Create_Item_Endpoint.Invoke_Head
+              (Head              => Head,
+               Request_Body      => Req_Body (1 .. Req_Len),
+               Body_Overflowed   => Over,
+               Max_Body_Bytes    => M.Max_Body_Bytes,
+               Response_Headers  => R_Hdrs,
+               Response_Body     => R_Body,
+               Response_Body_Len => R_Len,
+               HTTP_Status       => Code,
+               Bind_Result       => B_St);
+            Submit_Buffered_Response
+              (Server, SID, R_Hdrs, R_Body, R_Len, Send_OK);
+            Check (Send_OK, "Submit buffered JSON response");
+         elsif M.Target = Target_Static_Prefix then
+            Resolve_Static_Path
+              (Cfg, Head.Path, Head.Path_Too_Long, Rel, P_St);
+            if P_St /= Path_Valid then
+               Code := Map_Path_Error_To_HTTP (P_St);
+               Build_Basic_Response_Headers
+                 (Code, Content_Type_JSON, 0, R_Hdrs);
+               Submit_Buffered_Response
+                 (Server, SID, R_Hdrs, R_Body, 0, Send_OK);
+               Check (Send_OK, "Submit static path error");
+               return;
+            end if;
+
+            for I in Asset'Range loop
+               Asset (I) :=
+                 HTTP2.Types.Octet (Character'Pos ('a') + (I mod 26));
+            end loop;
+
+            Meta :=
+              (Exists            => True,
+               File_Size         => Interfaces.Unsigned_64 (Asset'Length),
+               Has_ETag          => True,
+               ETag              => Make_Header_Text ("""js-v1"""),
+               Has_Cache_Control => False,
+               Cache_Control     => Empty_Header_Text);
+
+            Build_Stream_Descriptor
+              (Cfg, Head.Method, Rel, Meta, Desc, R_Hdrs, Code, D_St);
+            Check (D_St = Desc_OK, "Build static stream descriptor");
+            Begin_Stream_Response
+              (Server, SID, R_Hdrs, End_Stream => Desc.Head_Only,
+               OK => Send_OK);
+            Check (Send_OK, "Begin static stream response");
+
+            while not Desc.Head_Only loop
+               Next_Chunk_Plan
+                 (Desc, Available_Send_Window (Server, SID), Plan);
+               exit when Plan.Done;
+               declare
+                  Off : constant Natural := Natural (Plan.Offset);
+               begin
+                  Send_Stream_Chunk
+                    (Server, SID,
+                     Asset (Off + 1 .. Off + Plan.Length),
+                     End_Stream => Plan.Is_Final,
+                     OK         => Send_OK);
+                  Check (Send_OK, "Send static stream chunk");
+                  Advance_Stream (Desc, Plan.Length);
+               end;
+            end loop;
+         else
+            Check (False, "Unexpected route target");
+         end if;
+      end Serve_Pending_App;
+   begin
+      Cfg.Chunk_Size := 4_096;
+      Add_Route (Table, Liveness_Route, OK);
+      Check (OK, "Add liveness route");
+      Add_Route (Table, Readiness_Route, OK);
+      Check (OK, "Add readiness route");
+      Add_Route
+        (Table,
+         Make_Route
+           ("/api/items", Single_Method (Method_POST),
+            Target_Handler, Handler => 1, Max_Body_Bytes => 64),
+         OK);
+      Check (OK, "Add /api/items route");
+      Add_Route
+        (Table,
+         Make_Route
+           ("/static", GET_And_HEAD, Target_Static_Prefix,
+            Match_Kind => Match_Prefix),
+         OK);
+      Check (OK, "Add /static route");
+
+      Initialize (Cli, HTTP2.Types.Client);
+      Initialize_Session (Server);
+      Pump_Client_To_Server;
+      Pump_Server_To_Client;
+      Pump_Client_To_Server;
+
+      --  1. GET /healthz -> 200 alive
+      Send_Request (1, "GET", "/healthz");
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "200" and then Last_End
+               and then HTTP2.Fields.Octets_Equal_String
+                 (Last_Body (1 .. Last_Body_Len), "{""status"":""alive""}"),
+             "E2E GET /healthz 200");
+
+      --  2. GET /readyz -> 200 ready, then 503 not ready
+      Send_Request (3, "GET", "/readyz");
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "200" and then Last_End,
+             "E2E GET /readyz 200");
+
+      Ready.Pool_Ready := False;
+      Send_Request (5, "GET", "/readyz");
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "503" and then Last_End,
+             "E2E GET /readyz 503");
+      Ready.Pool_Ready := True;
+
+      --  3. GET /missing -> 404
+      Send_Request (7, "GET", "/missing");
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "404" and then Last_End,
+             "E2E GET /missing 404");
+
+      --  4. DELETE /healthz -> 405 + allow: GET, HEAD
+      Send_Request (9, "DELETE", "/healthz");
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "405"
+               and then Header_Value (Last_Hdrs, "allow") = "GET, HEAD"
+               and then Last_End,
+             "E2E DELETE /healthz 405");
+
+      --  5. POST /api/items valid JSON -> 201
+      Send_Request
+        (11, "POST", "/api/items", "application/json",
+         "{""name"":""bolt"",""quantity"":3}");
+      Serve_Pending_App;
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "201"
+               and then Header_Value (Last_Hdrs, "content-type")
+                        = "application/json"
+               and then Last_End
+               and then HTTP2.Fields.Octets_Equal_String
+                 (Last_Body (1 .. Last_Body_Len),
+                  "{""accepted"":true,""item_id"":3,""name"":""bolt""}"),
+             "E2E POST /api/items 201");
+
+      --  6. POST /api/items out-of-range -> 400
+      Send_Request
+        (13, "POST", "/api/items", "application/json",
+         "{""name"":""bolt"",""quantity"":99999}");
+      Serve_Pending_App;
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "400" and then Last_End,
+             "E2E POST /api/items 400 range");
+
+      --  7. POST /api/items oversized body (> 64 bytes) -> 413
+      declare
+         Big : constant String (1 .. 80) := [others => 'x'];
+      begin
+         Send_Request
+           (15, "POST", "/api/items", "application/json",
+            "{""name"":""" & Big & """,""quantity"":1}");
+         Serve_Pending_App;
+         Pump_Server_To_Client;
+         Check (Header_Value (Last_Hdrs, ":status") = "413" and then Last_End,
+                "E2E POST /api/items 413 overflow");
+      end;
+
+      --  8. POST /api/items wrong Content-Type -> 415
+      Send_Request
+        (17, "POST", "/api/items", "text/plain",
+         "{""name"":""bolt"",""quantity"":1}");
+      Serve_Pending_App;
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "415" and then Last_End,
+             "E2E POST /api/items 415");
+
+      --  9. GET /static/js/app.js -> 200 multi-chunk streamed 10_000 bytes
+      Send_Request (19, "GET", "/static/js/app.js");
+      Serve_Pending_App;
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "200"
+               and then Header_Value (Last_Hdrs, "content-type")
+                        = "text/javascript; charset=utf-8"
+               and then Header_Value (Last_Hdrs, "etag") = """js-v1"""
+               and then Header_Value (Last_Hdrs, "cache-control")
+                        = "public, max-age=3600"
+               and then Last_Body_Len = 10_000
+               and then Last_End,
+             "E2E GET /static/js/app.js streamed 10000 bytes");
+      for I in 1 .. 10_000 loop
+         Check (Last_Body (I)
+                  = HTTP2.Types.Octet (Character'Pos ('a') + (I mod 26)),
+                "E2E streamed byte mismatch");
+      end loop;
+
+      --  10. GET /static/%2e%2e/secret.txt -> 403 Forbidden
+      Send_Request (21, "GET", "/static/%2e%2e/secret.txt");
+      Serve_Pending_App;
+      Pump_Server_To_Client;
+      Check (Header_Value (Last_Hdrs, ":status") = "403" and then Last_End,
+             "E2E GET /static/%2e%2e/secret.txt 403");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Session_E2E");
+   end Test_Session_E2E;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
    Test_Health;
    Test_Static_Files;
    Test_JSON_Glue;
+   Test_Session_E2E;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;
