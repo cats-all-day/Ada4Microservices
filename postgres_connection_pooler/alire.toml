@@ -1,0 +1,29 @@
+name = "pg_pooler"
+description = "SPARK Gold Sans-I/O transaction-mode PostgreSQL connection pooler"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["postgresql", "postgres", "pooler", "pgwire", "spark", "verification"]
+
+project-files = ["pg_pooler.gpr"]
+
+[[depends-on]]
+pg_wire = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/pg_pooler_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_pg_pooler"]
