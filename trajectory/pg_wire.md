@@ -145,3 +145,30 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (968/968 checks proved, 0 unproved)
 - **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend` covering SSLRequest, GSSENCRequest, v3.2 32B/256B and v3.0 4B CancelRequest, StartupMessage with `_pq_.*` options, Simple Startup, Password/SASL/GSS responses, Query, Parse, Bind, Describe, Execute, Close, Flush, Sync, CopyData/Done/Fail, FunctionCall, and startup packet classification)
+
+### Iteration 13 — `PG_Wire.Backend`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_wire-backend.ads:6:13: warning: no entities of "PG_Wire.Codec" are referenced in spec [-gnatwu]`
+  - `pg_wire-backend.ads:55,66` & `pg_wire-backend.adb:17: (style) redundant parentheses [-gnatyz]`
+  - `pg_wire-backend.adb:103:54: warning: aspect Unreferenced specified for "Payload" [enabled by default]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Wire.Codec` is only needed in `pg_wire-backend.adb`; the `Accepted = (...)` equality expression had redundant outer parentheses under `-gnatyz`; and `Payload` in `Store_Error_Field` is referenced by its `Pre`/`Post` contracts so `pragma Unreferenced (Payload)` is invalid under `-gnatwae`.
+- **Fix / Diff Summary:** Moved `with PG_Wire.Codec; use PG_Wire.Codec;` from `pg_wire-backend.ads` to `pg_wire-backend.adb`, removed redundant outer parentheses around `Accepted = ...`, and removed `pragma Unreferenced (Payload);` from `Store_Error_Field`.
+- **Outcome:** Re-running gates.
+
+### Iteration 14 — `PG_Wire.Backend` (`Decode_Negotiate_Protocol_Version`, `Decode_Row_Description`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_wire-backend.adb:606:43: warning: "Opt" is set by "Decode_CString" but not used after the call`
+  - `pg_wire-backend.adb:1005:43: warning: "Name_Span" is set by "Decode_CString" but not used after the call`
+  - `pg_wire-backend.adb:1020:33: warning: "Fmt" is set by "From_Wire" but not used after the call`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Validation-only passes in `Decode_Negotiate_Protocol_Version` and `Decode_Row_Description` discarded the `Span` output of `Decode_CString` and the `Fmt` output of `From_Wire`, triggering GNATprove's unused-variable warnings under `--warnings=error`. (All proof checks passed.)
+- **Fix / Diff Summary:** Added a `Skip_CString` helper in `pg_wire-backend.adb` for validation-only C-string scanning, validated `Raw_Fmt /= 0 and then Raw_Fmt /= 1` directly in `Decode_Row_Description`, and added a `Pre`/`Post` contract to `Parse_Single_Count`.
+- **Outcome:** Re-running gates.
+
+### Milestone 3 — `PG_Wire.Backend` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (1541/1541 checks proved, 0 unproved)
+- **Test (`alr -n test`):** PASS (`Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend` covering SSL/GSS pre-auth responses with CVE-2021-23222 & CVE-2024-10977 checks, all Authentication* types & SASL mechanism iterator, v3.2 32B/256B and v3.0 4B BackendKeyData, NegotiateProtocolVersion, ParameterStatus, ReadyForQuery, CommandComplete tag parsing, all 18 ErrorResponse/NoticeResponse fields + unknown field tolerance, RowDescription, DataRow, ParameterDescription, CopyResponse text/binary validation, CopyData, NotificationResponse, and FunctionCallResponse)

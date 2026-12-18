@@ -5,11 +5,13 @@ with Interfaces;
 with PG_Wire.Types;
 with PG_Wire.Codec;
 with PG_Wire.Frontend;
+with PG_Wire.Backend;
 
 procedure Test_PG_Wire is
    use PG_Wire.Types;
    use PG_Wire.Codec;
    use PG_Wire.Frontend;
+   use PG_Wire.Backend;
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_16;
    use type Interfaces.Unsigned_32;
@@ -31,6 +33,7 @@ procedure Test_PG_Wire is
    procedure Test_Types;
    procedure Test_Codec;
    procedure Test_Frontend;
+   procedure Test_Backend;
 
    procedure Assert (Cond : Boolean; Msg : String) is
    begin
@@ -446,9 +449,282 @@ procedure Test_PG_Wire is
               "Encode_Function_Call");
    end Test_Frontend;
 
+   procedure Test_Backend is
+      Status     : Wire_Status;
+      Accepted   : Boolean;
+      Auth_M     : Auth_Message;
+      Cur        : Cursor_Index;
+      Rem_Count  : Natural;
+      Has_More   : Boolean;
+      Span_V     : Byte_Span;
+      Key        : Cancel_Key;
+      Neg_Info   : Negotiate_Version_Info;
+      Param_Info : Parameter_Status_Info;
+      Tx         : Transaction_Status;
+      Cmd_Info   : Command_Tag_Info;
+      Err_Fields : Error_Notice_Fields;
+      Err_Entry  : Error_Field_Entry;
+      Row_Info   : Row_Description_Info;
+      Col_Desc   : Column_Description;
+      DR_Info    : Data_Row_Info;
+      N_Val      : Nullable_Span;
+      PD_Info    : Parameter_Description_Info;
+      P_OID      : OID;
+      Copy_Info  : Copy_Response_Info;
+      Col_Fmt    : Format_Code;
+      Notif      : Notification_Info;
+
+      SASL_Pay : constant Octet_Array :=
+        [0, 0, 0, 10]
+        & From_String ("SCRAM-SHA-256-PLUS") & [0]
+        & From_String ("SCRAM-SHA-256") & [0]
+        & From_String ("OAUTHBEARER") & [0, 0];
+      BKD_32   : Octet_Array (1 .. 36) := [others => 16#5A#];
+      Neg_Pay  : constant Octet_Array :=
+        [0, 3, 0, 0, 0, 0, 0, 1]
+        & From_String ("_pq_.test_protocol_negotiation") & [0];
+      PS_Pay   : constant Octet_Array :=
+        From_String ("search_path") & [0]
+        & From_String ("public") & [0];
+      Err_Pay  : constant Octet_Array :=
+        [Character'Pos ('S')] & From_String ("ERROR") & [0]
+        & [Character'Pos ('V')] & From_String ("ERROR") & [0]
+        & [Character'Pos ('C')] & From_String ("22012") & [0]
+        & [Character'Pos ('M')] & From_String ("division by zero") & [0]
+        & [Character'Pos ('Z')] & From_String ("ignored_future") & [0]
+        & [0];
+      Row_Pay  : constant Octet_Array :=
+        [0, 2]
+        & From_String ("id") & [0]
+        & [0, 0, 0, 1, 0, 1, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 1]
+        & From_String ("name") & [0]
+        & [0, 0, 0, 1, 0, 2, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0];
+      DR_Pay   : constant Octet_Array :=
+        [0, 3,
+         0, 0, 0, 4, 0, 0, 0, 42,
+         255, 255, 255, 255,
+         0, 0, 0, 3, 16#61#, 16#62#, 16#63#];
+      PD_Pay   : constant Octet_Array :=
+        [0, 2, 0, 0, 0, 23, 0, 0, 0, 25];
+      Copy_Ok  : constant Octet_Array := [0, 0, 2, 0, 0, 0, 0];
+      Copy_Bad : constant Octet_Array := [0, 0, 2, 0, 0, 0, 1];
+      Notif_Pay : constant Octet_Array :=
+        [0, 0, 1, 0]
+        & From_String ("events") & [0]
+        & From_String ("created") & [0];
+      Empty_Pay : constant Octet_Array (1 .. 0) := [others => 0];
+   begin
+      Decode_SSL_Response ([Character'Pos ('S')], Accepted, Status);
+      Assert (Is_OK (Status) and then Accepted, "SSL 'S' accepted");
+      Decode_SSL_Response ([Character'Pos ('N')], Accepted, Status);
+      Assert (Is_OK (Status) and then not Accepted, "SSL 'N' rejected");
+      Decode_SSL_Response
+        ([Character'Pos ('S'), 16#52#], Accepted, Status);
+      Assert (Status.Error = Buffer_Stuffing_Detected and then not Accepted,
+              "CVE-2021-23222 SSL buffer stuffing detected");
+      Decode_SSL_Response
+        ([Character'Pos ('E'), 0, 0, 0, 4], Accepted, Status);
+      Assert (Status.Error = Untrusted_Pre_Auth_Error and then not Accepted,
+              "CVE-2024-10977 SSL pre-auth error flagged");
+
+      Decode_GSSENC_Response ([Character'Pos ('G')], Accepted, Status);
+      Assert (Is_OK (Status) and then Accepted, "GSS 'G' accepted");
+      Decode_GSSENC_Response ([Character'Pos ('N')], Accepted, Status);
+      Assert (Is_OK (Status) and then not Accepted, "GSS 'N' rejected");
+
+      Assert (Classify_Backend_Tag (Backend_Tag_Authentication) =
+              Msg_Authentication,
+              "Classify 'R'");
+      Assert (Classify_Backend_Tag (Backend_Tag_Ready_For_Query) =
+              Msg_Ready_For_Query,
+              "Classify 'Z'");
+
+      Decode_Authentication ([0, 0, 0, 0], Auth_M, Status);
+      Assert (Is_OK (Status) and then Auth_M.Kind = Auth_Ok, "AuthOk");
+
+      Decode_Authentication
+        ([0, 0, 0, 5, 16#AA#, 16#BB#, 16#CC#, 16#DD#], Auth_M, Status);
+      Assert (Is_OK (Status) and then Auth_M.Kind = Auth_MD5_Password
+              and then Auth_M.MD5_Salt (4) = 16#DD#,
+              "AuthMD5Password");
+
+      Decode_Authentication (SASL_Pay, Auth_M, Status);
+      Assert (Is_OK (Status) and then Auth_M.Kind = Auth_SASL
+              and then Auth_M.SASL_Mech_Count = 3,
+              "AuthSASL 3 mechanisms");
+      Cur := Auth_M.SASL_Mechs_Offset;
+      Next_SASL_Mechanism (SASL_Pay, Cur, Span_V, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Span_Equals (SASL_Pay, Span_V,
+                                    From_String ("SCRAM-SHA-256-PLUS")),
+              "SASL mech 1");
+      Next_SASL_Mechanism (SASL_Pay, Cur, Span_V, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Span_Equals (SASL_Pay, Span_V,
+                                    From_String ("SCRAM-SHA-256")),
+              "SASL mech 2");
+      Next_SASL_Mechanism (SASL_Pay, Cur, Span_V, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Span_Equals (SASL_Pay, Span_V,
+                                    From_String ("OAUTHBEARER")),
+              "SASL mech 3");
+      Next_SASL_Mechanism (SASL_Pay, Cur, Span_V, Has_More, Status);
+      Assert (Is_OK (Status) and then not Has_More, "SASL end");
+
+      Encode_Int32 (BKD_32, 1, 999);
+      Decode_Backend_Key_Data
+        (BKD_32, Protocol_Version_3_2, Key, Status);
+      Assert (Is_OK (Status) and then Key.Backend_PID = 999
+              and then Key.Key_Length = 32,
+              "BackendKeyData v3.2 32-byte key");
+      Decode_Backend_Key_Data
+        (BKD_32, Protocol_Version_3_0, Key, Status);
+      Assert (Status.Error = Invalid_Cancel_Key_Length,
+              "BackendKeyData v3.0 rejects 32-byte key");
+      Decode_Backend_Key_Data
+        (BKD_32 (1 .. 8), Protocol_Version_3_0, Key, Status);
+      Assert (Is_OK (Status) and then Key.Key_Length = 4,
+              "BackendKeyData v3.0 4-byte key");
+
+      Decode_Negotiate_Protocol_Version (Neg_Pay, Neg_Info, Status);
+      Assert (Is_OK (Status)
+              and then Neg_Info.Newest_Version = Protocol_Version_3_0
+              and then Neg_Info.Unrecognized_Count = 1,
+              "NegotiateProtocolVersion");
+      Cur       := Neg_Info.Options_Offset;
+      Rem_Count := Neg_Info.Unrecognized_Count;
+      Next_Unrecognized_Option
+        (Neg_Pay, Cur, Rem_Count, Span_V, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More and then Rem_Count = 0
+              and then Span_Equals
+                         (Neg_Pay, Span_V,
+                          From_String ("_pq_.test_protocol_negotiation")),
+              "NegotiateProtocolVersion option iterator");
+
+      Decode_Parameter_Status (PS_Pay, Param_Info, Status);
+      Assert (Is_OK (Status)
+              and then Span_Equals (PS_Pay, Param_Info.Name,
+                                    From_String ("search_path"))
+              and then Span_Equals (PS_Pay, Param_Info.Value,
+                                    From_String ("public")),
+              "ParameterStatus search_path");
+
+      Decode_Ready_For_Query ([Character'Pos ('T')], Tx, Status);
+      Assert (Is_OK (Status) and then Tx = Tx_In_Transaction,
+              "ReadyForQuery 'T'");
+
+      Decode_Command_Complete
+        (From_String ("INSERT 0 42") & [0], Cmd_Info, Status);
+      Assert (Is_OK (Status) and then Cmd_Info.Kind = Cmd_Insert
+              and then Cmd_Info.Has_Row_Count
+              and then Cmd_Info.Insert_OID = 0
+              and then Cmd_Info.Row_Count = 42,
+              "CommandComplete INSERT 0 42");
+
+      Decode_Command_Complete
+        (From_String ("SELECT 15") & [0], Cmd_Info, Status);
+      Assert (Is_OK (Status) and then Cmd_Info.Kind = Cmd_Select
+              and then Cmd_Info.Row_Count = 15,
+              "CommandComplete SELECT 15");
+
+      Decode_Empty_Frame (Empty_Pay, Status);
+      Assert (Is_OK (Status), "Decode_Empty_Frame");
+
+      Decode_Error_Or_Notice (Err_Pay, Err_Fields, Status);
+      Assert (Is_OK (Status) and then Err_Fields.Field_Count = 5
+              and then Err_Fields.Has_Code
+              and then Span_Equals (Err_Pay, Err_Fields.Code,
+                                    From_String ("22012"))
+              and then Err_Fields.Has_Message
+              and then Span_Equals (Err_Pay, Err_Fields.Message,
+                                    From_String ("division by zero")),
+              "ErrorResponse with unknown field skipped");
+      Cur := Err_Pay'First;
+      Next_Error_Field (Err_Pay, Cur, Err_Entry, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Err_Entry.Code = Err_Field_Severity,
+              "Next_Error_Field severity");
+
+      Decode_Row_Description (Row_Pay, Row_Info, Status);
+      Assert (Is_OK (Status) and then Row_Info.Column_Count = 2,
+              "RowDescription 2 columns");
+      Cur       := Row_Info.Fields_Offset;
+      Rem_Count := Row_Info.Column_Count;
+      Next_Row_Field (Row_Pay, Cur, Rem_Count, Col_Desc, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Col_Desc.Type_OID = OID_Int4
+              and then Col_Desc.Format = Format_Binary,
+              "RowDescription col 1");
+      Next_Row_Field (Row_Pay, Cur, Rem_Count, Col_Desc, Has_More, Status);
+      Assert (Is_OK (Status) and then Has_More
+              and then Col_Desc.Type_OID = OID_Text
+              and then Col_Desc.Format = Format_Text,
+              "RowDescription col 2");
+
+      Decode_Data_Row (DR_Pay, DR_Info, Status);
+      Assert (Is_OK (Status) and then DR_Info.Column_Count = 3,
+              "DataRow 3 columns");
+      Cur       := DR_Info.Columns_Offset;
+      Rem_Count := DR_Info.Column_Count;
+      Next_Data_Column (DR_Pay, Cur, Rem_Count, N_Val, Has_More, Status);
+      Assert (Is_OK (Status) and then not N_Val.Is_Null
+              and then N_Val.Span.Length = 4,
+              "DataRow col 1");
+      Next_Data_Column (DR_Pay, Cur, Rem_Count, N_Val, Has_More, Status);
+      Assert (Is_OK (Status) and then N_Val.Is_Null,
+              "DataRow col 2 NULL");
+      Next_Data_Column (DR_Pay, Cur, Rem_Count, N_Val, Has_More, Status);
+      Assert (Is_OK (Status) and then not N_Val.Is_Null
+              and then Span_Equals (DR_Pay, N_Val.Span,
+                                    From_String ("abc")),
+              "DataRow col 3");
+
+      Decode_Parameter_Description (PD_Pay, PD_Info, Status);
+      Assert (Is_OK (Status) and then PD_Info.Param_Count = 2,
+              "ParameterDescription");
+      Cur       := PD_Info.Params_Offset;
+      Rem_Count := PD_Info.Param_Count;
+      Next_Param_OID (PD_Pay, Cur, Rem_Count, P_OID, Has_More, Status);
+      Assert (Is_OK (Status) and then P_OID = OID_Int4, "Param OID 1");
+
+      Decode_Copy_Response (Copy_Ok, Copy_Info, Status);
+      Assert (Is_OK (Status) and then Copy_Info.Column_Count = 2,
+              "CopyResponse valid text");
+      Cur       := Copy_Info.Formats_Offset;
+      Rem_Count := Copy_Info.Column_Count;
+      Next_Copy_Column_Format
+        (Copy_Ok, Cur, Rem_Count, Col_Fmt, Has_More, Status);
+      Assert (Is_OK (Status) and then Col_Fmt = Format_Text,
+              "CopyResponse col format");
+      Decode_Copy_Response (Copy_Bad, Copy_Info, Status);
+      Assert (Status.Error = Invalid_Copy_Format,
+              "CopyResponse rejects binary column in text mode");
+
+      Decode_Copy_Data (From_String ("row1"), Span_V, Status);
+      Assert (Is_OK (Status) and then Span_V.Length = 4, "CopyData");
+
+      Decode_Notification_Response (Notif_Pay, Notif, Status);
+      Assert (Is_OK (Status) and then Notif.Sender_PID = 256
+              and then Span_Equals (Notif_Pay, Notif.Channel,
+                                    From_String ("events"))
+              and then Span_Equals (Notif_Pay, Notif.Payload,
+                                    From_String ("created")),
+              "NotificationResponse");
+
+      Decode_Function_Call_Response ([255, 255, 255, 255], N_Val, Status);
+      Assert (Is_OK (Status) and then N_Val.Is_Null,
+              "FunctionCallResponse NULL");
+      Decode_Function_Call_Response
+        ([0, 0, 0, 2, 16#4F#, 16#4B#], N_Val, Status);
+      Assert (Is_OK (Status) and then not N_Val.Is_Null
+              and then N_Val.Span.Length = 2,
+              "FunctionCallResponse value");
+   end Test_Backend;
+
 begin
    Test_Types;
    Test_Codec;
    Test_Frontend;
+   Test_Backend;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_PG_Wire;
