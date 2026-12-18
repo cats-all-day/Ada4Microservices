@@ -1,0 +1,33 @@
+name = "http2_router"
+description = "Pure SPARK Gold Sans-I/O HTTP/2 routing and JSON glue library"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["http2", "router", "json", "sans-io", "spark", "verification"]
+
+project-files = ["http2_router.gpr"]
+
+[[depends-on]]
+http2 = "*"
+json_binder = "*"
+json_parser = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+http2 = { path = "../http2" }
+json_binder = { path = "../json_binder" }
+json_parser = { path = "../json_parser" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/http2_router_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_http2_router"]

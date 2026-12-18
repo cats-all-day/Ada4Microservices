@@ -1,0 +1,25 @@
+with "../http2_router.gpr";
+with "http2.gpr";
+with "json_binder.gpr";
+with "json_parser.gpr";
+
+project Http2_Router_Tests is
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("test_http2_router.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("-j0");
+   end Prove;
+
+end Http2_Router_Tests;
