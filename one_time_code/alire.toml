@@ -1,0 +1,41 @@
+name = "one_time_code"
+description = "Pure SPARK Gold Sans-I/O one-time passcode (OTP) authentication crate"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["otp", "auth", "sans-io", "spark", "verification"]
+
+project-files = ["one_time_code.gpr"]
+
+[[depends-on]]
+pg_wire = "*"
+pg_data = "*"
+app_session_management = "*"
+http2 = "*"
+http2_router = "*"
+json_binder = "*"
+json_parser = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
+pg_data = { path = "../postgres_data_access" }
+app_session_management = { path = "../app_session_management" }
+http2 = { path = "../http2" }
+http2_router = { path = "../http2_router" }
+json_binder = { path = "../json_binder" }
+json_parser = { path = "../json_parser" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/one_time_code_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_one_time_code"]
