@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:19
+    environment:
+      POSTGRES_USER: ${PGUSER:-spark_test}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-spark_test_scram_pw}
+      POSTGRES_DB: ${PGDATABASE:-ada4microservices_e2e}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - unix_socket_directories=/run/postgresql
+      - -c
+      - log_connections=on
+    volumes:
+      - pg_data:/var/lib/postgresql
+      - pg_socket:/run/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -h 127.0.0.1 && pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -h /run/postgresql
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  http2_webserver:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/ada4microservices-http2-webserver:e2e
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../http2_webserver/bin:/opt/http2_webserver/bin:ro
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STATIC_ROOT: /app/public
+      SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
+      HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-10000}"
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${PGUSER:-spark_test}
+      PGDATABASE: ${PGDATABASE:-ada4microservices_e2e}
+      PGPASSWORD: ${PGPASSWORD:-spark_test_scram_pw}
+      PG_POOL_SIZE: "${PG_POOL_SIZE:-1}"
+    ports:
+      - "127.0.0.1:${HTTP2_TCP_PORT:-18080}:8080"
+
+  http2_webserver_unix:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/ada4microservices-http2-webserver:e2e
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../http2_webserver/bin:/opt/http2_webserver/bin:ro
+      - pg_socket:/run/postgresql
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STATIC_ROOT: /app/public
+      SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
+      HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-10000}"
+      PG_SOCKET_PATH: /run/postgresql
+      PGPORT: "5432"
+      PGUSER: ${PGUSER:-spark_test}
+      PGDATABASE: ${PGDATABASE:-ada4microservices_e2e}
+      PGPASSWORD: ${PGPASSWORD:-spark_test_scram_pw}
+      PG_POOL_SIZE: "${PG_POOL_SIZE:-1}"
+    ports:
+      - "127.0.0.1:${HTTP2_UNIX_PORT:-18081}:8080"
+
+volumes:
+  pg_data:
+  pg_socket:

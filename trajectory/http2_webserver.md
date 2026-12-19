@@ -301,3 +301,11 @@ fix cycle is recorded here before modifying code.
   - Feature 4b (`SIGTERM` bounded timeout, stalled unfinished `POST` stream with `--shutdown-timeout-ms 500`): PASS (exit code `0` in `0.53s`).
 - **`h2spec v2.6.0 --strict` (`-h 127.0.0.1 -p 8080 --strict --timeout 3`):** PASS — **147 tests, 147 passed, 0 skipped, 0 failed** in `6.4216 seconds` (`SERVER_EXIT=0`).
 - **Audit:** Zero modifications to pure Sans-I/O library crates; zero `pragma Assume`, `Unchecked_Conversion`, or `Unchecked_Access` in `http2_webserver/src/`.
+
+### Iteration 22 — `HTTP2_Webserver.POSIX.Resolve_IPv4` (discovered by real PG 19 Compose E2E)
+- **Gate:** `e2e` (`meta_e2e_testing/test_pg19_e2e.py`, Phase 1)
+- **Check / Message:** `raised GNAT.SOCKETS.HOST_ERROR : [2] Try again: postgres` (container exited with status `1` when started before `postgres` DNS record existed on the Compose network).
+- **Counterexample (if any):** `PGHOST=postgres` resolved via `GNAT.Sockets.Get_Host_By_Name` before `postgres` container started.
+- **Diagnosis:** `Resolve_IPv4` (`http2_webserver-posix.adb:253-257`) only handled `when Socket_Error =>`, leaving `GNAT.Sockets.Host_Error` unhandled. Instead of returning `OK := False` so `PG_Driver` keeps serving `/healthz=200` / `/readyz=503` and retries after `Reconnect_Backoff`, the server crashed on transient DNS failure.
+- **Fix / Diff Summary:** Change `when Socket_Error =>` to `when Socket_Error | Host_Error =>` in `http2_webserver/src/http2_webserver-posix.adb`.
+- **Outcome:** PASS — `build` PASS (9.13s, 0 errors/warnings), `gnatprove --level=2 --mode=all --warnings=error --no-subprojects` PASS (5,946/5,946 checks proved, 0 unproved), `alr test` PASS, and real PostgreSQL 19.0 Compose E2E (`meta_e2e_testing/test_pg19_e2e.py`) PASS (exit code `0`, see `trajectory/meta_e2e_testing.md`).

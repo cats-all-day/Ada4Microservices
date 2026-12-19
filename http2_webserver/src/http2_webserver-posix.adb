@@ -251,7 +251,7 @@ is
          OK := True;
       end;
    exception
-      when Socket_Error =>
+      when Socket_Error | Host_Error =>
          Addr := 0;
          OK   := False;
    end Resolve_IPv4;
