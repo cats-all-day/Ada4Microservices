@@ -18,8 +18,12 @@ with PG_Pooler.Types;
 with PG_Pooler.Pool;
 with PG_Pooler.Wire;
 with PG_Data.Types;
+with JSON_Parser.Types;
+with JSON_Parser.Document;
+with Rate_Limiter.Types;
 with HTTP2_Webserver.Config;    use HTTP2_Webserver.Config;
 with HTTP2_Webserver.App;       use HTTP2_Webserver.App;
+with HTTP2_Webserver.Logger;
 
 procedure Test_HTTP2_Webserver is
    use type Interfaces.Integer_16;
@@ -60,6 +64,8 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Config;
    procedure Test_App_Unit;
    procedure Test_Session_Integration;
+   procedure Test_Rate_Limit_Helpers;
+   procedure Test_Logger;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -260,6 +266,40 @@ procedure Test_HTTP2_Webserver is
       Build_Unix_Socket_Path
         (Make_Config_String (LongP), 5432, Path, OK);
       Check (not OK, "Build_Unix_Socket_Path overlong rejected");
+
+      declare
+         Flag : Boolean;
+      begin
+         Parse_Boolean ("true", Flag, OK);
+         Check (OK and then Flag, "Parse_Boolean true");
+         Parse_Boolean ("TRUE", Flag, OK);
+         Check (OK and then Flag, "Parse_Boolean TRUE");
+         Parse_Boolean ("1", Flag, OK);
+         Check (OK and then Flag, "Parse_Boolean 1");
+         Parse_Boolean ("yes", Flag, OK);
+         Check (OK and then Flag, "Parse_Boolean yes");
+         Parse_Boolean ("On", Flag, OK);
+         Check (OK and then Flag, "Parse_Boolean On");
+         Parse_Boolean ("false", Flag, OK);
+         Check (OK and then not Flag, "Parse_Boolean false");
+         Parse_Boolean ("0", Flag, OK);
+         Check (OK and then not Flag, "Parse_Boolean 0");
+         Parse_Boolean ("NO", Flag, OK);
+         Check (OK and then not Flag, "Parse_Boolean NO");
+         Parse_Boolean ("off", Flag, OK);
+         Check (OK and then not Flag, "Parse_Boolean off");
+         Parse_Boolean ("", Flag, OK);
+         Check (not OK, "Parse_Boolean empty rejected");
+         Parse_Boolean ("maybe", Flag, OK);
+         Check (not OK, "Parse_Boolean invalid rejected");
+         Parse_Boolean ("2", Flag, OK);
+         Check (not OK, "Parse_Boolean 2 rejected");
+      end;
+
+      Check (Default_Runtime_Config.Rate_Limit_Enabled
+               and then Default_Runtime_Config.Rate_Limit_Requests = 100
+               and then Default_Runtime_Config.Rate_Limit_Window_S = 60,
+             "Default rate limit config");
 
       Ada.Text_IO.Put_Line ("PASS: Test_Config");
    end Test_Config;
@@ -629,9 +669,183 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Session_Integration");
    end Test_Session_Integration;
 
+   procedure Test_Rate_Limit_Helpers is
+      Hdrs     : HTTP2.HPACK.Field_List;
+      Meta     : Request_Metadata;
+      Key      : Rate_Limiter.Types.Rate_Key;
+      Table    : Route_Table;
+      M        : Match_Result;
+      Resp_Buf : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes);
+      Resp_Len : Natural;
+   begin
+      Hdrs := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Hdrs, ":method", "GET");
+      Append_Header (Hdrs, ":path", "/api/echo?x=1");
+      Append_Header (Hdrs, "x-forwarded-for", "  203.0.113.10 , 10.0.0.1 ");
+      Append_Header (Hdrs, "x-request-id", "req-abc-123");
+      Append_Header (Hdrs, "x-cloud-trace-context", "trace1/span2;o=1");
+      Extract_Request_Metadata (Hdrs, Meta);
+      Check (Meta.Has_XFF
+               and then HTTP2.Fields.Octets_Equal_String
+                          (Meta.XFF_Client.Data (1 .. Meta.XFF_Client.Length),
+                           "203.0.113.10"),
+             "Extract leftmost trimmed XFF");
+      Check (Meta.Has_Request_ID
+               and then HTTP2.Fields.Octets_Equal_String
+                          (Meta.Request_ID.Data (1 .. Meta.Request_ID.Length),
+                           "req-abc-123"),
+             "Extract x-request-id");
+      Check (Meta.Has_Trace
+               and then HTTP2.Fields.Octets_Equal_String
+                          (Meta.Trace_Context.Data
+                             (1 .. Meta.Trace_Context.Length),
+                           "trace1/span2;o=1"),
+             "Extract x-cloud-trace-context");
+
+      Resolve_Client_Key (Meta, "127.0.0.1", Key);
+      Check (Rate_Limiter.Types.Keys_Equal
+               (Key, Rate_Limiter.Types.Make_Key ("203.0.113.10")),
+             "Resolve_Client_Key prefers XFF");
+
+      --  Empty/whitespace XFF falls back to peer address.
+      Hdrs := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Hdrs, ":method", "GET");
+      Append_Header (Hdrs, ":path", "/");
+      Append_Header (Hdrs, "x-forwarded-for", "  , 10.0.0.1");
+      Extract_Request_Metadata (Hdrs, Meta);
+      Check (not Meta.Has_XFF, "empty leftmost XFF rejected");
+      Resolve_Client_Key (Meta, "192.0.2.5", Key);
+      Check (Rate_Limiter.Types.Keys_Equal
+               (Key, Rate_Limiter.Types.Make_Key ("192.0.2.5")),
+             "Resolve_Client_Key falls back to peer IP");
+      Resolve_Client_Key (Meta, "", Key);
+      Check (Rate_Limiter.Types.Keys_Equal
+               (Key, Rate_Limiter.Types.Make_Key ("unknown")),
+             "Resolve_Client_Key falls back to unknown");
+
+      --  Exemption rules.
+      Build_Route_Table (Default_Static_Prefix, Table);
+      Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
+      Check (Is_Rate_Limit_Exempt (M), "/healthz exempt");
+      Match_Route (Table, Method_GET, Make_Path ("/readyz"), False, M);
+      Check (Is_Rate_Limit_Exempt (M), "/readyz exempt");
+      Match_Route (Table, Method_GET, Make_Path ("/"), False, M);
+      Check (not Is_Rate_Limit_Exempt (M), "/ not exempt");
+      Match_Route (Table, Method_GET, Make_Path ("/missing"), False, M);
+      Check (not Is_Rate_Limit_Exempt (M), "404 not exempt");
+
+      --  429 response builder GET & HEAD.
+      Build_Rate_Limit_Response (7, False, Hdrs, Resp_Buf, Resp_Len);
+      Check (Hdrs.Count = 5, "429 header count");
+      Check (HTTP2.Fields.Octets_Equal_String
+               (Hdrs.Items (1).Value (1 .. Hdrs.Items (1).Value_Len), "429"),
+             "429 status header");
+      Check (HTTP2.Fields.Octets_Equal_String
+               (Hdrs.Items (5).Name (1 .. Hdrs.Items (5).Name_Len),
+                "retry-after")
+               and then HTTP2.Fields.Octets_Equal_String
+                          (Hdrs.Items (5).Value
+                             (1 .. Hdrs.Items (5).Value_Len),
+                           "7"),
+             "429 retry-after header");
+      Check (Body_Contains (Resp_Buf, Resp_Len, """error"":""rate_limited""")
+               and then Body_Contains
+                          (Resp_Buf, Resp_Len, """retry_after"":7"),
+             "429 JSON body");
+
+      Build_Rate_Limit_Response (12, True, Hdrs, Resp_Buf, Resp_Len);
+      Check (Resp_Len = 0 and then Hdrs.Count = 5, "429 HEAD empty body");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Rate_Limit_Helpers");
+   end Test_Rate_Limit_Helpers;
+
+   procedure Test_Logger is
+      use HTTP2_Webserver.Logger;
+
+      TS     : String (1 .. 24);
+      TS_Len : Natural;
+      Buf    : Log_Buffer;
+      Len    : Natural;
+      Entry_Item : Access_Log_Entry;
+
+      procedure Assert_Valid_Single_Line_JSON (S : String; Label : String);
+      procedure Assert_Valid_Single_Line_JSON (S : String; Label : String) is
+         Raw : JSON_Parser.Types.Octet_Array (1 .. S'Length);
+         Doc : JSON_Parser.Document.Document
+           (Max_Nodes => 64, Max_Pool_Bytes => 4_096);
+         Err : JSON_Parser.Types.Parse_Status;
+      begin
+         for Ch of S loop
+            Check (Ch /= ASCII.LF and then Ch /= ASCII.CR,
+                   Label & ": raw newline in JSON line");
+         end loop;
+         for I in 0 .. S'Length - 1 loop
+            Raw (1 + I) :=
+              JSON_Parser.Types.Octet (Character'Pos (S (S'First + I)));
+         end loop;
+         JSON_Parser.Document.Parse (Raw, Doc, Err);
+         Check (JSON_Parser.Types.Is_OK (Err),
+                Label & ": invalid JSON produced");
+      end Assert_Valid_Single_Line_JSON;
+
+      Bad_Path : constant String :=
+        "/foo""bar\baz" & ASCII.LF & ASCII.CR & ASCII.HT & ASCII.NUL
+        & Character'Val (16#1F#) & Character'Val (16#7F#)
+        & Character'Val (16#FF#);
+      Bad_Req  : constant String :=
+        "evil""" & ASCII.LF & "{""severity"":""INFO"",""fake"":true}";
+      UTF8_Msg : constant String :=
+        "caf" & Character'Val (16#C3#) & Character'Val (16#A9#) & " ok";
+   begin
+      Check (Severity_For_Status (200) = Severity_INFO, "200 -> INFO");
+      Check (Severity_For_Status (429) = Severity_WARNING, "429 -> WARNING");
+      Check (Severity_For_Status (503) = Severity_ERROR, "503 -> ERROR");
+
+      Format_UTC_Timestamp (0, 0, TS, TS_Len);
+      Check (TS (1 .. TS_Len) = "1970-01-01T00:00:00.000Z", "epoch ts");
+      Format_UTC_Timestamp (951_782_400, 42, TS, TS_Len);
+      Check (TS (1 .. TS_Len) = "2000-02-29T00:00:00.042Z", "2000 leap day");
+      Format_UTC_Timestamp (1_709_164_800, 999, TS, TS_Len);
+      Check (TS (1 .. TS_Len) = "2024-02-29T00:00:00.999Z", "2024 leap day");
+      Format_UTC_Timestamp (1_797_638_400, 5, TS, TS_Len);
+      Check (TS (1 .. TS_Len) = "2026-12-19T00:00:00.005Z", "2026-12-19 ts");
+
+      Entry_Item := (others => <>);
+      Entry_Item.Severity     := Severity_WARNING;
+      Entry_Item.Unix_Seconds := 1_797_638_400;
+      Entry_Item.Millis       := 123;
+      Entry_Item.Method (1 .. 3) := "GET";
+      Entry_Item.Method_Len   := 3;
+      Entry_Item.Path (1 .. Bad_Path'Length) := Bad_Path;
+      Entry_Item.Path_Len     := Bad_Path'Length;
+      Entry_Item.Status       := 429;
+      Entry_Item.Latency_Ms   := 4;
+      Entry_Item.Bytes_Sent   := 40;
+      Entry_Item.Has_Request_ID := True;
+      Entry_Item.Request_ID (1 .. Bad_Req'Length) := Bad_Req;
+      Entry_Item.Request_ID_Len := Bad_Req'Length;
+      Entry_Item.Has_Trace    := True;
+      Entry_Item.Trace (1 .. 5) := "t1/s2";
+      Entry_Item.Trace_Len    := 5;
+      Entry_Item.Rate_Limited := True;
+      Entry_Item.Retry_After  := 9;
+
+      Format_Access_Log (Entry_Item, Buf, Len);
+      Assert_Valid_Single_Line_JSON (Buf (1 .. Len), "escaped access log");
+
+      Format_Event_Log
+        (Severity_ERROR, 1_797_638_400, 7, "pg_connect_retry",
+         UTF8_Msg & """" & ASCII.LF & "line2", Buf, Len);
+      Assert_Valid_Single_Line_JSON (Buf (1 .. Len), "escaped event log");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Logger");
+   end Test_Logger;
+
 begin
    Test_Config;
    Test_App_Unit;
    Test_Session_Integration;
+   Test_Rate_Limit_Helpers;
+   Test_Logger;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Webserver;

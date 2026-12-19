@@ -14,6 +14,9 @@ is
    Default_PG_User             : constant String   := "postgres";
    Default_PG_Database         : constant String   := "postgres";
    Default_PG_Pool_Size        : constant Positive := 4;
+   Default_Rate_Limit_Enabled  : constant Boolean  := True;
+   Default_Rate_Limit_Requests : constant Positive := 100;
+   Default_Rate_Limit_Window_S : constant Positive := 60;
 
    Max_HTTP_Connections    : constant Positive := 32;
    Max_Active_File_Streams : constant Positive := 32;
@@ -23,6 +26,9 @@ is
    Max_Unix_Socket_Path    : constant Positive := 107;
    Max_Timeout_Ms          : constant Positive := 600_000;
    Max_Echo_Body_Bytes     : constant Positive := 4_096;
+   Max_Rate_Limit_Requests : constant Positive := 1_000_000;
+   Max_Rate_Limit_Window_S : constant Positive := 86_400;
+   Max_Rate_Limit_Entries  : constant Positive := 256;
 
    subtype Port_Number is Positive range 1 .. 65_535;
    subtype PG_Pool_Size_Type is Positive range 1 .. Max_PG_Servers;
@@ -60,6 +66,9 @@ is
       PG_Database         : Config_String     := Empty_Config_String;
       PG_Password         : Config_String     := Empty_Config_String;
       PG_Pool_Size        : PG_Pool_Size_Type := Default_PG_Pool_Size;
+      Rate_Limit_Enabled  : Boolean           := Default_Rate_Limit_Enabled;
+      Rate_Limit_Requests : Positive          := Default_Rate_Limit_Requests;
+      Rate_Limit_Window_S : Positive          := Default_Rate_Limit_Window_S;
    end record;
 
    function Default_Runtime_Config return Runtime_Config;
@@ -78,6 +87,12 @@ is
       Port : out Port_Number;
       OK   : out Boolean)
      with Post => (if not OK then Port = Default_Port);
+
+   procedure Parse_Boolean
+     (Raw : String;
+      Val : out Boolean;
+      OK  : out Boolean)
+     with Post => (if not OK then not Val);
 
    --  Builds a Linux AF_UNIX socket path for PostgreSQL.
    --  Accepts either a direct socket path containing "/.s.PGSQL."

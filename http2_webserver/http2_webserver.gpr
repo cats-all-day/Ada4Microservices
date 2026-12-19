@@ -5,6 +5,7 @@ with "json_parser.gpr";
 with "pg_wire.gpr";
 with "pg_pooler.gpr";
 with "pg_data.gpr";
+with "rate_limiter.gpr";
 
 project Http2_Webserver is
 

@@ -309,3 +309,70 @@ fix cycle is recorded here before modifying code.
 - **Diagnosis:** `Resolve_IPv4` (`http2_webserver-posix.adb:253-257`) only handled `when Socket_Error =>`, leaving `GNAT.Sockets.Host_Error` unhandled. Instead of returning `OK := False` so `PG_Driver` keeps serving `/healthz=200` / `/readyz=503` and retries after `Reconnect_Backoff`, the server crashed on transient DNS failure.
 - **Fix / Diff Summary:** Change `when Socket_Error =>` to `when Socket_Error | Host_Error =>` in `http2_webserver/src/http2_webserver-posix.adb`.
 - **Outcome:** PASS — `build` PASS (9.13s, 0 errors/warnings), `gnatprove --level=2 --mode=all --warnings=error --no-subprojects` PASS (5,946/5,946 checks proved, 0 unproved), `alr test` PASS, and real PostgreSQL 19.0 Compose E2E (`meta_e2e_testing/test_pg19_e2e.py`) PASS (exit code `0`, see `trajectory/meta_e2e_testing.md`).
+
+### Iteration 23 — `HTTP2_Webserver.Server` (rate limiter & logger integration)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-server.adb:36`: `"Protocol_Scope" not declared in "Types"` (actual name is `Error_Scope`)
+  - `http2_webserver-server.adb:523`: `"Settings_Max_Concurrent_Streams" not declared in "Settings"` (lives in `HTTP2.Types`)
+  - `http2_webserver-server.adb:568,678,680,702,726,966`: missing `use type` for `HTTP2.Types.Window_Size`, `HTTP2.Types.UInt24`, and `HTTP2.Types.Error_Scope`.
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Visibility/type-name mismatches when switching `Server` to drive `HTTP2.Connection` directly. All other modified units (`Config`, `App`, `POSIX`, `Logger`, `Env`, `PG_Driver`, `Main`) compiled cleanly on the first attempt. Also `alr -n build` auto-synced the new local `rate_limiter` path pin.
+- **Fix / Diff Summary:** Replace `Protocol_Scope` with `Error_Scope`, add `use type HTTP2.Types.Window_Size;` and `use type HTTP2.Types.UInt24;`, and qualify `HTTP2.Types.Settings_Max_Concurrent_Streams`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 24 — `HTTP2_Webserver.App` (`use HTTP2_Webserver.Config;`)
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-app.adb:13`: `error: "HTTP2_Webserver" is not visible` (`use HTTP2_Webserver.Config;` in context clause)
+  - `http2_webserver-app.adb:643`: `error: "Max_Echo_Body_Bytes" is not visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Moving `with HTTP2_Webserver.Config;` to `app.ads` left `use HTTP2_Webserver.Config;` in `app.adb`'s context clause, where the parent package name is not yet directly visible.
+- **Fix / Diff Summary:** Move `use HTTP2_Webserver.Config;` from `app.adb`'s context clause into the declarative part of `package body HTTP2_Webserver.App`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 25 — `HTTP2_Webserver.App` (`Extract_Leftmost_XFF` & `Resolve_Client_Key`)
+- **Gate:** `gnatprove` (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`)
+- **Check / Message:**
+  - `http2_webserver-app.adb:490:24: medium: array index check might fail` (`Val (Last_Idx)`)
+  - `http2_webserver-app.adb:557:56: medium: "Buf" might not be initialized`
+- **Counterexample (if any):** Provers reached time limit on line 490 (`while` loop missing `Loop_Invariant`).
+- **Diagnosis:**
+  1. `Extract_Leftmost_XFF`'s two `while` loops had `Loop_Variant`s without `Loop_Invariant`s bounding `First_Idx` and `Last_Idx` inside `Val'Range`.
+  2. `Resolve_Client_Key` filled `Buf` element-by-element in a loop without initializing `Buf := [others => 0]`, triggering flow check.
+  - All other checks across `Config`, `App`, `Client_Rate_Table`, and `Client_Rate_Limiter` proved 100% cleanly!
+- **Fix / Diff Summary:**
+  1. Add `pragma Loop_Invariant (First_Idx in Val'First .. Last_Idx + 1);` and `pragma Loop_Invariant (Last_Idx in First_Idx .. Val'Last);` to `Extract_Leftmost_XFF` (plus `and then Last_Idx in Val'Range` / `First_Idx in Val'Range` — keep `First_Idx >= Val'First and Last_Idx <= Val'Last`).
+  2. Initialize `Buf := [others => 0];` in `Resolve_Client_Key`.
+- **Outcome:** Pending re-run of `build`, `gnatprove`, and `test`.
+
+### Iteration 26 — `Test_HTTP2_Webserver` (`tests/src/test_http2_webserver.adb`)
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:**
+  - `test_http2_webserver.adb:747,751: (style) line too long: 80 [-gnatyM]`
+  - `test_http2_webserver.adb:762`: `"Parse_Error" not declared in "Types"` (actual: `Error_Kind`)
+  - `test_http2_webserver.adb:774`: `"Document_State" not declared in "Document"` (actual: `Document (Max_Nodes, Max_Pool_Bytes)`)
+  - `test_http2_webserver.adb:786`: `no selector "Code" for type "Parse_Status"` (actual: `Is_OK (Err)` / `Err.Error`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Wrong `json_parser` type/selector names in the new `Test_Logger` helper plus two 80-col lines in `Test_Rate_Limit_Helpers`.
+- **Fix / Diff Summary:** Wrap lines 747 and 751; use `JSON_Parser.Document.Document (Max_Nodes => 64, Max_Pool_Bytes => 4_096)` and `JSON_Parser.Types.Is_OK (Err)`.
+- **Outcome:** Pending re-run of `alr -n test`.
+
+### Milestone 8 — Rate Limiter & Structured JSON Logging Integration (PASS)
+- **Dependencies:** Added local `rate_limiter` path pin (`http2_webserver/alire.toml`, `http2_webserver.gpr`, `tests/http2_webserver_tests.gpr`). Zero edits to any of the 9 existing pure Sans-I/O library crates.
+- **Pure SPARK Core (`Config` & `App`):**
+  - `Config`: `Rate_Limit_Enabled`, `Rate_Limit_Requests`, `Rate_Limit_Window_S` defaults/bounds and pure SPARK `Parse_Boolean`.
+  - `App`: `Client_Rate_Table` (`Max_Entries => 256`), `Client_Rate_Limiter`, `Request_Metadata`, `Extract_Request_Metadata` (leftmost trimmed `X-Forwarded-For`, `x-request-id`, `x-cloud-trace-context`, `:method`, `:path`), `Resolve_Client_Key`, `Is_Rate_Limit_Exempt` (`/healthz` and `/readyz`), and `Build_Rate_Limit_Response` (`429`, `retry-after`, JSON body).
+- **Thin I/O Shell (`SPARK_Mode => Off`):**
+  - `POSIX`: peer IPv4 capture in `Accept_Client`, `Current_Wall_Time`, `Current_Unix_Seconds`, unbuffered `Write_Stdout`.
+  - `Logger`: zero-heap single-line JSON access & event logger with RFC 3339 UTC timestamps (`YYYY-MM-DDTHH:MM:SS.mmmZ`) and RFC 8259 + UTF-8 escaping (control bytes, quotes, backslashes, invalid high bytes).
+  - `Env`: `RATE_LIMIT_ENABLED`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS` (+ CLI flags) and JSON config error logging (no secrets).
+  - `PG_Driver`: structured JSON logs for connect retries, auth failures, disconnects, and pool errors (never logging passwords/credentials).
+  - `Server`: drives `HTTP2.Connection` directly to capture raw request metadata, enforce rate limiting (exempting `/healthz` and `/readyz`), emit exactly one JSON access log per completed request, and preserve two-phase `GOAWAY` `SIGTERM` graceful drain.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (9.29s, 0 errors, 0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**6,331/6,331 checks proved**, 0 unproved, 0 justified, 0 warnings, 0 `pragma Assume`).
+- **Test (`alr -n test`):** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `Test_Rate_Limit_Helpers`, `Test_Logger` with `JSON_Parser.Document.Parse` validation).
+- **Live E2E Verification (`e2e_rate_limit_logging.py`):** PASS
+  - Enabled (`RATE_LIMIT_REQUESTS=3 RATE_LIMIT_WINDOW_SECONDS=10 PGPORT=19999 PGPASSWORD=super_secret_pw_do_not_log`): `/healthz`=200, `/readyz`=503, 3x `/` allowed (200), 4th `/` throttled (429 + `retry-after` + JSON body), distinct XFF allowed (200), throttled XFF still gets `/healthz`=200 and `/readyz`=503, untrusted quote/backslash/brace path & header cleanly JSON-escaped (404), raw LF header rejected with RFC 9113 `RST_STREAM`, PG connect retry logged as `WARNING`, `SIGTERM` clean exit `0`, 0 secret leaks, 17/17 stdout lines valid single-line JSON.
+  - Disabled (`RATE_LIMIT_ENABLED=false`): 5/5 allowed (200), `SIGTERM` clean exit `0`, valid JSON logs.
+- **Anti-cheating audit:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access` in `http2_webserver/src/` and `rate_limiter/src/`; 0 `SPARK_Mode => Off` in `rate_limiter/src/`; 0 modifications to the 9 frozen pure Sans-I/O library crates.

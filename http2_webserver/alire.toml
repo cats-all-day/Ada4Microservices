@@ -19,6 +19,7 @@ json_parser = "*"
 pg_wire = "*"
 pg_pooler = "*"
 pg_data = "*"
+rate_limiter = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
@@ -29,6 +30,7 @@ json_parser = { path = "../json_parser" }
 pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
 pg_pooler = { path = "../postgres_connection_pooler" }
 pg_data = { path = "../postgres_data_access" }
+rate_limiter = { path = "../rate_limiter" }
 
 [[actions]]
 type = "test"
