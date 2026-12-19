@@ -1,0 +1,39 @@
+name = "app_session_management"
+description = "Pure SPARK Gold Sans-I/O opaque session lifecycle and HTTP cookie crate"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+tags = ["session", "cookies", "http2", "sans-io", "spark", "verification"]
+
+project-files = ["app_session_management.gpr"]
+
+[[depends-on]]
+pg_wire = "*"
+pg_data = "*"
+http2 = "*"
+http2_router = "*"
+json_binder = "*"
+json_parser = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
+pg_data = { path = "../postgres_data_access" }
+http2 = { path = "../http2" }
+http2_router = { path = "../http2_router" }
+json_binder = { path = "../json_binder" }
+json_parser = { path = "../json_parser" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/app_session_management_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_app_session_management"]
