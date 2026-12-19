@@ -222,6 +222,22 @@ For downstream crates with large upstream dependency trees (`app_session_managem
 
 ---
 
+### 4. Project Roadmap
+
+1. Authentication & Authorization (OAuth 2.0 Resource Server) (method-level security)
+
+2. RESP3 Wire Protocol Support
+
+3. Minimal command set for interfacing with Valkey (Redis not a direct integration target, though likely comes along for free)
+
+4. TLS Support (via isolated proven library integration e.g. s2n-tls + AWS-LC)
+
+5. Standalone Postgres Connection Pooler application with TLS Support
+
+6. SPARK Platinum for `postgres_connection_pooler/`, `json_binder/`, `http2_router/`, method-level security implementation in item 1
+
+---
+
 ### Licensing
 
 - Released into the public domain under **The Unlicense** (see [`LICENSE.txt`](LICENSE.txt)); all 11 crate `alire.toml` manifests declare `licenses = "Unlicense"`.
