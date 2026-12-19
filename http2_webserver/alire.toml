@@ -5,7 +5,7 @@ version = "0.2.0-dev"
 authors = ["SPARK Developer"]
 maintainers = ["SPARK Developer <spark@example.com>"]
 maintainers-logins = ["spark-dev"]
-licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+licenses = "Unlicense"
 tags = ["http2", "h2c", "serverless", "postgres", "spark", "verification"]
 
 project-files = ["http2_webserver.gpr"]

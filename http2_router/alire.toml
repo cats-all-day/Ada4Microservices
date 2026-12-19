@@ -5,7 +5,7 @@ version = "0.1.0-dev"
 authors = ["SPARK Developer"]
 maintainers = ["SPARK Developer <spark@example.com>"]
 maintainers-logins = ["spark-dev"]
-licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+licenses = "Unlicense"
 tags = ["http2", "router", "json", "sans-io", "spark", "verification"]
 
 project-files = ["http2_router.gpr"]

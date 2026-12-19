@@ -5,7 +5,7 @@ version = "0.1.0-dev"
 authors = ["SPARK Developer"]
 maintainers = ["SPARK Developer <spark@example.com>"]
 maintainers-logins = ["spark-dev"]
-licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+licenses = "Unlicense"
 tags = ["session", "cookies", "http2", "sans-io", "spark", "verification"]
 
 project-files = ["app_session_management.gpr"]
