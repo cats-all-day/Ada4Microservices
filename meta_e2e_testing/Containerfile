@@ -1,0 +1,24 @@
+# Minimal runtime image for http2_webserver E2E integration testing.
+# The statically located executable is bind-mounted at /opt/http2_webserver/bin/http2_webserver
+# and links only against glibc (libc.so.6), matching Ubuntu 24.04 LTS (GLIBC 2.39).
+FROM docker.io/library/ubuntu:24.04
+
+ARG USER_NAME=appuser
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && (groupdel ubuntu 2>/dev/null || true) \
+    && groupadd --gid "${USER_GID}" "${USER_NAME}" \
+    && useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /usr/sbin/nologin "${USER_NAME}" \
+    && mkdir -p /app/public /opt/http2_webserver/bin \
+    && chown -R "${USER_UID}:${USER_GID}" /app
+
+COPY --chown=1000:1000 public/index.txt /app/public/index.txt
+
+WORKDIR /app
+USER ${USER_NAME}
+
+EXPOSE 8080
+
+ENTRYPOINT ["/opt/http2_webserver/bin/http2_webserver"]
