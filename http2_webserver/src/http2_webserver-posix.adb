@@ -127,6 +127,25 @@ is
       Len : size_t) return ptrdiff_t
      with Import => True, Convention => C, External_Name => "read";
 
+   function C_Write
+     (FD  : int;
+      Buf : System.Address;
+      Len : size_t) return ptrdiff_t
+     with Import => True, Convention => C, External_Name => "write";
+
+   CLOCK_REALTIME : constant int := 0;
+
+   type C_Timespec is record
+      Tv_Sec  : long := 0;
+      Tv_Nsec : long := 0;
+   end record
+     with Convention => C;
+
+   function C_Clock_Gettime
+     (Clk_ID : int;
+      TP     : System.Address) return int
+     with Import => True, Convention => C, External_Name => "clock_gettime";
+
    function C_Shutdown
      (FD  : int;
       How : int) return int
@@ -329,23 +348,90 @@ is
       OK := True;
    end Create_TCP_Listener;
 
+   procedure Format_IPv4_Addr
+     (Net_Addr : unsigned;
+      Output   : out String;
+      Out_Len  : out Natural);
+
+   procedure Format_IPv4_Addr
+     (Net_Addr : unsigned;
+      Output   : out String;
+      Out_Len  : out Natural)
+   is
+      V   : constant Unsigned_32 := Unsigned_32 (Net_Addr);
+      Pos : Natural := 0;
+
+      procedure Append_Octet (Byte_Val : Unsigned_32);
+      procedure Append_Octet (Byte_Val : Unsigned_32) is
+         B : constant Natural := Natural (Byte_Val and 16#FF#);
+      begin
+         if B >= 100 then
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + B / 100);
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + (B / 10) mod 10);
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + B mod 10);
+         elsif B >= 10 then
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + B / 10);
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + B mod 10);
+         else
+            Pos := Pos + 1;
+            Output (Output'First + Pos - 1) :=
+              Character'Val (Character'Pos ('0') + B);
+         end if;
+      end Append_Octet;
+   begin
+      Output  := [others => ' '];
+      Out_Len := 0;
+      if Output'Length < 15 then
+         return;
+      end if;
+      Append_Octet (V);
+      Pos := Pos + 1;
+      Output (Output'First + Pos - 1) := '.';
+      Append_Octet (Shift_Right (V, 8));
+      Pos := Pos + 1;
+      Output (Output'First + Pos - 1) := '.';
+      Append_Octet (Shift_Right (V, 16));
+      Pos := Pos + 1;
+      Output (Output'First + Pos - 1) := '.';
+      Append_Octet (Shift_Right (V, 24));
+      Out_Len := Pos;
+   end Format_IPv4_Addr;
+
    procedure Accept_Client
      (Listen_FD   : FD_Type;
       Client_FD   : out FD_Type;
+      Peer_IP     : out String;
+      Peer_IP_Len : out Natural;
       Would_Block : out Boolean;
       OK          : out Boolean)
    is
-      Sock    : FD_Type;
-      One     : aliased int := 1;
-      Err     : int;
-      NB_OK   : Boolean;
-      Ignored : int;
+      Sock      : FD_Type;
+      One       : aliased int := 1;
+      Peer_Addr : aliased Sockaddr_In :=
+        (Sin_Family => 0, Sin_Port => 0, Sin_Addr => 0,
+         Sin_Zero => [others => 0]);
+      Addr_Len  : aliased Sockaddr_Len := Sockaddr_Len (Peer_Addr'Size / 8);
+      Err       : int;
+      NB_OK     : Boolean;
+      Ignored   : int;
    begin
       Client_FD   := Invalid_FD;
+      Peer_IP     := [others => ' '];
+      Peer_IP_Len := 0;
       Would_Block := False;
       OK          := False;
 
-      Sock := C_Accept (Listen_FD, System.Null_Address, System.Null_Address);
+      Sock := C_Accept (Listen_FD, Peer_Addr'Address, Addr_Len'Address);
       if Sock < 0 then
          Err := Last_Errno;
          if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
@@ -365,6 +451,21 @@ is
         (Sock, IPPROTO_TCP, TCP_NODELAY,
          One'Address, Sockaddr_Len (One'Size / 8));
       pragma Unreferenced (Ignored);
+
+      if Peer_Addr.Sin_Family = unsigned_short (AF_INET)
+        and then Peer_IP'Length >= 15
+      then
+         Format_IPv4_Addr (Peer_Addr.Sin_Addr, Peer_IP, Peer_IP_Len);
+      elsif Peer_IP'Length >= 7 then
+         declare
+            Unk : constant String := "unknown";
+         begin
+            for I in 0 .. Unk'Length - 1 loop
+               Peer_IP (Peer_IP'First + I) := Unk (Unk'First + I);
+            end loop;
+            Peer_IP_Len := Unk'Length;
+         end;
+      end if;
 
       Client_FD := Sock;
       OK        := True;
@@ -898,5 +999,63 @@ is
       Close (FD);
       OK := True;
    end Read_Random_Bytes;
+
+   procedure Current_Wall_Time
+     (Unix_Seconds : out Interfaces.Integer_64;
+      Millis       : out Natural)
+   is
+      TS : aliased C_Timespec;
+   begin
+      if C_Clock_Gettime (CLOCK_REALTIME, TS'Address) = 0
+        and then TS.Tv_Sec >= 0
+      then
+         Unix_Seconds := Integer_64 (TS.Tv_Sec);
+         if TS.Tv_Nsec >= 0 and then TS.Tv_Nsec < 1_000_000_000 then
+            Millis := Natural (TS.Tv_Nsec / 1_000_000);
+         else
+            Millis := 0;
+         end if;
+      else
+         Unix_Seconds := 0;
+         Millis       := 0;
+      end if;
+   end Current_Wall_Time;
+
+   function Current_Unix_Seconds return Interfaces.Integer_64 is
+      Sec : Integer_64;
+      Ms  : Natural;
+   begin
+      Current_Wall_Time (Sec, Ms);
+      if Sec < 0 then
+         return 0;
+      end if;
+      return Sec;
+   end Current_Unix_Seconds;
+
+   procedure Write_Stdout
+     (Buf : String;
+      Len : Natural)
+   is
+      Written : Natural := 0;
+      RC      : ptrdiff_t;
+      Err     : int;
+   begin
+      if Len = 0 or else Len > Buf'Length then
+         return;
+      end if;
+
+      while Written < Len loop
+         RC := C_Write
+           (1, Buf (Buf'First + Written)'Address, size_t (Len - Written));
+         if RC > 0 then
+            Written := Written + Natural (RC);
+         elsif RC = 0 then
+            exit;
+         else
+            Err := Last_Errno;
+            exit when Err /= EINTR;
+         end if;
+      end loop;
+   end Write_Stdout;
 
 end HTTP2_Webserver.POSIX;

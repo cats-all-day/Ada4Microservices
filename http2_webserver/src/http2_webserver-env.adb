@@ -2,7 +2,7 @@
 
 with Ada.Command_Line;
 with Ada.Environment_Variables;
-with Ada.Text_IO;
+with HTTP2_Webserver.Logger;
 
 package body HTTP2_Webserver.Env
   with SPARK_Mode => Off
@@ -36,10 +36,11 @@ is
       package EV renames Ada.Environment_Variables;
       package CL renames Ada.Command_Line;
 
-      Valid : Boolean;
-      Port  : Port_Number;
-      Num   : Positive;
-      Idx   : Positive := 1;
+      Valid  : Boolean;
+      Flag   : Boolean;
+      Port   : Port_Number;
+      Num    : Positive;
+      Idx    : Positive := 1;
    begin
       Cfg := Default_Runtime_Config;
       OK  := False;
@@ -47,7 +48,8 @@ is
       if EV.Exists ("HOST") and then EV.Value ("HOST") /= "" then
          Set_CS (Cfg.Host, EV.Value ("HOST"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid HOST length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error", "Invalid HOST length");
             return;
          end if;
       end if;
@@ -55,7 +57,9 @@ is
       if EV.Exists ("PORT") and then EV.Value ("PORT") /= "" then
          Parse_Port (EV.Value ("PORT"), Port, Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PORT: " & EV.Value ("PORT"));
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PORT: " & EV.Value ("PORT"));
             return;
          end if;
          Cfg.Port := Port;
@@ -64,7 +68,9 @@ is
       if EV.Exists ("STATIC_ROOT") and then EV.Value ("STATIC_ROOT") /= "" then
          Set_CS (Cfg.Static_Root, EV.Value ("STATIC_ROOT"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid STATIC_ROOT length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid STATIC_ROOT length");
             return;
          end if;
       end if;
@@ -75,7 +81,9 @@ is
          Parse_Positive_Bounded
            (EV.Value ("SHUTDOWN_TIMEOUT_MS"), 1, Max_Timeout_Ms, Num, Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid SHUTDOWN_TIMEOUT_MS");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid SHUTDOWN_TIMEOUT_MS");
             return;
          end if;
          Cfg.Shutdown_Timeout_Ms := Num;
@@ -87,10 +95,55 @@ is
          Parse_Positive_Bounded
            (EV.Value ("HTTP2_IDLE_TIMEOUT_MS"), 1, Max_Timeout_Ms, Num, Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid HTTP2_IDLE_TIMEOUT_MS");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid HTTP2_IDLE_TIMEOUT_MS");
             return;
          end if;
          Cfg.Idle_Timeout_Ms := Num;
+      end if;
+
+      if EV.Exists ("RATE_LIMIT_ENABLED")
+        and then EV.Value ("RATE_LIMIT_ENABLED") /= ""
+      then
+         Parse_Boolean (EV.Value ("RATE_LIMIT_ENABLED"), Flag, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid RATE_LIMIT_ENABLED");
+            return;
+         end if;
+         Cfg.Rate_Limit_Enabled := Flag;
+      end if;
+
+      if EV.Exists ("RATE_LIMIT_REQUESTS")
+        and then EV.Value ("RATE_LIMIT_REQUESTS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("RATE_LIMIT_REQUESTS"),
+            1, Max_Rate_Limit_Requests, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid RATE_LIMIT_REQUESTS");
+            return;
+         end if;
+         Cfg.Rate_Limit_Requests := Num;
+      end if;
+
+      if EV.Exists ("RATE_LIMIT_WINDOW_SECONDS")
+        and then EV.Value ("RATE_LIMIT_WINDOW_SECONDS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("RATE_LIMIT_WINDOW_SECONDS"),
+            1, Max_Rate_Limit_Window_S, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid RATE_LIMIT_WINDOW_SECONDS");
+            return;
+         end if;
+         Cfg.Rate_Limit_Window_S := Num;
       end if;
 
       if EV.Exists ("PG_SOCKET_PATH")
@@ -98,7 +151,9 @@ is
       then
          Set_CS (Cfg.PG_Host, EV.Value ("PG_SOCKET_PATH"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PG_SOCKET_PATH length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PG_SOCKET_PATH length");
             return;
          end if;
          Cfg.PG_Mode := PG_Unix;
@@ -108,7 +163,9 @@ is
          begin
             Set_CS (Cfg.PG_Host, H, Valid);
             if not Valid then
-               Ada.Text_IO.Put_Line ("Invalid PGHOST length");
+               Logger.Log_Event
+                 (Logger.Severity_ERROR, "config_error",
+                  "Invalid PGHOST length");
                return;
             end if;
             Cfg.PG_Mode :=
@@ -119,7 +176,8 @@ is
       if EV.Exists ("PGPORT") and then EV.Value ("PGPORT") /= "" then
          Parse_Port (EV.Value ("PGPORT"), Port, Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PGPORT");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error", "Invalid PGPORT");
             return;
          end if;
          Cfg.PG_Port := Port;
@@ -128,7 +186,8 @@ is
       if EV.Exists ("PGUSER") and then EV.Value ("PGUSER") /= "" then
          Set_CS (Cfg.PG_User, EV.Value ("PGUSER"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PGUSER length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error", "Invalid PGUSER length");
             return;
          end if;
       end if;
@@ -136,7 +195,9 @@ is
       if EV.Exists ("PGDATABASE") and then EV.Value ("PGDATABASE") /= "" then
          Set_CS (Cfg.PG_Database, EV.Value ("PGDATABASE"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PGDATABASE length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PGDATABASE length");
             return;
          end if;
       end if;
@@ -144,7 +205,9 @@ is
       if EV.Exists ("PGPASSWORD") then
          Set_CS (Cfg.PG_Password, EV.Value ("PGPASSWORD"), Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PGPASSWORD length");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PGPASSWORD length");
             return;
          end if;
       end if;
@@ -155,7 +218,8 @@ is
          Parse_Positive_Bounded
            (EV.Value ("PG_POOL_SIZE"), 1, Max_PG_Servers, Num, Valid);
          if not Valid then
-            Ada.Text_IO.Put_Line ("Invalid PG_POOL_SIZE");
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error", "Invalid PG_POOL_SIZE");
             return;
          end if;
          Cfg.PG_Pool_Size := PG_Pool_Size_Type (Num);
@@ -166,7 +230,9 @@ is
             Arg : constant String := CL.Argument (Idx);
          begin
             if Idx = CL.Argument_Count then
-               Ada.Text_IO.Put_Line ("Missing value for option: " & Arg);
+               Logger.Log_Event
+                 (Logger.Severity_ERROR, "config_error",
+                  "Missing value for option: " & Arg);
                return;
             end if;
             declare
@@ -222,13 +288,34 @@ is
                   if Valid then
                      Cfg.Idle_Timeout_Ms := Num;
                   end if;
+               elsif Arg = "--rate-limit-enabled" then
+                  Parse_Boolean (Val, Flag, Valid);
+                  if Valid then
+                     Cfg.Rate_Limit_Enabled := Flag;
+                  end if;
+               elsif Arg = "--rate-limit-requests" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Rate_Limit_Requests, Num, Valid);
+                  if Valid then
+                     Cfg.Rate_Limit_Requests := Num;
+                  end if;
+               elsif Arg = "--rate-limit-window-seconds" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Rate_Limit_Window_S, Num, Valid);
+                  if Valid then
+                     Cfg.Rate_Limit_Window_S := Num;
+                  end if;
                else
-                  Ada.Text_IO.Put_Line ("Unknown option: " & Arg);
+                  Logger.Log_Event
+                    (Logger.Severity_ERROR, "config_error",
+                     "Unknown option: " & Arg);
                   return;
                end if;
 
                if not Valid then
-                  Ada.Text_IO.Put_Line ("Invalid value for " & Arg);
+                  Logger.Log_Event
+                    (Logger.Severity_ERROR, "config_error",
+                     "Invalid value for " & Arg);
                   return;
                end if;
                Idx := Idx + 2;

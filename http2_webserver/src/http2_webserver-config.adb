@@ -35,7 +35,10 @@ is
          PG_User             => Make_Config_String (Default_PG_User),
          PG_Database         => Make_Config_String (Default_PG_Database),
          PG_Password         => Empty_Config_String,
-         PG_Pool_Size        => Default_PG_Pool_Size);
+         PG_Pool_Size        => Default_PG_Pool_Size,
+         Rate_Limit_Enabled  => Default_Rate_Limit_Enabled,
+         Rate_Limit_Requests => Default_Rate_Limit_Requests,
+         Rate_Limit_Window_S => Default_Rate_Limit_Window_S);
    end Default_Runtime_Config;
 
    procedure Parse_Positive_Bounded
@@ -94,6 +97,55 @@ is
          OK   := False;
       end if;
    end Parse_Port;
+
+   function To_Lower_ASCII (Ch : Character) return Character is
+     (if Ch in 'A' .. 'Z' then
+        Character'Val (Character'Pos (Ch) + 32)
+      else Ch);
+
+   function Equals_Ignore_Case (Left : String; Right : String) return Boolean;
+
+   function Equals_Ignore_Case (Left : String; Right : String) return Boolean
+   is
+   begin
+      if Left'Length /= Right'Length then
+         return False;
+      end if;
+      for I in 0 .. Left'Length - 1 loop
+         if To_Lower_ASCII (Left (Left'First + I)) /=
+           To_Lower_ASCII (Right (Right'First + I))
+         then
+            return False;
+         end if;
+      end loop;
+      return True;
+   end Equals_Ignore_Case;
+
+   procedure Parse_Boolean
+     (Raw : String;
+      Val : out Boolean;
+      OK  : out Boolean)
+   is
+   begin
+      if Equals_Ignore_Case (Raw, "true")
+        or else Raw = "1"
+        or else Equals_Ignore_Case (Raw, "yes")
+        or else Equals_Ignore_Case (Raw, "on")
+      then
+         Val := True;
+         OK  := True;
+      elsif Equals_Ignore_Case (Raw, "false")
+        or else Raw = "0"
+        or else Equals_Ignore_Case (Raw, "no")
+        or else Equals_Ignore_Case (Raw, "off")
+      then
+         Val := False;
+         OK  := True;
+      else
+         Val := False;
+         OK  := False;
+      end if;
+   end Parse_Boolean;
 
    function Contains_Socket_Marker (CS : Config_String) return Boolean;
 

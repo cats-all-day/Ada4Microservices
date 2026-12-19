@@ -7,6 +7,7 @@ with PG_Wire.Crypto;
 with PG_Wire.Backend;
 with PG_Wire.Frontend;
 with PG_Pooler.Wire;
+with HTTP2_Webserver.Logger;
 
 package body HTTP2_Webserver.PG_Driver
   with SPARK_Mode => Off
@@ -311,11 +312,20 @@ is
       B_Idx : Positive)
    is
       B       : Backend_Slot renames Drv.Backends (B_Idx);
+      Prev_St : constant Backend_Slot_State := B.State;
       Has_C   : Boolean;
       C_Id    : PG_Pooler.Types.Client_Id;
       Q_Found : Boolean;
       Q_Idx   : Positive;
    begin
+      if not Drv.Shutting_Down
+        and then Prev_St in Slot_Authenticating | Slot_Ready
+      then
+         Logger.Log_Event
+           (Logger.Severity_ERROR, "pg_backend_disconnected",
+            "PostgreSQL backend slot disconnected; scheduling reconnect");
+      end if;
+
       POSIX.Close_FD (B.FD);
       if B.Registered then
          PG_Pooler.Pool.Disconnect_Server
@@ -401,6 +411,9 @@ is
          Build_Unix_Socket_Path
            (Drv.Cfg.PG_Host, Drv.Cfg.PG_Port, Sock_Path, Path_OK);
          if not Path_OK then
+            Logger.Log_Event
+              (Logger.Severity_WARNING, "pg_connect_retry",
+               "Invalid PostgreSQL Unix socket path; retrying");
             B.Reconnect_At := Clock + Reconnect_Backoff;
             return;
          end if;
@@ -413,6 +426,9 @@ is
       end if;
 
       if not OK then
+         Logger.Log_Event
+           (Logger.Severity_WARNING, "pg_connect_retry",
+            "PostgreSQL backend connect failed; retrying");
          B.Reconnect_At := Clock + Reconnect_Backoff;
          return;
       end if;
@@ -503,6 +519,9 @@ is
                      return;
 
                   when PG_Pooler.Types.Client_Act_Queue_Full =>
+                     Logger.Log_Event
+                       (Logger.Severity_ERROR, "pg_pool_error",
+                        "PostgreSQL pool wait queue full");
                      if not Q.Orphaned then
                         Enqueue_Error_Reply
                           (Drv, Q.HTTP_Conn, Q.Stream_ID,
@@ -516,6 +535,9 @@ is
                   when PG_Pooler.Types.Client_Act_Close_Client
                      | PG_Pooler.Types.Client_Act_Close_Both
                      | PG_Pooler.Types.Client_Act_None =>
+                     Logger.Log_Event
+                       (Logger.Severity_ERROR, "pg_pool_error",
+                        "PostgreSQL pool rejected client frame");
                      if not Q.Orphaned then
                         Enqueue_Error_Reply
                           (Drv, Q.HTTP_Conn, Q.Stream_ID,
@@ -772,6 +794,9 @@ is
                Process_Auth_Frame
                  (Drv, B_Idx, Kind, B.Rx_Buf (Pay_First .. Pay_Last), Auth_OK);
                if not Auth_OK then
+                  Logger.Log_Event
+                    (Logger.Severity_ERROR, "pg_auth_failed",
+                     "PostgreSQL backend authentication failed");
                   Drop_Backend (Drv, B_Idx);
                   return;
                end if;
@@ -818,6 +843,9 @@ is
 
                   when PG_Pooler.Types.Backend_Act_Forward_And_Taint
                      | PG_Pooler.Types.Backend_Act_Taint_Server =>
+                     Logger.Log_Event
+                       (Logger.Severity_ERROR, "pg_pool_error",
+                        "PostgreSQL backend tainted; recycling connection");
                      if Res.Has_Target_Client then
                         Find_Query_By_Client
                           (Drv, Res.Target_Client, Q_Found, Q_Idx);
@@ -1080,6 +1108,9 @@ is
                if B.State = Slot_Connecting then
                   POSIX.Check_Connect_Complete (B.FD, ConnOK);
                   if not ConnOK then
+                     Logger.Log_Event
+                       (Logger.Severity_WARNING, "pg_connect_retry",
+                        "PostgreSQL async connect failed; retrying");
                      Drop_Backend (Drv, B_Idx);
                   else
                      Send_Startup_Packet (Drv, B_Idx, StartOK);

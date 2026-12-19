@@ -44,6 +44,8 @@ is
    procedure Accept_Client
      (Listen_FD   : FD_Type;
       Client_FD   : out FD_Type;
+      Peer_IP     : out String;
+      Peer_IP_Len : out Natural;
       Would_Block : out Boolean;
       OK          : out Boolean);
 
@@ -134,5 +136,15 @@ is
    procedure Read_Random_Bytes
      (Buf : out PG_Wire.Types.Octet_Array;
       OK  : out Boolean);
+
+   procedure Current_Wall_Time
+     (Unix_Seconds : out Interfaces.Integer_64;
+      Millis       : out Natural);
+
+   function Current_Unix_Seconds return Interfaces.Integer_64;
+
+   procedure Write_Stdout
+     (Buf : String;
+      Len : Natural);
 
 end HTTP2_Webserver.POSIX;

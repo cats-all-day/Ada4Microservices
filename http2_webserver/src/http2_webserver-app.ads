@@ -12,12 +12,73 @@ with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 with PG_Wire.Types;
 with PG_Pooler.Pool;
 with PG_Data.Types;
+with Rate_Limiter.Types;
+with Rate_Limiter.Memory_Table;
+with Rate_Limiter.Limiter;
+with HTTP2_Webserver.Config;
 
 package HTTP2_Webserver.App
   with SPARK_Mode => On
 is
    use type Interfaces.Integer_32;
    use type PG_Data.Types.Data_Status;
+
+   Status_429_Too_Many_Requests : constant HTTP_Status_Code := 429;
+
+   package Client_Rate_Table is new Rate_Limiter.Memory_Table
+     (Max_Entries => HTTP2_Webserver.Config.Max_Rate_Limit_Entries);
+
+   package Client_Rate_Limiter is new Rate_Limiter.Limiter
+     (Backend_State => Client_Rate_Table.Rate_Table,
+      State_Valid   => Client_Rate_Table.Table_Invariant,
+      Execute_Check => Client_Rate_Table.Check_And_Record);
+
+   type Request_Metadata is record
+      Raw_Method     : Bounded_Header_Text := Empty_Header_Text;
+      Raw_Path       : Bounded_Path        := Empty_Path;
+      Has_XFF        : Boolean             := False;
+      XFF_Client     : Bounded_Header_Text := Empty_Header_Text;
+      Has_Request_ID : Boolean             := False;
+      Request_ID     : Bounded_Header_Text := Empty_Header_Text;
+      Has_Trace      : Boolean             := False;
+      Trace_Context  : Bounded_Header_Text := Empty_Header_Text;
+   end record;
+
+   Empty_Request_Metadata : constant Request_Metadata :=
+     (Raw_Method     => (Data => [others => 0], Length => 0),
+      Raw_Path       => (Data => [others => 0], Length => 0),
+      Has_XFF        => False,
+      XFF_Client     => (Data => [others => 0], Length => 0),
+      Has_Request_ID => False,
+      Request_ID     => (Data => [others => 0], Length => 0),
+      Has_Trace      => False,
+      Trace_Context  => (Data => [others => 0], Length => 0));
+
+   procedure Extract_Request_Metadata
+     (Fields : HTTP2.HPACK.Field_List;
+      Meta   : out Request_Metadata);
+
+   procedure Resolve_Client_Key
+     (Meta      : Request_Metadata;
+      Peer_Addr : String;
+      Key       : out Rate_Limiter.Types.Rate_Key)
+     with Post => Rate_Limiter.Types.Key_Valid (Key);
+
+   function Is_Rate_Limit_Exempt (Match : Match_Result) return Boolean is
+     (Match.Outcome = Match_OK
+      and then (Match.Target = Target_Health_Live
+                or else Match.Target = Target_Health_Ready));
+
+   procedure Build_Rate_Limit_Response
+     (Retry_After : Positive;
+      Head_Only   : Boolean;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural)
+     with Pre  => Body_Buf'Length >= Max_JSON_Resp_Bytes,
+          Post => Body_Len <= Body_Buf'Length
+                  and then Headers.Count = 5
+                  and then (if Head_Only then Body_Len = 0);
 
    Handler_Root    : constant Handler_ID := 1;
    Handler_Options : constant Handler_ID := 2;
