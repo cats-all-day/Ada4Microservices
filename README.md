@@ -155,7 +155,7 @@ Across the 11 crates, the codebase contains **152 Ada/SPARK source files (47,421
 
 7. **`postgres_data_access/` (`pg_data` — Pooler-Safe Typed PostgreSQL Data Access & Generic Repositories)**
    - **Packages:** `PG_Data`, `Types`, `Values`, `Protocol`, `Query`, `Schema`, `CRUD_SQL`, `Repository`.
-   - **Scope & Invariants:** Jakarta Data `CrudRepository`-equivalent generic Sans-I/O layer designed for transaction-mode pooling: unnamed Extended Query framing (`Parse`/`Bind`/`Execute`/`Sync`), strict `ReadyForQuery` transaction-status surfacing, binary and text column/parameter codecs with zero heap allocation, validated quoted SQL identifiers and `$1..$N` placeholders (no string interpolation of values), statically bounded pagination, custom parameterized queries (`PG_Data.Query`), and read-only schema introspection (`PG_Data.Schema` — validate-only; never emits DDL). Generic instantiations are formally proved in `tests/src/spark_repo_verify.adb`.
+   - **Scope & Invariants:** Minimal repository definition (CRUD) with generic Sans-I/O layer designed for transaction-mode pooling: unnamed Extended Query framing (`Parse`/`Bind`/`Execute`/`Sync`), strict `ReadyForQuery` transaction-status surfacing, binary and text column/parameter codecs with zero heap allocation, validated quoted SQL identifiers and `$1..$N` placeholders (no string interpolation of values), statically bounded pagination, custom parameterized queries (`PG_Data.Query`), and read-only schema introspection (`PG_Data.Schema` — validate-only; never emits DDL). Generic instantiations are formally proved in `tests/src/spark_repo_verify.adb`.
 
 8. **`app_session_management/` (`app_session_management` — Opaque Session Lifecycle & HTTP Cookies)**
    - **Packages:** `App_Session_Management`, `Types`, `Tokens`, `Lifecycle`, `Cookies`, `Store`, `Flow`.
@@ -224,17 +224,26 @@ For downstream crates with large upstream dependency trees (`app_session_managem
 
 ### 4. Project Roadmap
 
-1. Authentication & Authorization (OAuth 2.0 Resource Server) (method-level security)
+1. **PostgreSQL Transaction Management & RLS Context**
+   - Explicit Unit-of-Work boundaries (`BEGIN` / `COMMIT` / `ROLLBACK`) integrated with `pg_pooler` (`Tx_Status = 'I'` release invariant).
+   - Parameterized transaction-local `SELECT set_config($1, $2, true)` bindings for Row-Level Security (RLS) tenant/user context.
 
-2. RESP3 Wire Protocol Support
+2. **Limited ORM & Postgres-Native Data Helpers (PostgreSQL Only)**
+   - Explicit, compile-time typed mappings for joins (no lazy loading, no reflection, no DDL migrations).
+   - Postgres-native helpers: `ON CONFLICT` upserts, `JSONB` codec, `FOR UPDATE SKIP LOCKED`, and generalized TTL cleanup queries.
 
-3. Minimal command set for interfacing with Valkey (Redis not a direct integration target, though likely comes along for free)
+3. **PostgreSQL-Backed Rate Limiter**
+   - Shared, cross-instance rate-limiting backend built on `pg_data` (atomic upsert window counters + TTL cleanup), implementing the existing `Rate_Limiter.Limiter` generic facade alongside the pure Sans-I/O in-memory `Memory_Table`.
 
-4. TLS Support (via isolated proven library integration e.g. s2n-tls + AWS-LC)
+4. **Authentication & Authorization (Session-Backed Identity & Method-Level Security)**
+   - Unified `Authenticated_Principal` with bounded `Grant_Set` populated from validated `app_session_management` sessions via a per-request app-supplied `Lookup_Grants(Subject)` hook.
+   - Route-level `Route_Auth_Policy` in `http2_router` and proof-time `Pre` / capability witness checks on internal methods.
 
-5. Standalone Postgres Connection Pooler application with TLS Support
+5. **TLS Client Support**
+   - Isolated client-only transport wrapper using `s2n-tls` + `AWS-LC` behind a minimal C shim, kept outside the pure Sans-I/O core crates (server TLS deferred until expanding beyond serverless).
 
-6. SPARK Platinum for `postgres_connection_pooler/`, `json_binder/`, `http2_router/`, method-level security implementation in item 1
+6. **SMTP Support**
+   - Implicit TLS email delivery client (port 465) built on top of the isolated TLS client layer and existing `PG_Wire.Crypto` Base64 helpers.
 
 ---
 
