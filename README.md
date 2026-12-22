@@ -242,8 +242,10 @@ For downstream crates with large upstream dependency trees (`app_session_managem
 5. **TLS Client Support**
    - Isolated client-only transport wrapper using `s2n-tls` + `AWS-LC` behind a minimal C shim, kept outside the pure Sans-I/O core crates (server TLS deferred until expanding beyond serverless).
 
-6. **SMTP Support**
-   - Implicit TLS email delivery client (port 465) built on top of the isolated TLS client layer and existing `PG_Wire.Crypto` Base64 helpers.
+6. **Remove Static File Serving & Implement Route Middleware Support**
+   - Strip `HTTP2_Router.Static_Files` and chunked static-file streaming from `http2_webserver` so static assets are offloaded to a CDN/bucket (e.g., GCS behind a Cloud Load Balancer).
+   - Add a statically verified, three-phase route pipeline (`before_auth` → `during_auth` → `after_auth`) with compile-time fixed ordering (`before_auth` and `after_auth` may be empty; `during_auth` stays explicit and fail-closed).
+   - Provide support for applications to pass configurable global outer bookends to `http2_webserver`, offloading their implementation to the application for now.
 
 ---
 
