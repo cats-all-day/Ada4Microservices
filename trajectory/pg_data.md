@@ -354,3 +354,69 @@ is recorded here before modifying code.
 - **GNATprove (library `pg_data.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3339/3339 checks proved: 775 Flow, 2564 Provers, 0 Justified, 0 Unproved, 0 `pragma Assume`)
 - **GNATprove (generic instantiations `spark_repo_verify.adb`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (4414/4414 checks proved: 1086 Flow, 3328 Provers, 0 Justified, 0 Unproved, 0 `pragma Assume`)
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`, `Test_Schema_Validation`, `Test_Crud_Repository`, `Test_Pooler_Integration`)
+
+
+---
+
+## Milestone 5 — Limited ORM (Typed Joins) & Postgres-Native Helpers
+
+### Iteration 29 — `PG_Data.JSONB`
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_data-jsonb.adb:52:28`: `warning: can never be greater than, could replace by "=" [-gnatwc]`
+  - `pg_data-jsonb.adb:329:50`: `error: "Bind_Buffer_Too_Small" not declared in "Types"`
+  - `pg_data-jsonb.adb:378:34`: `error: no selector "Parse" for type "Bind_Options" defined at json_binder-types.ads:97`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. `JSON_Bytes'Length` has max value `Max_Buffer_Length`, so `>= Max_Buffer_Length` triggers `-gnatwc` (`=` is exact).
+  2. `JSON_Binder.Types` names the buffer overflow error `Error_Buffer_Exhausted` and converts `Bind_Options` via `To_Parse_Options (Options)`.
+- **Fix / Diff Summary:** Changed `>=` to `=`, replaced `Bind_Buffer_Too_Small` with `Error_Buffer_Exhausted` (with `use type JSON_Binder.Types.Bind_Error_Kind;`), and replaced `Options.Parse` with `JSON_Binder.Types.To_Parse_Options (Options)` in `pg_data-jsonb.adb`.
+- **Outcome:** Pending rebuild and `gnatprove`.
+
+### Iteration 30 — `PG_Data.Join`
+- **Gate:** `build`
+- **Check / Message:** `pg_data-join.adb:446..447,500..501`: `error: invalid operand types for operator "+" / there is no applicable operator "*" for type "Interfaces.Integer_64"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Data.Join` body used `Int64` arithmetic for `Limit_Val` and `Offset_Val` without `use type Interfaces.Integer_64;`.
+- **Fix / Diff Summary:** Added `use type Interfaces.Integer_64;` in `pg_data-join.adb`.
+- **Outcome:** Pending rebuild and `gnatprove`.
+
+### Iteration 31 — `PG_Data.JSONB.Typed_JSONB` & `Spark_ORM_Verify`
+- **Gate:** `gnatprove` (`-P tests/pg_data_tests.gpr -u spark_orm_verify.adb`)
+- **Check / Message:**
+  - `pg_data-jsonb.adb:345:40`: `error: subtype constraint cannot depend on variable input "Written", in instantiation at spark_orm_verify.ads:54 [E0007]`
+  - `pg_data-jsonb.adb:392:57`: `error: subtype constraint cannot depend on variable input "Raw_Len", in instantiation at spark_orm_verify.ads:54 [E0007]`
+  - `spark_orm_verify.adb:125..126,171,175`: `warning: "Is_Null" / "Params" / "M_Out" is set ... but not used after the call` and `statement has no effect`
+- **Counterexample (if any):** N/A (SPARK legality check E0007 caught when instantiating `Typed_JSONB`)
+- **Diagnosis:**
+  1. SPARK RM 4.4 forbids array subtype constraints (`1 .. Written` / `1 .. Raw_Len`) that depend on mutable local variables rather than constants. Using a statically sized `1 .. Max_JSON_Bytes` buffer and passing a slice `(1 .. Written)` / `(1 .. Raw_Len)` satisfies SPARK legality and eliminates variable-length stack frames.
+  2. In `spark_orm_verify.adb`, `Map_Order`'s final `if ... then return;` had no effect, `Params` wasn't inspected after `Bind_Param`, and `M_Out.Priority >= Int64'First` was statically true.
+- **Fix / Diff Summary:**
+  1. Replaced dynamic-bound `PG_Buf` and `J_Buf` in `PG_Data.JSONB.Typed_JSONB` (`pg_data-jsonb.adb`) with statically bounded `1 .. Max_JSON_Bytes` buffers sliced to `1 .. Written` / `1 .. Raw_Len`.
+  2. Cleaned up `Map_Order` (resetting `Entity := Default_Order` on error) and inspected `Params.Count` and `M_Out.Priority = 0` in `tests/src/spark_orm_verify.adb`.
+- **Outcome:** Pending re-run of `gnatprove` on `pg_data-jsonb.adb` and `spark_orm_verify.adb`.
+
+### Iteration 32 — `Test_PG_Data` (`tests/src/test_pg_data.adb`)
+- **Gate:** `test`
+- **Check / Message:** `test_pg_data.adb:1453,1609,1905:80`: `(style) this line is too long: 80/81 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Three lines in the new test procedures exceeded the 79-character `-gnatyM` style limit.
+- **Fix / Diff Summary:** Wrapped lines 1453, 1609, and 1905 in `tests/src/test_pg_data.adb`.
+- **Outcome:** Pending re-run of `alr -n test`.
+
+### Iteration 33 — `Spark_ORM_Verify` (`tests/src/spark_orm_verify.ads/.adb`)
+- **Gate:** `test` (`gprbuild -P tests/pg_data_tests.gpr`)
+- **Check / Message:**
+  - `spark_orm_verify.adb:32:80`: `(style) this line is too long: 82 [-gnatyM]`
+  - `spark_orm_verify.adb:172,177,229`: `(style) redundant parentheses [-gnatyz]`
+  - `spark_orm_verify.ads:9:13`: `warning: no entities of "PG_Data.Values" are referenced in spec [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Style/warning flags under `-gnatwae -gnatyg` in `pg_data_tests.gpr` flagged one 82-char line, four redundant parentheses around boolean comparisons, and an unused `with PG_Data.Values;` in `spark_orm_verify.ads` that belongs in the body.
+- **Fix / Diff Summary:** Moved `with PG_Data.Values; use PG_Data.Values;` to `spark_orm_verify.adb`, wrapped line 32, and removed redundant parentheses in `spark_orm_verify.adb`.
+- **Outcome:** Pending re-run of `alr -n test` and full `gnatprove` gates.
+
+### Milestone 5 — Limited ORM (Typed Joins) & Postgres-Native Helpers (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (library `pg_data.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (4921/4921 checks proved, 0 Justified, 0 Unproved, 0 `pragma Assume`, 0 `SPARK_Mode => Off`)
+- **GNATprove (generic instantiations `spark_repo_verify.adb` + `spark_orm_verify.adb`, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (6843/6843 checks proved, 0 Justified, 0 Unproved, 0 `pragma Assume`, 0 `SPARK_Mode => Off`)
+- **Test (`alr -n test`):** PASS (11/11 suites: `Test_Types_And_Values`, `Test_Protocol_And_Framing`, `Test_Custom_Query`, `Test_Schema_Validation`, `Test_Crud_Repository`, `Test_Pooler_Integration`, `Test_JSONB_Codec`, `Test_Typed_Join`, `Test_Postgres_Upsert`, `Test_Postgres_Skip_Locked`, `Test_Postgres_TTL_Cleanup`)

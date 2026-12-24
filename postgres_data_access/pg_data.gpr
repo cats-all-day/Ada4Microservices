@@ -1,4 +1,6 @@
 with "pg_wire.gpr";
+with "json_parser.gpr";
+with "json_binder.gpr";
 
 library project Pg_Data is
 

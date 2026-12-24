@@ -12,9 +12,13 @@ with PG_Data.Protocol;  use PG_Data.Protocol;
 with PG_Data.Query;     use PG_Data.Query;
 with PG_Data.Schema;    use PG_Data.Schema;
 with PG_Data.CRUD_SQL;  use PG_Data.CRUD_SQL;
+with PG_Data.JSONB;     use PG_Data.JSONB;
+with PG_Data.Join;      use PG_Data.Join;
+with PG_Data.Postgres;  use PG_Data.Postgres;
 with PG_Pooler.Types;   use PG_Pooler.Types;
 with PG_Pooler.Pool;    use PG_Pooler.Pool;
 with Spark_Repo_Verify; use Spark_Repo_Verify;
+with Spark_ORM_Verify;  use Spark_ORM_Verify;
 
 procedure Test_PG_Data is
    use type Interfaces.Integer_16;
@@ -60,6 +64,11 @@ procedure Test_PG_Data is
    procedure Test_Schema_Validation;
    procedure Test_Crud_Repository;
    procedure Test_Pooler_Integration;
+   procedure Test_JSONB_Codec;
+   procedure Test_Typed_Join;
+   procedure Test_Postgres_Upsert;
+   procedure Test_Postgres_Skip_Locked;
+   procedure Test_Postgres_TTL_Cleanup;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -1232,6 +1241,679 @@ procedure Test_PG_Data is
       Put_Line ("PASS: Test_Pooler_Integration");
    end Test_Pooler_Integration;
 
+   procedure Test_JSONB_Codec is
+      Valid_JSON   : constant Octet_Array :=
+        From_String ("{""priority"":9,""retry"":true}");
+      Invalid_JSON : constant Octet_Array := From_String ("{""bad"":");
+      Wire_Buf     : Octet_Array (1 .. 128) := [others => 0];
+      Dec_Buf      : Octet_Array (1 .. 128) := [others => 0];
+      Small_Buf    : Octet_Array (1 .. 4) := [others => 0];
+      Written      : Byte_Count;
+      Len          : Natural;
+      Valid        : Boolean;
+      Is_Null      : Boolean;
+      Status       : Data_Status;
+      Params       : Param_List;
+      Row          : Row_View := Empty_Row_View;
+      Meta_In      : constant Job_Meta := (Priority => 42, Retry => True);
+      Meta_Out     : Job_Meta;
+   begin
+      Validate_JSON_Payload (Valid_JSON, Valid);
+      Check (Valid, "valid RFC 8259 JSON accepted");
+
+      Validate_JSON_Payload (Invalid_JSON, Valid);
+      Check (not Valid, "malformed JSON rejected");
+
+      Validate_JSON_Payload (Empty_Octets, Valid);
+      Check (not Valid, "empty JSON rejected");
+
+      Encode_JSONB_Binary (Valid_JSON, Wire_Buf, Written, Status);
+      Check (Status = Data_OK and then Written = Valid_JSON'Length + 1,
+             "Encode_JSONB_Binary succeeds with +1 version byte");
+      Check (Wire_Buf (1) = JSONB_Binary_Version,
+             "JSONB binary version byte is 0x01");
+
+      Decode_JSONB_Binary
+        (Wire_Buf (1 .. Written), Dec_Buf, Len, Status);
+      Check (Status = Data_OK and then Len = Valid_JSON'Length,
+             "Decode_JSONB_Binary round-trips length");
+      Check (Dec_Buf (1 .. Len) = Valid_JSON,
+             "Decode_JSONB_Binary round-trips payload");
+
+      --  Wrong version byte rejected
+      Wire_Buf (1) := 16#02#;
+      Decode_JSONB_Binary
+        (Wire_Buf (1 .. Written), Dec_Buf, Len, Status);
+      Check (Status = Data_Type_Decode_Error and then Len = 0,
+             "bad JSONB version byte rejected");
+
+      --  Invalid JSON rejected on encode
+      Encode_JSONB_Binary (Invalid_JSON, Wire_Buf, Written, Status);
+      Check (Status = Data_Type_Decode_Error and then Written = 0,
+             "Encode_JSONB_Binary rejects invalid JSON");
+
+      --  Buffer overflow on encode
+      Encode_JSONB_Binary (Valid_JSON, Small_Buf, Written, Status);
+      Check (Status = Data_Buffer_Overflow and then Written = 0,
+             "Encode_JSONB_Binary rejects small buffer");
+
+      --  Bind_JSONB & Bind_JSONB_String
+      Clear (Params);
+      Bind_JSONB_String (Params, "{""k"":1}", Status);
+      Check (Status = Data_OK and then Params.Count = 1
+             and then Params.OIDs (1) = OID_JSONB
+             and then Params.Formats (1) = Format_Binary,
+             "Bind_JSONB_String binds binary OID_JSONB");
+      Check (Params.Buf (Params.Values (1).Span.First) = JSONB_Binary_Version,
+             "Bind_JSONB_String prefixes 0x01");
+
+      --  Read_JSONB binary + text + NULL + type mismatch
+      Row.Column_Count := 2;
+      Row.Has_Meta     := True;
+      Row.Meta (1)     :=
+        (Name => Make_Ident ("payload"), Type_OID => OID_JSONB,
+         Format => Format_Binary, Name_Truncated => False);
+      Row.Meta (2)     :=
+        (Name => Make_Ident ("raw"), Type_OID => OID_JSONB,
+         Format => Format_Text, Name_Truncated => False);
+      Row.Values (1)   := Params.Values (1);
+      Row.Values (2)   := (Is_Null => True, Span => (First => 1, Length => 0));
+
+      Read_JSONB
+        (Row, Params.Buf, 1, False, Dec_Buf, Len, Is_Null, Status);
+      Check (Status = Data_OK and then not Is_Null
+             and then Dec_Buf (1 .. Len) = From_String ("{""k"":1}"),
+             "Read_JSONB binary round-trip");
+
+      Read_JSONB
+        (Row, Params.Buf, 2, True, Dec_Buf, Len, Is_Null, Status);
+      Check (Status = Data_OK and then Is_Null and then Len = 0,
+             "Read_JSONB allows NULL when Allow_Null=True");
+
+      Read_JSONB
+        (Row, Params.Buf, 2, False, Dec_Buf, Len, Is_Null, Status);
+      Check (Status = Data_Unexpected_Null and then Is_Null,
+             "Read_JSONB rejects NULL when Allow_Null=False");
+
+      Row.Meta (1).Type_OID := OID_Int4;
+      Read_JSONB
+        (Row, Params.Buf, 1, False, Dec_Buf, Len, Is_Null, Status);
+      Check (Status = Data_Type_Mismatch,
+             "Read_JSONB rejects non-JSON OID");
+
+      --  Text format JSONB column
+      Row.Meta (2).Format := Format_Text;
+      Row.Values (2)      :=
+        (Is_Null => False, Span => (First => 1, Length => Valid_JSON'Length));
+      Read_JSONB (Row, Valid_JSON, 2, False, Dec_Buf, Len, Is_Null, Status);
+      Check (Status = Data_OK and then not Is_Null
+             and then Dec_Buf (1 .. Len) = Valid_JSON,
+             "Read_JSONB text format round-trip");
+
+      --  Typed_JSONB record round-trip via JSON_Binder
+      Clear (Params);
+      Job_Meta_JSONB.Bind_Param (Params, Meta_In, Status);
+      Check (Status = Data_OK and then Params.Count = 1,
+             "Typed_JSONB.Bind_Param succeeds");
+
+      Row.Meta (1).Type_OID := OID_JSONB;
+      Row.Meta (1).Format   := Format_Binary;
+      Row.Values (1)        := Params.Values (1);
+      Job_Meta_JSONB.Read_Column
+        (Row, Params.Buf, 1, False, Meta_Out, Is_Null, Status);
+      Check (Status = Data_OK and then not Is_Null
+             and then Meta_Out = Meta_In,
+             "Typed_JSONB.Read_Column round-trips Job_Meta");
+
+      Put_Line ("PASS: Test_JSONB_Codec");
+   end Test_JSONB_Codec;
+
+   procedure Test_Typed_Join is
+      SQL      : Bounded_SQL;
+      Status   : Data_Status;
+      Wire_Out : Octet_Array (1 .. 1024) := [others => 0];
+      Last     : Byte_Count;
+      Is_Safe  : Boolean;
+      Frames   : Natural;
+      Req      : constant Page_Request :=
+        (Page_Number => 1, Page_Size => 2, Direction => Sort_Asc);
+
+      Expected_Inner_All : constant String :=
+        "SELECT ""u"".""id"", ""u"".""name"", ""u"".""active"", " &
+        """o"".""id"", ""o"".""user_id"", ""o"".""amount"", " &
+        """o"".""created_at"" FROM ""public"".""users"" AS ""u"" " &
+        "INNER JOIN ""public"".""orders"" AS ""o"" " &
+        "ON ""u"".""id"" = ""o"".""user_id"" " &
+        "ORDER BY ""o"".""id"" ASC LIMIT $1 OFFSET $2";
+
+      Expected_Left_By_Id : constant String :=
+        "SELECT ""u"".""id"", ""u"".""name"", ""u"".""active"", " &
+        """o"".""id"", ""o"".""user_id"", ""o"".""amount"", " &
+        """o"".""created_at"" FROM ""public"".""users"" AS ""u"" " &
+        "LEFT JOIN ""public"".""orders"" AS ""o"" " &
+        "ON ""u"".""id"" = ""o"".""user_id"" " &
+        "WHERE ""u"".""id"" = $1 " &
+        "ORDER BY ""u"".""id"" DESC LIMIT $2 OFFSET $3";
+
+      Expected_Left_Single : constant String :=
+        "SELECT ""u"".""id"", ""u"".""name"", ""u"".""active"", " &
+        """o"".""id"", ""o"".""user_id"", ""o"".""amount"", " &
+        """o"".""created_at"" FROM ""public"".""users"" AS ""u"" " &
+        "LEFT JOIN ""public"".""orders"" AS ""o"" " &
+        "ON ""u"".""id"" = ""o"".""user_id"" " &
+        "WHERE ""u"".""id"" = $1";
+
+      Cols     : Column_Meta_Array := [others => Empty_Column_Meta];
+      Resp     : Octet_Array (1 .. 2048) := [others => 0];
+      R_Pos    : Byte_Count := 0;
+      Val_Buf  : Octet_Array (1 .. 128) := [others => 0];
+      Cells    : Nullable_Span_Array (1 .. 7);
+      Inner_P  : User_Orders_Inner_Join.Join_Page_Result;
+      Left_P   : User_Orders_Left_Join.Join_Page_Result;
+      Left_S   : User_Orders_Left_Join.Join_Single_Result;
+      Consumed : Byte_Count;
+      Full_Row : Row_View := Empty_Row_View;
+      Sub_Row  : Row_View;
+   begin
+      Build_Join_All_SQL (Inner_User_Order_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Inner_All),
+             "Build_Join_All_SQL (Inner_Join) matches expected SQL");
+
+      Build_Join_By_Left_Id_SQL (Left_User_Order_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Left_By_Id),
+             "Build_Join_By_Left_Id_SQL (Left_Join) matches expected SQL");
+
+      Build_Join_Single_By_Left_Id_SQL (Left_User_Order_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Left_Single),
+             "Build_Join_Single_By_Left_Id_SQL matches expected SQL");
+
+      --  Pooler-safety audit for join encoders
+      User_Orders_Inner_Join.Encode_Find_All (Req, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Find_All succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 5,
+             "Typed_Join.Encode_Find_All is pooler-safe");
+
+      User_Orders_Left_Join.Encode_Find_By_Left_Id
+        (7, Req, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Find_By_Left_Id succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 5,
+             "Typed_Join.Encode_Find_By_Left_Id is pooler-safe");
+
+      --  Slice_Row_View out-of-range check
+      Full_Row.Column_Count := 3;
+      Slice_Row_View (Full_Row, 3, 2, Sub_Row, Status);
+      Check (Status = Data_Column_Out_Of_Range
+             and then Sub_Row.Column_Count = 0,
+             "Slice_Row_View rejects out-of-bounds slice");
+
+      --  Build a 7-column join RowDescription (3 user + 4 order)
+      Cols (1) := (Name => Ident_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (2) := (Name => Ident_Name, Type_OID => OID_Text,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (3) := (Name => Ident_Active, Type_OID => OID_Bool,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (4) := (Name => Ident_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (5) := (Name => Ident_User_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (6) := (Name => Ident_Amount, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (7) := (Name => Ident_Created_At, Type_OID => OID_Timestamptz,
+                   Format => Format_Binary, Name_Truncated => False);
+
+      --  Encode row 1 (matched user + order) and row 2 (user + NULL order)
+      Encode_Int64 (Val_Buf, 1, 7);
+      Val_Buf (9 .. 11) := From_String ("Ada");
+      Val_Buf (12)      := 1;
+      Encode_Int64 (Val_Buf, 13, 101);
+      Encode_Int64 (Val_Buf, 21, 7);
+      Encode_Int64 (Val_Buf, 29, 2500);
+      Encode_Int64 (Val_Buf, 37, 999_000);
+
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 7);
+
+      --  Row 1: matched
+      Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+      Cells (2) := (Is_Null => False, Span => (First => 9, Length => 3));
+      Cells (3) := (Is_Null => False, Span => (First => 12, Length => 1));
+      Cells (4) := (Is_Null => False, Span => (First => 13, Length => 8));
+      Cells (5) := (Is_Null => False, Span => (First => 21, Length => 8));
+      Cells (6) := (Is_Null => False, Span => (First => 29, Length => 8));
+      Cells (7) := (Is_Null => False, Span => (First => 37, Length => 8));
+      Append_Data_Row_Frame (Resp, R_Pos, Cells, Val_Buf);
+
+      --  Row 2: LEFT JOIN unmatched (all right columns NULL)
+      Cells (4) := (Is_Null => True, Span => (First => 1, Length => 0));
+      Cells (5) := (Is_Null => True, Span => (First => 1, Length => 0));
+      Cells (6) := (Is_Null => True, Span => (First => 1, Length => 0));
+      Cells (7) := (Is_Null => True, Span => (First => 1, Length => 0));
+      Append_Data_Row_Frame (Resp, R_Pos, Cells, Val_Buf);
+
+      Append_Cmd_Complete (Resp, R_Pos, "SELECT 2");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      User_Orders_Left_Join.Decode_Find_All_Response
+        (Req, Resp (1 .. R_Pos), Left_P, Consumed);
+      Check (Left_P.Outcome = Outcome_OK and then Left_P.Item_Count = 2
+             and then Consumed = R_Pos and then Left_P.Has_Ready,
+             "Left_Join decodes 2 rows cleanly");
+      Check (Left_P.Items (1).Left.Id = 7
+             and then Left_P.Items (1).Has_Right
+             and then Left_P.Items (1).Right.Order_Id = 101
+             and then Left_P.Items (1).Right.Amount = 2500,
+             "Left_Join row 1 maps both Left and Right");
+      Check (Left_P.Items (2).Left.Id = 7
+             and then not Left_P.Items (2).Has_Right
+             and then Left_P.Items (2).Right = Default_Order,
+             "Left_Join row 2 maps unmatched NULL right side");
+
+      --  Inner_Join rejects all-NULL right row
+      User_Orders_Inner_Join.Decode_Find_All_Response
+        (Req, Resp (1 .. R_Pos), Inner_P, Consumed);
+      Check (Inner_P.Outcome = Outcome_Decode_Error
+             and then Inner_P.Status = Data_Unexpected_Null
+             and then Inner_P.Has_Ready,
+             "Inner_Join rejects all-NULL right row");
+
+      --  Single 1:1 Left_Join lookup with NULL right side
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 7);
+      Append_Data_Row_Frame (Resp, R_Pos, Cells, Val_Buf);
+      Append_Cmd_Complete (Resp, R_Pos, "SELECT 1");
+      Append_Ready (Resp, R_Pos, Tx_In_Transaction);
+
+      User_Orders_Left_Join.Decode_Find_Single_By_Left_Id_Response
+        (Resp (1 .. R_Pos), Left_S, Consumed);
+      Check (Left_S.Outcome = Outcome_OK
+             and then Left_S.Tx_Status = Tx_In_Transaction
+             and then Left_S.Item.Left.Id = 7
+             and then not Left_S.Item.Has_Right,
+             "Single Left_Join decodes unmatched row with Tx_In_Transaction");
+
+      Put_Line ("PASS: Test_Typed_Join");
+   end Test_Typed_Join;
+
+   procedure Test_Postgres_Upsert is
+      SQL      : Bounded_SQL;
+      Status   : Data_Status;
+      Wire_Out : Octet_Array (1 .. 1024) := [others => 0];
+      Last     : Byte_Count;
+      Is_Safe  : Boolean;
+      Frames   : Natural;
+      Params   : Param_List;
+      Cols     : Column_Meta_Array := [others => Empty_Column_Meta];
+      Resp     : Octet_Array (1 .. 1024) := [others => 0];
+      R_Pos    : Byte_Count := 0;
+      Val_Buf  : Octet_Array (1 .. 64) := [others => 0];
+      Cells    : Nullable_Span_Array (1 .. 3);
+      U_Res    : User_Upsert_Update.Upsert_Result;
+      UI_Res   : User_Upsert_Ignore.Upsert_Result;
+      Consumed : Byte_Count;
+
+      No_Ret_Spec : constant Upsert_Spec :=
+        (Entity           => Auto_User_Meta,
+         Target_Kind      => Target_Columns,
+         Target_Col_Count => 1,
+         Target_Cols      => [1 => 2, others => 1],
+         Constraint_Name  => Empty_Ident,
+         Action           => Do_Update,
+         Update_Col_Count => 1,
+         Update_Cols      => [1 => 3, others => 1],
+         Returning_All    => False);
+
+      Expected_Update_SQL : constant String :=
+        "INSERT INTO ""public"".""users"" (""id"", ""name"", ""active"") " &
+        "VALUES ($1, $2, $3) ON CONFLICT (""id"") DO UPDATE SET " &
+        """name"" = EXCLUDED.""name"", ""active"" = EXCLUDED.""active"" " &
+        "RETURNING ""id"", ""name"", ""active""";
+
+      Expected_Ignore_SQL : constant String :=
+        "INSERT INTO ""public"".""users"" (""id"", ""name"", ""active"") " &
+        "VALUES ($1, $2, $3) ON CONFLICT ON CONSTRAINT ""users_pk"" " &
+        "DO NOTHING RETURNING ""id"", ""name"", ""active""";
+
+      Expected_Auto_SQL : constant String :=
+        "INSERT INTO ""public"".""users"" (""name"", ""active"") " &
+        "VALUES ($1, $2) ON CONFLICT (""name"") DO UPDATE SET " &
+        """active"" = EXCLUDED.""active""";
+   begin
+      Build_Upsert_SQL (User_Upsert_Update_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Update_SQL),
+             "Build_Upsert_SQL (Target_Columns + Do_Update) exact match");
+
+      Build_Upsert_SQL (User_Upsert_Ignore_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Ignore_SQL),
+             "Build_Upsert_SQL (Target_Constraint + Do_Nothing) exact match");
+
+      Build_Upsert_SQL (No_Ret_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Auto_SQL),
+             "Build_Upsert_SQL (Auto_Generated_Id, no RETURNING) match");
+
+      --  Pooler-safe batch audit
+      User_Upsert_Update.Encode_Upsert (Default_User, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Typed_Upsert.Encode_Upsert succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 5,
+             "Typed_Upsert batch is pooler-safe");
+
+      Clear (Params);
+      Bind_String (Params, "Bob", Status);
+      Bind_Bool (Params, True, Status);
+      Encode_Upsert_Command (No_Ret_Spec, Params, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Upsert_Command succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 4,
+             "Encode_Upsert_Command batch is pooler-safe");
+
+      --  Decode 1 returned row -> Outcome_OK
+      Cols (1) := (Name => Ident_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (2) := (Name => Ident_Name, Type_OID => OID_Text,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (3) := (Name => Ident_Active, Type_OID => OID_Bool,
+                   Format => Format_Binary, Name_Truncated => False);
+      Encode_Int64 (Val_Buf, 1, 99);
+      Val_Buf (9 .. 11) := From_String ("Bob");
+      Val_Buf (12)      := 1;
+      Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+      Cells (2) := (Is_Null => False, Span => (First => 9, Length => 3));
+      Cells (3) := (Is_Null => False, Span => (First => 12, Length => 1));
+
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 3);
+      Append_Data_Row_Frame (Resp, R_Pos, Cells, Val_Buf);
+      Append_Cmd_Complete (Resp, R_Pos, "INSERT 0 1");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      User_Upsert_Update.Decode_Upsert_Response
+        (Resp (1 .. R_Pos), U_Res, Consumed);
+      Check (U_Res.Outcome = Outcome_OK and then U_Res.Entity.Id = 99
+             and then U_Res.Entity.Active and then U_Res.Has_Ready,
+             "Typed_Upsert decodes returned row");
+
+      --  Decode 0 rows (ON CONFLICT DO NOTHING) -> Outcome_Not_Found
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 3);
+      Append_Cmd_Complete (Resp, R_Pos, "INSERT 0 0");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      User_Upsert_Ignore.Decode_Upsert_Response
+        (Resp (1 .. R_Pos), UI_Res, Consumed);
+      Check (UI_Res.Outcome = Outcome_Not_Found and then UI_Res.Has_Ready,
+             "ON CONFLICT DO NOTHING maps 0 rows to Outcome_Not_Found");
+
+      Put_Line ("PASS: Test_Postgres_Upsert");
+   end Test_Postgres_Upsert;
+
+   procedure Test_Postgres_Skip_Locked is
+      SQL      : Bounded_SQL;
+      Status   : Data_Status;
+      Wire_Out : Octet_Array (1 .. 1024) := [others => 0];
+      Last     : Byte_Count;
+      Is_Safe  : Boolean;
+      Frames   : Natural;
+      Params   : Param_List;
+      Cols     : Column_Meta_Array := [others => Empty_Column_Meta];
+      Resp     : Octet_Array (1 .. 1024) := [others => 0];
+      R_Pos    : Byte_Count := 0;
+      Val_Buf  : Octet_Array (1 .. 64) := [others => 0];
+      Cells    : Nullable_Span_Array (1 .. 4);
+      C_Res    : Order_Claim_Batch.Claim_Batch_Result;
+      Consumed : Byte_Count;
+
+      Lock_Spec : constant Lock_Query_Spec :=
+        (Entity          => Order_Meta,
+         Has_Filter      => True,
+         Filter_Col      => 2,
+         Has_Time_Filter => True,
+         Time_Col        => 4,
+         Order_Col       => 1,
+         Direction       => Sort_Asc,
+         Strength        => Lock_For_Update,
+         Wait_Policy     => Skip_Locked);
+
+      No_Wait_Spec : constant Lock_Query_Spec :=
+        (Entity          => Order_Meta,
+         Has_Filter      => False,
+         Filter_Col      => 1,
+         Has_Time_Filter => False,
+         Time_Col        => 1,
+         Order_Col       => 4,
+         Direction       => Sort_Desc,
+         Strength        => Lock_For_No_Key_Update,
+         Wait_Policy     => No_Wait);
+
+      CTE_Spec : constant Claim_CTE_Spec :=
+        (Base      => Lock_Spec,
+         State_Col => 3);
+
+      Expected_Lock_SQL : constant String :=
+        "SELECT ""id"", ""user_id"", ""amount"", ""created_at"" " &
+        "FROM ""public"".""orders"" " &
+        "WHERE ""user_id"" = $1 AND ""created_at"" <= $2 " &
+        "ORDER BY ""id"" ASC LIMIT $3 FOR UPDATE SKIP LOCKED";
+
+      Expected_No_Wait_SQL : constant String :=
+        "SELECT ""id"", ""user_id"", ""amount"", ""created_at"" " &
+        "FROM ""public"".""orders"" " &
+        "ORDER BY ""created_at"" DESC LIMIT $1 FOR NO KEY UPDATE NOWAIT";
+
+      Expected_CTE_SQL : constant String :=
+        "WITH ""claimed"" AS (SELECT ""id"" FROM ""public"".""orders"" " &
+        "WHERE ""user_id"" = $1 AND ""created_at"" <= $2 " &
+        "ORDER BY ""id"" ASC LIMIT $3 FOR UPDATE SKIP LOCKED) " &
+        "UPDATE ""public"".""orders"" AS ""t"" SET ""amount"" = $4 " &
+        "FROM ""claimed"" WHERE ""t"".""id"" = ""claimed"".""id"" " &
+        "RETURNING ""t"".""id"", ""t"".""user_id"", ""t"".""amount"", " &
+        """t"".""created_at""";
+   begin
+      Build_Locking_Select_SQL (Lock_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Lock_SQL),
+             "Build_Locking_Select_SQL (FOR UPDATE SKIP LOCKED) exact match");
+
+      Build_Locking_Select_SQL (No_Wait_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_No_Wait_SQL),
+             "Build_Locking_Select_SQL (FOR NO KEY UPDATE NOWAIT) match");
+
+      Build_Claim_CTE_SQL (CTE_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_CTE_SQL),
+             "Build_Claim_CTE_SQL exact match");
+
+      Clear (Params);
+      Bind_Int64 (Params, 7, Status);
+      Bind_Timestamptz (Params, 1_000_000, Status);
+      Bind_Int64 (Params, 5, Status);
+      Encode_Locking_Select (Lock_Spec, Params, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Locking_Select succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 5,
+             "Encode_Locking_Select is pooler-safe");
+
+      Bind_Int64 (Params, 0, Status);
+      Encode_Claim_CTE (CTE_Spec, Params, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Claim_CTE succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 5,
+             "Encode_Claim_CTE is pooler-safe");
+
+      --  Decode claimed batch (1 row)
+      Cols (1) := (Name => Ident_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (2) := (Name => Ident_User_Id, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (3) := (Name => Ident_Amount, Type_OID => OID_Int8,
+                   Format => Format_Binary, Name_Truncated => False);
+      Cols (4) := (Name => Ident_Created_At, Type_OID => OID_Timestamptz,
+                   Format => Format_Binary, Name_Truncated => False);
+
+      Encode_Int64 (Val_Buf, 1, 501);
+      Encode_Int64 (Val_Buf, 9, 7);
+      Encode_Int64 (Val_Buf, 17, 0);
+      Encode_Int64 (Val_Buf, 25, 1_000_000);
+      Cells (1) := (Is_Null => False, Span => (First => 1, Length => 8));
+      Cells (2) := (Is_Null => False, Span => (First => 9, Length => 8));
+      Cells (3) := (Is_Null => False, Span => (First => 17, Length => 8));
+      Cells (4) := (Is_Null => False, Span => (First => 25, Length => 8));
+
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 4);
+      Append_Data_Row_Frame (Resp, R_Pos, Cells, Val_Buf);
+      Append_Cmd_Complete (Resp, R_Pos, "UPDATE 1");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      Order_Claim_Batch.Decode_Batch_Response
+        (Resp (1 .. R_Pos), C_Res, Consumed);
+      Check (C_Res.Outcome = Outcome_OK and then C_Res.Count = 1
+             and then C_Res.Items (1).Order_Id = 501
+             and then C_Res.Has_Ready,
+             "Typed_Claim_Batch decodes claimed row");
+
+      --  Empty claim queue -> Outcome_Empty
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Row_Desc_Frame (Resp, R_Pos, Cols, 4);
+      Append_Cmd_Complete (Resp, R_Pos, "UPDATE 0");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      Order_Claim_Batch.Decode_Batch_Response
+        (Resp (1 .. R_Pos), C_Res, Consumed);
+      Check (C_Res.Outcome = Outcome_Empty and then C_Res.Count = 0
+             and then C_Res.Has_Ready,
+             "Typed_Claim_Batch maps empty queue to Outcome_Empty");
+
+      Put_Line ("PASS: Test_Postgres_Skip_Locked");
+   end Test_Postgres_Skip_Locked;
+
+   procedure Test_Postgres_TTL_Cleanup is
+      SQL      : Bounded_SQL;
+      Status   : Data_Status;
+      Wire_Out : Octet_Array (1 .. 1024) := [others => 0];
+      Last     : Byte_Count;
+      Is_Safe  : Boolean;
+      Frames   : Natural;
+      Resp     : Octet_Array (1 .. 512) := [others => 0];
+      R_Pos    : Byte_Count := 0;
+      C_Res    : Cleanup_Result;
+      Consumed : Byte_Count;
+      Spark_Ok : Boolean;
+
+      Unbatched_Spec : constant TTL_Cleanup_Spec :=
+        (Schema_Name   => Ident_Public,
+         Table_Name    => Ident_Sessions,
+         Id_Col        => Ident_Id,
+         Expiry_Col    => Ident_Expires_At,
+         Comparison    => Older_Than,
+         Batched       => False,
+         Skip_Locked   => False,
+         Has_Scope_Col => False,
+         Scope_Col     => Empty_Ident);
+
+      Expected_Batched_SQL : constant String :=
+        "DELETE FROM ""public"".""sessions"" WHERE ""id"" IN " &
+        "(SELECT ""id"" FROM ""public"".""sessions"" " &
+        "WHERE ""expires_at"" <= $1 ORDER BY ""expires_at"" ASC " &
+        "LIMIT $2 FOR UPDATE SKIP LOCKED)";
+
+      Expected_Scoped_SQL : constant String :=
+        "DELETE FROM ""public"".""sessions"" WHERE ""id"" IN " &
+        "(SELECT ""id"" FROM ""public"".""sessions"" " &
+        "WHERE ""expires_at"" < $1 AND ""scope"" = $2 " &
+        "ORDER BY ""expires_at"" ASC LIMIT $3 FOR UPDATE SKIP LOCKED)";
+
+      Expected_Unbatched_SQL : constant String :=
+        "DELETE FROM ""public"".""sessions"" WHERE ""expires_at"" < $1";
+   begin
+      Build_TTL_Cleanup_SQL (Session_TTL_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Batched_SQL),
+             "Build_TTL_Cleanup_SQL (batched SKIP LOCKED) exact match");
+
+      Build_TTL_Cleanup_SQL (Scoped_TTL_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Scoped_SQL),
+             "Build_TTL_Cleanup_SQL (scoped batched) exact match");
+
+      Build_TTL_Cleanup_SQL (Unbatched_Spec, SQL, Status);
+      Check (Status = Data_OK
+             and then SQL.Data (1 .. SQL.Length)
+                        = From_String (Expected_Unbatched_SQL),
+             "Build_TTL_Cleanup_SQL (unbatched) exact match");
+
+      Encode_TTL_Cleanup
+        (Session_TTL_Spec, 5_000_000, 500, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_TTL_Cleanup succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 4,
+             "Encode_TTL_Cleanup is pooler-safe");
+
+      Encode_Scoped_TTL_Cleanup
+        (Scoped_TTL_Spec, 5_000_000, "otp", 250, Wire_Out, Last, Status);
+      Check (Status = Data_OK, "Encode_Scoped_TTL_Cleanup succeeds");
+      Verify_Pooler_Safe_Batch (Wire_Out (1 .. Last), Is_Safe, Frames, Status);
+      Check (Status = Data_OK and then Is_Safe and then Frames = 4,
+             "Encode_Scoped_TTL_Cleanup is pooler-safe");
+
+      --  Decode DELETE 42 response
+      R_Pos := 0;
+      Append_Frame (Resp, R_Pos, Backend_Tag_Parse_Complete, Empty_Octets);
+      Append_Frame (Resp, R_Pos, Backend_Tag_Bind_Complete, Empty_Octets);
+      Append_Cmd_Complete (Resp, R_Pos, "DELETE 42");
+      Append_Ready (Resp, R_Pos, Tx_Idle);
+
+      Decode_TTL_Cleanup_Response (Resp (1 .. R_Pos), C_Res, Consumed);
+      Check (C_Res.Outcome = Outcome_OK and then C_Res.Deleted_Count = 42
+             and then C_Res.Has_Ready and then C_Res.Tx_Status = Tx_Idle
+             and then Consumed = R_Pos,
+             "Decode_TTL_Cleanup_Response reports 42 deleted rows");
+
+      --  Incomplete response (missing ReadyForQuery) -> Outcome_Protocol_Error
+      Decode_TTL_Cleanup_Response (Resp (1 .. R_Pos - 6), C_Res, Consumed);
+      Check (C_Res.Outcome = Outcome_Protocol_Error
+             and then not C_Res.Has_Ready,
+             "Decode_TTL_Cleanup_Response rejects truncated response");
+
+      --  Exercise SPARK_Mode => On ORM verification harness at runtime
+      Exercise_Verified_ORM (Resp (1 .. R_Pos), Wire_Out, Spark_Ok);
+      Check (Spark_Ok, "Spark_ORM_Verify exercised");
+
+      Put_Line ("PASS: Test_Postgres_TTL_Cleanup");
+   end Test_Postgres_TTL_Cleanup;
+
 begin
    Test_Types_And_Values;
    Test_Protocol_And_Framing;
@@ -1239,5 +1921,10 @@ begin
    Test_Schema_Validation;
    Test_Crud_Repository;
    Test_Pooler_Integration;
+   Test_JSONB_Codec;
+   Test_Typed_Join;
+   Test_Postgres_Upsert;
+   Test_Postgres_Skip_Locked;
+   Test_Postgres_TTL_Cleanup;
    Put_Line ("ALL TESTS PASSED");
 end Test_PG_Data;

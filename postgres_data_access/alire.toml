@@ -12,10 +12,14 @@ project-files = ["pg_data.gpr"]
 
 [[depends-on]]
 pg_wire = "*"
+json_parser = "*"
+json_binder = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
 pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
+json_parser = { path = "../json_parser" }
+json_binder = { path = "../json_binder" }
 
 [[actions]]
 type = "test"

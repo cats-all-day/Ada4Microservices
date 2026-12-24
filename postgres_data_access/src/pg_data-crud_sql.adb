@@ -8,70 +8,6 @@ is
      (SQL    : in out Bounded_SQL;
       Bytes  : Octet_Array;
       Status : out Data_Status)
-     with Post =>
-       (if Status = Data_OK then
-          SQL.Length = SQL.Length'Old + Bytes'Length
-        else
-          Status = Data_Buffer_Overflow);
-
-   procedure Append_String
-     (SQL    : in out Bounded_SQL;
-      Text   : String;
-      Status : out Data_Status)
-     with Post =>
-       (if Status = Data_OK then
-          SQL.Length = SQL.Length'Old + Text'Length
-        else
-          Status = Data_Buffer_Overflow);
-
-   procedure Append_Quoted_Ident
-     (SQL    : in out Bounded_SQL;
-      Id     : Bounded_Ident;
-      Status : out Data_Status)
-     with Pre  => Is_Valid_Ident (Id),
-          Post =>
-            (if Status = Data_OK then
-               SQL.Length >= SQL.Length'Old + 3
-             else
-               Status = Data_Buffer_Overflow);
-
-   procedure Append_Placeholder
-     (SQL    : in out Bounded_SQL;
-      Index  : Positive;
-      Status : out Data_Status)
-     with Pre  => Index <= Max_Params,
-          Post =>
-            (if Status = Data_OK then
-               SQL.Length >= SQL.Length'Old + 2
-             else
-               Status = Data_Buffer_Overflow);
-
-   procedure Append_Table_Ref
-     (SQL    : in out Bounded_SQL;
-      Meta   : Entity_Metadata;
-      Status : out Data_Status)
-     with Pre  => Is_Valid_Entity_Metadata (Meta),
-          Post =>
-            (if Status = Data_OK then
-               SQL.Length >= SQL.Length'Old + 7
-             else
-               Status = Data_Buffer_Overflow);
-
-   procedure Append_All_Columns
-     (SQL    : in out Bounded_SQL;
-      Meta   : Entity_Metadata;
-      Status : out Data_Status)
-     with Pre  => Is_Valid_Entity_Metadata (Meta),
-          Post =>
-            (if Status = Data_OK then
-               SQL.Length >= SQL.Length'Old + 3
-             else
-               Status = Data_Buffer_Overflow);
-
-   procedure Append_Octets
-     (SQL    : in out Bounded_SQL;
-      Bytes  : Octet_Array;
-      Status : out Data_Status)
    is
    begin
       if Bytes'Length > Max_SQL_Length - SQL.Length then
@@ -153,13 +89,14 @@ is
       end if;
    end Append_Placeholder;
 
-   procedure Append_Table_Ref
-     (SQL    : in out Bounded_SQL;
-      Meta   : Entity_Metadata;
-      Status : out Data_Status)
+   procedure Append_Schema_Table
+     (SQL         : in out Bounded_SQL;
+      Schema_Name : Bounded_Ident;
+      Table_Name  : Bounded_Ident;
+      Status      : out Data_Status)
    is
    begin
-      Append_Quoted_Ident (SQL, Meta.Schema_Name, Status);
+      Append_Quoted_Ident (SQL, Schema_Name, Status);
       if Status /= Data_OK then
          return;
       end if;
@@ -167,8 +104,35 @@ is
       if Status /= Data_OK then
          return;
       end if;
-      Append_Quoted_Ident (SQL, Meta.Table_Name, Status);
+      Append_Quoted_Ident (SQL, Table_Name, Status);
+   end Append_Schema_Table;
+
+   procedure Append_Table_Ref
+     (SQL    : in out Bounded_SQL;
+      Meta   : Entity_Metadata;
+      Status : out Data_Status)
+   is
+   begin
+      Append_Schema_Table (SQL, Meta.Schema_Name, Meta.Table_Name, Status);
    end Append_Table_Ref;
+
+   procedure Append_Qualified_Column
+     (SQL      : in out Bounded_SQL;
+      Alias    : Bounded_Ident;
+      Col_Name : Bounded_Ident;
+      Status   : out Data_Status)
+   is
+   begin
+      Append_Quoted_Ident (SQL, Alias, Status);
+      if Status /= Data_OK then
+         return;
+      end if;
+      Append_String (SQL, ".", Status);
+      if Status /= Data_OK then
+         return;
+      end if;
+      Append_Quoted_Ident (SQL, Col_Name, Status);
+   end Append_Qualified_Column;
 
    procedure Append_All_Columns
      (SQL    : in out Bounded_SQL;
@@ -195,6 +159,33 @@ is
       end loop;
       Status := Data_OK;
    end Append_All_Columns;
+
+   procedure Append_All_Qualified_Columns
+     (SQL    : in out Bounded_SQL;
+      Alias  : Bounded_Ident;
+      Meta   : Entity_Metadata;
+      Status : out Data_Status)
+   is
+      Init_Len : constant SQL_Length := SQL.Length with Ghost;
+   begin
+      Append_Qualified_Column (SQL, Alias, Meta.Columns (1).Name, Status);
+      if Status /= Data_OK then
+         return;
+      end if;
+
+      for I in 2 .. Meta.Column_Count loop
+         pragma Loop_Invariant (SQL.Length >= Init_Len + 7);
+         Append_String (SQL, ", ", Status);
+         if Status /= Data_OK then
+            return;
+         end if;
+         Append_Qualified_Column (SQL, Alias, Meta.Columns (I).Name, Status);
+         if Status /= Data_OK then
+            return;
+         end if;
+      end loop;
+      Status := Data_OK;
+   end Append_All_Qualified_Columns;
 
    procedure Build_Insert_SQL
      (Meta   : Entity_Metadata;
