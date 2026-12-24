@@ -12,3 +12,4 @@
 **/*.stdout
 **/*.tmp
 meta_e2e_testing/__pycache__/
+tls_client/build/

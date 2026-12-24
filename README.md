@@ -189,11 +189,17 @@ Across the 11 crates, the codebase contains **152 Ada/SPARK source files (47,421
 
 ### Building, Proving, & Testing Locally
 
-#### 1. Initialize Submodules (for `json_parser` JSONTestSuite conformance tests)
+#### 1. Initialize Submodules (for `json_parser` JSONTestSuite and `tls_client`)
+
+The isolated TLS client crate (`tls_client/`) uses `s2n-tls` (`v1.7.17`) and `AWS-LC` (`v5.19.0`) as git submodules under `third_party/` (alongside `json_parser/tests/JSONTestSuite`). Clone with submodules or initialize them after cloning:
 
 ```bash
+git clone --recurse-submodules <repo-url>
+# or, in an existing clone:
 git submodule update --init --recursive
 ```
+
+> **Build Tool Note:** CMake and a C compiler are **only** required when building the isolated `tls_client` crate (`make -C tls_client all` or `alr build` inside `tls_client/`). None of the pure Sans-I/O core crates or `http2_webserver` require CMake or `s2n-tls`/`AWS-LC`.
 
 #### 2. Containerized Environment (Recommended)
 
@@ -251,4 +257,5 @@ For downstream crates with large upstream dependency trees (`app_session_managem
 
 ### Licensing
 
-- Released into the public domain under **The Unlicense** (see [`LICENSE.txt`](LICENSE.txt)); all 11 crate `alire.toml` manifests declare `licenses = "Unlicense"`.
+- `Ada4Microservices` is released into the public domain under **The Unlicense** (see [`LICENSE.txt`](LICENSE.txt)); all crate `alire.toml` manifests declare `licenses = "Unlicense"`.
+- Third-party git submodules (`s2n-tls`, `AWS-LC`, and `JSONTestSuite`) remain under their own respective upstream licenses; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,29 @@
+name = "tls_client"
+description = "Isolated client-only TLS wrapper over s2n-tls and AWS-LC"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["tls", "client", "s2n-tls", "aws-lc", "spark", "verification"]
+
+project-files = ["tls_client.gpr"]
+
+[[depends-on]]
+gnatprove = "^16.2.0"
+
+[[actions]]
+type = "pre-build"
+command = ["make", "all"]
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/tls_client_tests.gpr", "-p", "-f"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_tls_client"]
