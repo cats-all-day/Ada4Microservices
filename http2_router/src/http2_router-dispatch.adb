@@ -39,7 +39,8 @@ is
          Target          => Target_None,
          Handler         => No_Handler,
          Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => No_Methods);
+         Allowed_Methods => No_Methods,
+         Auth_Policy     => Default_Deny_Policy);
 
       if Path_Too_Long then
          Result.Outcome     := Match_URI_Too_Long;
@@ -82,7 +83,8 @@ is
                      Target          => Item.Target,
                      Handler         => Item.Handler,
                      Max_Body_Bytes  => Item.Max_Body_Bytes,
-                     Allowed_Methods => Item.Methods);
+                     Allowed_Methods => Item.Methods,
+                     Auth_Policy     => Item.Auth_Policy);
                   return;
                end if;
             end if;
@@ -97,7 +99,8 @@ is
             Target          => Target_None,
             Handler         => No_Handler,
             Max_Body_Bytes  => Max_Request_Body_Size,
-            Allowed_Methods => Allowed);
+            Allowed_Methods => Allowed,
+            Auth_Policy     => Default_Deny_Policy);
       end if;
    end Match_Route;
 
@@ -109,6 +112,15 @@ is
    begin
       Match_Route (Table, Head.Method, Head.Path, Head.Path_Too_Long, Result);
    end Match_Request_Head;
+
+   procedure Authorize_Match
+     (Match     : Match_Result;
+      Principal : Authenticated_Principal;
+      Decision  : out Auth_Decision)
+   is
+   begin
+      Evaluate_Route_Auth (Match.Auth_Policy, Principal, Decision);
+   end Authorize_Match;
 
    procedure Build_Dispatch_Error_Response
      (Result   : Match_Result;

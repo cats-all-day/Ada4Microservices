@@ -1,0 +1,25 @@
+name = "app_auth"
+description = "Pure SPARK Gold Sans-I/O authentication, principals, and grant witnesses"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["auth", "authorization", "rbac", "sans-io", "spark", "verification"]
+
+project-files = ["app_auth.gpr"]
+
+[[depends-on]]
+gnatprove = "^16.2.0"
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/app_auth_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_app_auth"]

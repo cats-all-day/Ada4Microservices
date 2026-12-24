@@ -5,7 +5,9 @@
 with Interfaces;
 with HTTP2.Types;
 with HTTP2.HPACK;
+with App_Auth.Principal; use App_Auth.Principal;
 with HTTP2_Router.Types; use HTTP2_Router.Types;
+with HTTP2_Router.Auth;  use HTTP2_Router.Auth;
 
 package HTTP2_Router.Dispatch
   with Pure, SPARK_Mode => On
@@ -35,6 +37,7 @@ is
       Target         : Route_Target_Kind       := Target_None;
       Handler        : Handler_ID              := No_Handler;
       Max_Body_Bytes : Request_Body_Len_Type   := Max_Request_Body_Size;
+      Auth_Policy    : Route_Auth_Policy       := Default_Deny_Policy;
    end record;
 
    Empty_Route : constant Route_Entry :=
@@ -43,7 +46,12 @@ is
       Methods        => [others => False],
       Target         => Target_None,
       Handler        => No_Handler,
-      Max_Body_Bytes => Max_Request_Body_Size);
+      Max_Body_Bytes => Max_Request_Body_Size,
+      Auth_Policy    =>
+        (Mode            => Auth_Deny_By_Default,
+         Required_Grants =>
+           (Items => [others => (Data => [others => 0], Length => 0)],
+            Count => 0)));
 
    type Route_Array is array (Route_Index_Type) of Route_Entry;
 
@@ -60,7 +68,12 @@ is
             Methods        => [others => False],
             Target         => Target_None,
             Handler        => No_Handler,
-            Max_Body_Bytes => Max_Request_Body_Size)],
+            Max_Body_Bytes => Max_Request_Body_Size,
+            Auth_Policy    =>
+              (Mode            => Auth_Deny_By_Default,
+               Required_Grants =>
+                 (Items => [others => (Data => [others => 0], Length => 0)],
+                  Count => 0)))],
       Count   => 0);
 
    function Make_Route
@@ -69,14 +82,16 @@ is
       Target         : Route_Target_Kind := Target_Handler;
       Handler        : Handler_ID := No_Handler;
       Match_Kind     : Route_Match_Kind := Match_Exact;
-      Max_Body_Bytes : Request_Body_Len_Type := Max_Request_Body_Size)
+      Max_Body_Bytes : Request_Body_Len_Type := Max_Request_Body_Size;
+      Auth_Policy    : Route_Auth_Policy := Default_Deny_Policy)
       return Route_Entry
    is ((Pattern        => Make_Path (Pattern),
         Match_Kind     => Match_Kind,
         Methods        => Methods,
         Target         => Target,
         Handler        => Handler,
-        Max_Body_Bytes => Max_Body_Bytes))
+        Max_Body_Bytes => Max_Body_Bytes,
+        Auth_Policy    => Auth_Policy))
      with Pre => Pattern'Length <= Max_Path_Length;
 
    procedure Add_Route
@@ -155,6 +170,7 @@ is
       Handler         : Handler_ID             := No_Handler;
       Max_Body_Bytes  : Request_Body_Len_Type  := Max_Request_Body_Size;
       Allowed_Methods : Method_Set             := No_Methods;
+      Auth_Policy     : Route_Auth_Policy      := Default_Deny_Policy;
    end record;
 
    procedure Match_Route
@@ -168,7 +184,8 @@ is
           Result.Outcome = Match_URI_Too_Long
           and then Result.HTTP_Status = Status_414_URI_Too_Long
           and then Result.Matched_Index = 0
-          and then Result.Allowed_Methods = No_Methods,
+          and then Result.Allowed_Methods = No_Methods
+          and then Result.Auth_Policy = Default_Deny_Policy,
 
         not Path_Too_Long and then Any_Route_Matches (Table, Method, Path) =>
           Result.Outcome = Match_OK
@@ -180,7 +197,9 @@ is
           and then Result.Handler =
                      Table.Entries (Result.Matched_Index).Handler
           and then Result.Max_Body_Bytes =
-                     Table.Entries (Result.Matched_Index).Max_Body_Bytes,
+                     Table.Entries (Result.Matched_Index).Max_Body_Bytes
+          and then Result.Auth_Policy =
+                     Table.Entries (Result.Matched_Index).Auth_Policy,
 
         not Path_Too_Long
         and then not Any_Route_Matches (Table, Method, Path)
@@ -191,19 +210,38 @@ is
           and then not Allows_Method (Result.Allowed_Methods, Method)
           and then (for all M in Standard_Method =>
                       Result.Allowed_Methods (M) =
-                        Method_Allowed_For_Path (Table, Path, M)),
+                        Method_Allowed_For_Path (Table, Path, M))
+          and then Result.Auth_Policy = Default_Deny_Policy,
 
         not Path_Too_Long
         and then not Any_Path_Matches (Table, Path) =>
           Result.Outcome = Match_Not_Found
           and then Result.HTTP_Status = Status_404_Not_Found
           and then Result.Matched_Index = 0
-          and then Result.Allowed_Methods = No_Methods);
+          and then Result.Allowed_Methods = No_Methods
+          and then Result.Auth_Policy = Default_Deny_Policy);
 
    procedure Match_Request_Head
      (Table  : Route_Table;
       Head   : Request_Head;
       Result : out Match_Result);
+
+   --  Evaluates the matched route's fail-closed Auth_Policy against Principal.
+   procedure Authorize_Match
+     (Match     : Match_Result;
+      Principal : Authenticated_Principal;
+      Decision  : out Auth_Decision)
+     with Pre => Match.Outcome = Match_OK,
+          Post =>
+            (if Decision.Kind = Decision_Allow then
+               Decision.HTTP_Status = Status_200_OK
+               and then (Is_Explicitly_Public (Match.Auth_Policy)
+                         or else Is_Authenticated (Principal))
+             elsif Decision.Kind = Decision_Unauthorized then
+               Decision.HTTP_Status = Status_401_Unauthorized
+               and then not Is_Authenticated (Principal)
+             else
+               Decision.HTTP_Status = Status_403_Forbidden);
 
    Max_Dispatch_Error_Body_Size : constant := 64;
 

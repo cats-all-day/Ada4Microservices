@@ -11,12 +11,14 @@ tags = ["http2", "router", "json", "sans-io", "spark", "verification"]
 project-files = ["http2_router.gpr"]
 
 [[depends-on]]
+app_auth = "*"
 http2 = "*"
 json_binder = "*"
 json_parser = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
+app_auth = { path = "../app_auth" }
 http2 = { path = "../http2" }
 json_binder = { path = "../json_binder" }
 json_parser = { path = "../json_parser" }

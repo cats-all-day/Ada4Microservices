@@ -7,6 +7,7 @@ with HTTP2.Types;            use HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP2.Connection;       use HTTP2.Connection;
 with HTTP2_Router.Types;     use HTTP2_Router.Types;
+with HTTP2_Router.Auth;      use HTTP2_Router.Auth;
 with HTTP2_Router.Dispatch;  use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;    use HTTP2_Router.Health;
 
@@ -53,7 +54,12 @@ is
          Target          => Target_None,
          Handler         => No_Handler,
          Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => [others => False]);
+         Allowed_Methods => [others => False],
+         Auth_Policy     =>
+           (Mode            => Auth_Deny_By_Default,
+            Required_Grants =>
+              (Items => [others => (Data => [others => 0], Length => 0)],
+               Count => 0)));
       Body_Buf        : Octet_Array (1 .. Max_Request_Body_Size) :=
         [others => 0];
       Body_Len        : Request_Body_Len_Type := 0;
@@ -85,7 +91,12 @@ is
          Target          => Target_None,
          Handler         => No_Handler,
          Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => [others => False]),
+         Allowed_Methods => [others => False],
+         Auth_Policy     =>
+           (Mode            => Auth_Deny_By_Default,
+            Required_Grants =>
+              (Items => [others => (Data => [others => 0], Length => 0)],
+               Count => 0))),
       Body_Buf        => [others => 0],
       Body_Len        => 0,
       Body_Overflowed => False,
