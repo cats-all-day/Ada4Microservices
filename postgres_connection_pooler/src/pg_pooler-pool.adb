@@ -65,6 +65,7 @@ is
                   and then Pool.Servers (Server).State = Server_Idle
                   and then Pool.Wait_Queue.Count = 0,
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Pool.Clients (Client).State = Client_Assigned
                   and then Pool.Clients (Client).Has_Server
                   and then Pool.Clients (Client).Server = Server
@@ -90,6 +91,7 @@ is
                   and then New_Client_State in
                              Client_Terminated | Client_Errored,
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Pool.Servers (Server).State = Server_Tainted
                   and then not Pool.Servers (Server).Has_Client
                   and then
@@ -113,6 +115,7 @@ is
                   and then Pool.Servers (Server).State = Server_Assigned
                   and then Pool.Servers (Server).Copy = Copy_None,
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Prev_Client = Pool.Servers'Old (Server).Client
                   and then Pool.Clients (Prev_Client).State = Client_Idle
                   and then not Pool.Clients (Prev_Client).Has_Server
@@ -181,6 +184,7 @@ is
                   and then New_Client_State in
                              Client_Terminated | Client_Errored,
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Pool.Clients (Client).State = New_Client_State
                   and then not Pool.Clients (Client).Has_Server
                   and then not Contains (Pool.Wait_Queue, Client)
@@ -197,6 +201,7 @@ is
                     (for all S in Server_Id =>
                        Pool.Servers (S).State /= Server_Idle),
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Pool.Servers = Pool.Servers'Old
                   and then Result.Action in
                              Client_Act_Queued | Client_Act_Queue_Full
@@ -223,6 +228,7 @@ is
                   and then Pool.Clients (Client).State = Client_Idle
                   and then Kind not in FMsg_Unknown | FMsg_Terminate,
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then
                     (for all S in Server_Id =>
                        (if Pool.Servers'Old (S).State = Server_Assigned then
@@ -270,6 +276,7 @@ is
                  and then S_Entry.Client = S_Entry.Client'Old
                  and then S_Entry.Version = S_Entry.Version'Old
                  and then S_Entry.Real_Key = S_Entry.Real_Key'Old
+                 and then S_Entry.Tx_Status = S_Entry.Tx_Status'Old
                else
                  S_Entry = S_Entry'Old);
 

@@ -231,3 +231,92 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (3035/3035 checks proved across all 14 analyzed units in `pg_pooler` and `pg_wire`: 641 flow, 2394 provers, 0 justified, 0 unproved, 0 `pragma Assume`)
 - **Test (`alr -n test`):** PASS (`ALL PG_POOLER TESTS PASSED`: `Test_Types`, `Test_Queue`, `Test_Wire`, `Test_Pool_Mutual_Exclusion`, `Test_Pool_Strict_Release`, `Test_Pool_Wait_Queue`, `Test_Pool_Cancel_Routing`)
+
+
+---
+
+## Transaction Management & RLS Context Additions
+
+### Iteration 21 — `PG_Pooler.RLS.Encode_Set_Config` (`src/pg_pooler-rls.adb`)
+- **Gate:** `build`
+- **Check / Message:** `pg_pooler-rls.adb:300:09: warning: array aggregate using () is an obsolescent syntax, use [] instead [-gnatwj]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Param_Values` used Ada 2012 parentheses `(...)` for an array aggregate under `-gnat2022 -gnatwae`, which flags `()` array aggregates as obsolescent (`-gnatwj`).
+- **Fix / Diff Summary:** Changed `Param_Values := (...)` to Ada 2022 bracket syntax `[...]` in `src/pg_pooler-rls.adb`.
+- **Outcome:** `build` PASS; `gnatprove` on `pg_pooler-rls.adb` failed on 2 range checks in `Make_Binding`.
+
+### Iteration 22 — `PG_Pooler.RLS.Make_Binding` (`src/pg_pooler-rls.ads`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_pooler-rls.adb:138:31: medium: range check might fail, cannot prove upper bound for Name'Length`
+  - `pg_pooler-rls.adb:139:32: medium: range check might fail, cannot prove upper bound for Value'Length`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:** `Is_Valid_Setting_Name` and `Is_Valid_Setting_Value` had no `Post` contracts exporting their length bounds (`3 .. Max_Setting_Name_Length` and `0 .. Max_Setting_Value_Length`), so GNATprove could not deduce the upper bounds at `Make_Binding`'s assignments without unfolding the functions' loops.
+- **Fix / Diff Summary:** Added `Post` clauses to `Is_Valid_Setting_Name` and `Is_Valid_Setting_Value` in `src/pg_pooler-rls.ads` exporting their exact length bounds.
+- **Outcome:** `build` PASS, `gnatprove` PASS (3176/3176 checks proved, 0 unproved, 0 warnings).
+
+### Milestone 5 — `PG_Pooler.RLS` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects -u pg_pooler-rls.adb`):** PASS (3176/3176 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+
+
+### Iteration 23 — `PG_Pooler.Pool` & `PG_Pooler.Transaction` (`src/pg_pooler-pool.ads`, `src/pg_pooler-transaction.adb`)
+- **Gate:** `build`
+- **Check / Message:**
+  - `pg_pooler-transaction.adb:40:04: (style) subprogram body has no previous spec [-gnatys]`
+  - `pg_pooler-pool.ads:360:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Private helper `Begin_SQL_Text` lacked a forward specification under `-gnatys`, and the newly strengthened `On_Backend_Frame` postcondition line in `pg_pooler-pool.ads` was 80 columns wide (exceeding the 79-column `-gnatyM` limit).
+- **Fix / Diff Summary:** Added a forward declaration for `Begin_SQL_Text` in `src/pg_pooler-transaction.adb` and wrapped line 360 in `src/pg_pooler-pool.ads`.
+- **Outcome:** `pg_pooler-transaction.adb` compiled cleanly; `pg_pooler-pool.ads:361` failed `-gnatyM` (80 columns).
+
+### Iteration 24 — `PG_Pooler.Pool` (`src/pg_pooler-pool.ads`)
+- **Gate:** `build`
+- **Check / Message:** `pg_pooler-pool.ads:361:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** The wrapped continuation line `Pool.Servers'Old (Server).Client)));` reached column 80.
+- **Fix / Diff Summary:** Reduced continuation indentation on line 361 of `src/pg_pooler-pool.ads`.
+- **Outcome:** `build` PASS; `pg_pooler-pool.adb` proved 100%; `pg_pooler-transaction.adb` failed 10 proof checks (`Begin_SQL_Text` length bound, `UoW_Invariant` across 8 subprograms, `Submit_One` `Result.Error` postcondition) and 6 flow warnings.
+
+### Iteration 25 — `PG_Pooler.Pool` & `PG_Pooler.Transaction`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_pooler-transaction.adb:96:40: medium: precondition might fail` (`From_String (Begin_SQL_Text (Options))`)
+  - `pg_pooler-transaction.ads:237,264,317,338,361,386,404` & `pg_pooler-transaction.adb:327`: `medium: postcondition might fail, cannot prove UoW_Invariant (UoW, Pool)`
+  - `pg_pooler-transaction.ads:290:19: medium: postcondition might fail` (`possible fix: postcondition of call at pg_pooler-transaction.adb:410 should mention Result`)
+  - `pg_pooler-transaction.adb:392,398,404,410,435,599`: 6 flow warnings (`Step` outer-scope, unused `Result` init, unused `Hdr`)
+- **Counterexample (if any):** Provers reached time limit on `UoW_Invariant` and `From_String` precondition.
+- **Diagnosis:**
+  1. `PG_Pooler.Pool.On_Client_Frame`, `On_Backend_Frame`, and `Disconnect_Client` did not export `Pool.Config = Pool.Config'Old` in their `Post` contracts, so `PG_Pooler.Transaction` could not prove `UoW.Client <= Pool.Config.Client_Cap` inside `UoW_Invariant` after any pool call.
+  2. `Begin_SQL_Text` lacked a `Post` bounding its returned `String` length (`<= 64 <= Max_Buffer_Length`) for `From_String`.
+  3. `Submit_One` used an outer-scope `Step` variable and did not export `Result.Error /= UoW_OK` on failure; `On_Work_Frame` had a redundant `Result` initialization; `On_Backend_Frame` left `Hdr` unread; error fallback branches needed defensive `UoW.Phase` reconciliation with `Pool.Clients (UoW.Client).State`.
+- **Fix / Diff Summary:**
+  1. Added `and then Pool.Config = Pool.Config'Old` to `On_Client_Frame`, `On_Backend_Frame`, and `Disconnect_Client` in `src/pg_pooler-pool.ads`.
+  2. Added `Post => Begin_SQL_Text'Result'Length in 5 .. 64` to `Begin_SQL_Text` in `src/pg_pooler-transaction.adb`.
+  3. Moved `Step` inside `Submit_One`, added `Result.Error /= UoW_OK` to `Submit_One`'s `Post`, removed dead `Result` init in `On_Work_Frame`, inspected `Hdr.Total_Size` in `On_Backend_Frame`, and added a clean `Sync_UoW_On_Pool_Error` reconciliation for non-forward error branches.
+- **Outcome:** All flow warnings and all `UoW_Invariant` checks resolved; 4 proof checks remaining (`Pool.Config = Pool.Config'Old` in `PG_Pooler.Pool` and `Result.Server_Released` in `PG_Pooler.Transaction.On_Backend_Frame`).
+
+### Iteration 26 — `PG_Pooler.Pool` Helpers & `PG_Pooler.Transaction.Reconcile_UoW_After_Error`
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `pg_pooler-pool.ads:271,314,372`: `medium: postcondition might fail, cannot prove Pool.Config = Pool.Config'Old`
+  - `pg_pooler-transaction.ads:390:24`: `medium: postcondition might fail, cannot prove Result.Server_Released`
+- **Counterexample (if any):** Provers reached time limit before completing the proof.
+- **Diagnosis:**
+  1. Private helpers in `src/pg_pooler-pool.adb` (`Link_Idle_Server_To_Client`, `Taint_Assigned_Pair`, `Release_Server_And_Dispatch`, `Remove_Waiting_Client`, `Queue_Idle_Client`, `Handle_Client_Idle_Frame`) take `Pool : in out Pool_State` without exporting `Pool.Config = Pool.Config'Old` in their `Post`.
+  2. `Reconcile_UoW_After_Error` in `src/pg_pooler-transaction.adb` did not export `UoW.Phase not in UoW_Committed | UoW_Rolled_Back` in its `Post`, so `On_Backend_Frame` could not rule out reaching `UoW_Committed`/`UoW_Rolled_Back` on the `Server_Tainted` path.
+- **Fix / Diff Summary:**
+  1. Added `and then Pool.Config = Pool.Config'Old` to the 6 private helper `Post` contracts in `src/pg_pooler-pool.adb`.
+  2. Added `and then UoW.Phase not in UoW_Committed | UoW_Rolled_Back` to `Reconcile_UoW_After_Error`'s `Post` in `src/pg_pooler-transaction.adb`.
+- **Outcome:** `build` PASS, `gnatprove` PASS (3286/3286 checks proved, 0 unproved, 0 warnings).
+
+### Milestone 6 — `PG_Pooler.Transaction` & Strengthened `PG_Pooler.Pool` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects -u pg_pooler-pool.adb pg_pooler-transaction.adb`):** PASS (3286/3286 checks proved, 0 unproved, 0 warnings, 0 `pragma Assume`)
+
+
+### Milestone 7 — Full Transaction Management & RLS Verification (PASS)
+- **Zero-Heap & Anti-Cheating Audit:** Verified all 13 source files in `postgres_connection_pooler/src/` carry `Pure, SPARK_Mode => On` (bodies `SPARK_Mode => On`) with 0 occurrences of `access`, `new`, `SPARK_Mode => Off` / `SPARK_Mode (Off)`, `pragma Assume`, `Unchecked_Conversion`, or `Unchecked_Access`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (3286/3286 checks proved across all units in `pg_pooler`, 0 justified, 0 unproved, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`ALL PG_POOLER TESTS PASSED`: `Test_Types`, `Test_Queue`, `Test_Wire`, `Test_Pool_Mutual_Exclusion`, `Test_Pool_Strict_Release`, `Test_Pool_Wait_Queue`, `Test_Pool_Cancel_Routing`, `Test_RLS`, `Test_Transaction_UoW`)

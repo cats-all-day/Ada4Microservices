@@ -11,6 +11,8 @@ with PG_Pooler.Types;
 with PG_Pooler.Queue;
 with PG_Pooler.Wire;
 with PG_Pooler.Pool;
+with PG_Pooler.RLS;
+with PG_Pooler.Transaction;
 
 procedure Test_PG_Pooler is
    use PG_Wire.Types;
@@ -21,6 +23,8 @@ procedure Test_PG_Pooler is
    use PG_Pooler.Queue;
    use PG_Pooler.Wire;
    use PG_Pooler.Pool;
+   use PG_Pooler.RLS;
+   use PG_Pooler.Transaction;
    use type Interfaces.Unsigned_8;
 
    procedure Assert (Cond : Boolean; Msg : String);
@@ -60,6 +64,8 @@ procedure Test_PG_Pooler is
    procedure Test_Pool_Strict_Release;
    procedure Test_Pool_Wait_Queue;
    procedure Test_Pool_Cancel_Routing;
+   procedure Test_RLS;
+   procedure Test_Transaction_UoW;
 
    procedure Assert (Cond : Boolean; Msg : String) is
    begin
@@ -913,6 +919,385 @@ procedure Test_PG_Pooler is
               "Decoded C2 routed CancelRequest matches S1 Real_Key");
    end Test_Pool_Cancel_Routing;
 
+   procedure Test_RLS is
+      B1, B2  : RLS_Binding;
+      Ctx     : RLS_Context;
+      Ok      : Boolean;
+      Buf     : Octet_Array (1 .. 512) := [others => 0];
+      Small   : Octet_Array (1 .. 20)  := [others => 0];
+      Frames  : Set_Config_Frames;
+      W_Stat  : Wire_Status;
+      F_Kind  : Frontend_Message_Kind;
+      Hdr     : Message_Header;
+      Null_V  : constant Octet_Array (1 .. 3) :=
+        [1 => Character'Pos ('a'), 2 => 0, 3 => Character'Pos ('b')];
+      Too_Big : constant String (1 .. Max_Setting_Value_Length + 1) :=
+        [others => 'x'];
+      Long_N  : constant String (1 .. Max_Setting_Segment_Length + 1) :=
+        [others => 'a'];
+   begin
+      --  Setting name syntax validation
+      Assert (Is_Valid_Setting_Name (From_String ("app.tenant_id")),
+              "Valid GUC name app.tenant_id");
+      Assert (Is_Valid_Setting_Name (From_String ("_rls.org_123")),
+              "Valid GUC name _rls.org_123");
+      Assert (not Is_Valid_Setting_Name (From_String ("tenant_id")),
+              "Reject unqualified name without dot");
+      Assert (not Is_Valid_Setting_Name (From_String (".tenant")),
+              "Reject leading dot");
+      Assert (not Is_Valid_Setting_Name (From_String ("app.")),
+              "Reject trailing dot");
+      Assert (not Is_Valid_Setting_Name (From_String ("app.a.b")),
+              "Reject multiple dots");
+      Assert (not Is_Valid_Setting_Name (From_String ("1app.tenant")),
+              "Reject leading digit in prefix");
+      Assert (not Is_Valid_Setting_Name (From_String ("app.1tenant")),
+              "Reject leading digit in suffix");
+      Assert (not Is_Valid_Setting_Name (From_String ("app.x; DROP TABLE")),
+              "Reject SQL metacharacters in setting name");
+      Assert (not Is_Valid_Setting_Name (From_String (Long_N & ".x")),
+              "Reject >63-byte prefix segment");
+
+      --  Setting value validation
+      Assert (Is_Valid_Setting_Value (From_String ("")),
+              "Empty setting value is valid");
+      Assert (Is_Valid_Setting_Value (From_String ("tenant-42; 'quoted'")),
+              "Arbitrary non-NUL text value is safely parameterized");
+      Assert (not Is_Valid_Setting_Value (Null_V),
+              "Reject embedded NUL in setting value");
+      Assert (not Is_Valid_Setting_Value (From_String (Too_Big)),
+              "Reject setting value > Max_Setting_Value_Length");
+
+      --  Make_Binding & RLS_Context duplicate / capacity checks
+      Make_Binding_From_Strings
+        ("app.tenant_id", "tenant-abc-123", B1, Ok);
+      Assert (Ok and then Is_Valid_Binding (B1), "Make valid tenant binding");
+
+      Make_Binding_From_Strings ("bad_name", "val", B2, Ok);
+      Assert (not Ok and then not Is_Valid_Binding (B2),
+              "Reject invalid binding name");
+
+      Ctx := Empty_Context;
+      Assert (Ctx.Count = 0 and then Is_Valid_Context (Ctx), "Empty context");
+      Add_Binding (Ctx, B1, Ok);
+      Assert (Ok and then Ctx.Count = 1, "Add first binding");
+      Add_Binding (Ctx, B1, Ok);
+      Assert (not Ok and then Ctx.Count = 1, "Reject duplicate setting name");
+
+      Make_Tenant_User_Context ("tenant-1", "user-99", Ctx, Ok);
+      Assert (Ok and then Ctx.Count = 2 and then Is_Valid_Context (Ctx),
+              "Make_Tenant_User_Context builds 2 valid bindings");
+
+      --  Encode_Set_Config Extended Query framing verification
+      Encode_Set_Config (Ctx.Bindings (1), Buf, Frames, W_Stat);
+      Assert (Is_OK (W_Stat) and then Frames_In_Bounds (Frames, Buf),
+              "Encode_Set_Config succeeds");
+
+      Inspect_Frontend_Frame
+        (Buf (Frames.Parse_Frame.First ..
+                Frames.Parse_Frame.First + Frames.Parse_Frame.Length - 1),
+         F_Kind, Hdr, W_Stat);
+      Assert (Is_OK (W_Stat) and then F_Kind = FMsg_Parse
+                and then Hdr.Total_Size = Frames.Parse_Frame.Length,
+              "Parse frame valid");
+      --  Parse payload starts with unnamed statement "" (0x00) followed by
+      --  "SELECT set_config($1, $2, true)" (0x00)
+      Assert (Buf (Frames.Parse_Frame.First + 5) = 0,
+              "Parse uses unnamed statement");
+      Assert (Span_Equals
+                (Buf,
+                 (First  => Frames.Parse_Frame.First + 6,
+                  Length => Set_Config_SQL'Length),
+                 From_String (Set_Config_SQL)),
+              "Parse SQL matches SELECT set_config($1, $2, true)");
+
+      Inspect_Frontend_Frame
+        (Buf (Frames.Bind_Frame.First ..
+                Frames.Bind_Frame.First + Frames.Bind_Frame.Length - 1),
+         F_Kind, Hdr, W_Stat);
+      Assert (Is_OK (W_Stat) and then F_Kind = FMsg_Bind
+                and then Hdr.Total_Size = Frames.Bind_Frame.Length,
+              "Bind frame valid");
+
+      Inspect_Frontend_Frame
+        (Buf (Frames.Execute_Frame.First ..
+                Frames.Execute_Frame.First + Frames.Execute_Frame.Length - 1),
+         F_Kind, Hdr, W_Stat);
+      Assert (Is_OK (W_Stat) and then F_Kind = FMsg_Execute
+                and then Hdr.Total_Size = Frames.Execute_Frame.Length,
+              "Execute frame valid");
+
+      Inspect_Frontend_Frame
+        (Buf (Frames.Sync_Frame.First ..
+                Frames.Sync_Frame.First + Frames.Sync_Frame.Length - 1),
+         F_Kind, Hdr, W_Stat);
+      Assert (Is_OK (W_Stat) and then F_Kind = FMsg_Sync
+                and then Hdr.Total_Size = 5,
+              "Sync frame valid");
+
+      --  Small buffer & invalid binding rejected
+      Encode_Set_Config (Ctx.Bindings (1), Small, Frames, W_Stat);
+      Assert (W_Stat.Error = Buffer_Too_Small and then Frames.Total_Length = 0,
+              "Encode_Set_Config rejects too-small buffer");
+      Encode_Set_Config (B2, Buf, Frames, W_Stat);
+      Assert (not Is_OK (W_Stat) and then Frames.Total_Length = 0,
+              "Encode_Set_Config rejects invalid binding");
+   end Test_RLS;
+
+   procedure Test_Transaction_UoW is
+      Pool    : Pool_State;
+      Cfg     : constant Pool_Config :=
+        (Client_Cap => 4, Server_Cap => 1, Queue_Cap => 2);
+      C1, C2  : Client_Id;
+      S1      : Server_Id;
+      Wake    : Wakeup_Result;
+      Err     : Pool_Error;
+      UoW1    : Unit_Of_Work;
+      UoW2    : Unit_Of_Work;
+      F_Res   : UoW_Frontend_Result;
+      B_Res   : UoW_Backend_Result;
+      Ctx     : RLS_Context;
+      Ok      : Boolean;
+      Frames  : Set_Config_Frames;
+      Buf     : Octet_Array (1 .. 512) := [others => 0];
+      Last    : Byte_Count;
+      W_Stat  : Wire_Status;
+      Taint   : Boolean;
+      Aff_S   : Server_Id;
+      Ser_RO  : constant Tx_Options :=
+        (Isolation   => Isolation_Serializable,
+         Access_Mode => Access_Read_Only,
+         Deferrable  => True);
+      Bad_Opt : constant Tx_Options :=
+        (Isolation   => Isolation_Read_Committed,
+         Access_Mode => Access_Read_Write,
+         Deferrable  => True);
+   begin
+      Initialize (Pool, Cfg);
+      Register_Server
+        (Pool, Protocol_Version_3_2, Make_Key (301, 16, 1), S1, Wake, Err);
+      Assert (Err = Pool_OK, "Reg S1");
+      Register_Client
+        (Pool, Protocol_Version_3_2, Make_Key (401, 16, 2), C1, Err);
+      Assert (Err = Pool_OK, "Reg C1");
+      Register_Client
+        (Pool, Protocol_Version_3_2, Make_Key (402, 16, 3), C2, Err);
+      Assert (Err = Pool_OK, "Reg C2");
+
+      --  1. Happy path: BEGIN -> RLS (tenant + user) -> Work -> COMMIT -> 'I'
+      Initialize_UoW (Pool, C1, UoW1);
+      Assert (UoW_Invariant (UoW1, Pool) and then UoW1.Phase = UoW_Idle,
+              "UoW1 initialized");
+
+      --  Invalid options rejected cleanly
+      Begin_Unit_Of_Work (Pool, UoW1, Bad_Opt, Buf, F_Res);
+      Assert (F_Res.Error = UoW_Invalid_Options
+                and then UoW1.Phase = UoW_Idle,
+              "Invalid Tx_Options rejected");
+
+      Begin_Unit_Of_Work (Pool, UoW1, Ser_RO, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK
+                and then F_Res.Action = Client_Act_Forward_To_Server
+                and then UoW1.Phase = UoW_Begin_Pending
+                and then UoW1.Has_Server
+                and then UoW1.Server = S1,
+              "BEGIN forwarded to S1");
+
+      Build_Command_Complete_Frame (Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK and then not B_Res.Server_Released
+                and then UoW1.Phase = UoW_Begin_Pending,
+              "CommandComplete keeps Begin_Pending");
+
+      Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK and then not B_Res.Server_Released
+                and then UoW1.Phase = UoW_Active
+                and then Server_Status (Pool, S1) = Server_Assigned,
+              "ReadyForQuery('T') activates UoW without releasing S1");
+
+      --  Apply tenant + user RLS bindings via SELECT set_config($1, $2, true)
+      Make_Tenant_User_Context ("tenant-42", "user-7", Ctx, Ok);
+      Assert (Ok, "Build tenant/user RLS context");
+
+      for I in 1 .. Ctx.Count loop
+         Apply_RLS_Binding (Pool, UoW1, Ctx.Bindings (I), Buf, Frames, F_Res);
+         Assert (F_Res.Error = UoW_OK
+                   and then UoW1.Phase = UoW_RLS_Pending
+                   and then F_Res.Bytes_Written = Frames.Total_Length,
+                 "Apply_RLS_Binding forwards 4 Extended Query frames");
+
+         Build_Empty_Backend_Frame (Backend_Tag_Parse_Complete, Buf, Last);
+         PG_Pooler.Transaction.On_Backend_Frame
+           (Pool, UoW1, Buf (1 .. Last), B_Res);
+         Assert (B_Res.Error = UoW_OK and then UoW1.Phase = UoW_RLS_Pending,
+                 "RLS ParseComplete");
+
+         Build_Empty_Backend_Frame (Backend_Tag_Bind_Complete, Buf, Last);
+         PG_Pooler.Transaction.On_Backend_Frame
+           (Pool, UoW1, Buf (1 .. Last), B_Res);
+         Assert (B_Res.Error = UoW_OK and then UoW1.Phase = UoW_RLS_Pending,
+                 "RLS BindComplete");
+
+         Build_Command_Complete_Frame (Buf, Last);
+         PG_Pooler.Transaction.On_Backend_Frame
+           (Pool, UoW1, Buf (1 .. Last), B_Res);
+         Assert (B_Res.Error = UoW_OK and then UoW1.Phase = UoW_RLS_Pending,
+                 "RLS CommandComplete");
+
+         Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+         PG_Pooler.Transaction.On_Backend_Frame
+           (Pool, UoW1, Buf (1 .. Last), B_Res);
+         Assert (B_Res.Error = UoW_OK
+                   and then not B_Res.Server_Released
+                   and then UoW1.Phase = UoW_Active,
+                 "RLS ReadyForQuery('T') returns to UoW_Active");
+      end loop;
+      Assert (UoW1.RLS_Applied = 2, "Both RLS bindings applied");
+
+      --  Application work query inside UoW
+      Encode_Query (From_String ("SELECT id FROM items"), Buf, Last, W_Stat);
+      Assert (Is_OK (W_Stat), "Encode work query");
+      On_Work_Frame (Pool, UoW1, Buf (1 .. Last), F_Res);
+      Assert (F_Res.Error = UoW_OK and then UoW1.Phase = UoW_Active,
+              "On_Work_Frame forwarded");
+
+      --  Commit rejected while work query still has Pending_Ready > 0
+      Commit_Unit_Of_Work (Pool, UoW1, Buf, F_Res);
+      Assert (F_Res.Error = UoW_Invalid_State
+                and then UoW1.Phase = UoW_Active,
+              "Commit rejected while work frame in flight");
+
+      Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK and then not B_Res.Server_Released
+                and then UoW1.Phase = UoW_Active,
+              "Work ReadyForQuery('T') keeps UoW_Active");
+
+      --  Queue C2 BEGIN while C1 still holds the only server S1
+      Initialize_UoW (Pool, C2, UoW2);
+      Begin_Unit_Of_Work (Pool, UoW2, Default_Tx_Options, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK
+                and then F_Res.Action = Client_Act_Queued
+                and then UoW2.Phase = UoW_Begin_Queued
+                and then not UoW2.Has_Server,
+              "C2 BEGIN queued while C1 holds S1");
+
+      --  C1 COMMIT -> ReadyForQuery('I') releases S1 and wakes C2!
+      Commit_Unit_Of_Work (Pool, UoW1, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK
+                and then UoW1.Phase = UoW_Commit_Pending
+                and then F_Res.Bytes_Written = 12,
+              "COMMIT forwarded");
+
+      Build_Ready_Frame (Tx_Idle, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK
+                and then B_Res.Server_Released
+                and then UoW1.Phase = UoW_Committed
+                and then not UoW1.Has_Server
+                and then Client_Status (Pool, C1) = Client_Idle
+                and then B_Res.Has_Woken_Client
+                and then B_Res.Woken_Client = C2,
+              "COMMIT ReadyForQuery('I') releases S1 and wakes C2");
+
+      --  2. C2 resumes queued BEGIN -> error -> Tx_Status='E' -> ROLLBACK
+      Assert (UoW_Invariant (UoW2, Pool),
+              "UoW2 invariant holds after wakeup");
+      Resume_Queued_Begin (Pool, UoW2, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK
+                and then UoW2.Phase = UoW_Begin_Pending
+                and then UoW2.Server = S1,
+              "C2 Resume_Queued_Begin forwards BEGIN to S1");
+
+      Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW2, Buf (1 .. Last), B_Res);
+      Assert (UoW2.Phase = UoW_Active, "C2 UoW active");
+
+      Encode_Query (From_String ("BAD SQL"), Buf, Last, W_Stat);
+      On_Work_Frame (Pool, UoW2, Buf (1 .. Last), F_Res);
+      Assert (F_Res.Error = UoW_OK, "C2 work query sent");
+
+      Build_Error_Frame ("ERROR", "42601", Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW2, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK and then not B_Res.Server_Released,
+              "Non-fatal error forwarded");
+
+      Build_Ready_Frame (Tx_Failed_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW2, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK
+                and then not B_Res.Server_Released
+                and then UoW2.Phase = UoW_Failed,
+              "ReadyForQuery('E') moves UoW2 to UoW_Failed without release");
+
+      Rollback_Unit_Of_Work (Pool, UoW2, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK
+                and then UoW2.Phase = UoW_Rollback_Pending
+                and then F_Res.Bytes_Written = 14,
+              "ROLLBACK forwarded from UoW_Failed");
+
+      Build_Ready_Frame (Tx_Idle, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW2, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK
+                and then B_Res.Server_Released
+                and then UoW2.Phase = UoW_Rolled_Back
+                and then Server_Status (Pool, S1) = Server_Idle,
+              "ROLLBACK ReadyForQuery('I') releases S1 back to Server_Idle");
+
+      --  3. Deferred constraint / serialization failure on COMMIT -> rollback
+      Initialize_UoW (Pool, C1, UoW1);
+      Begin_Unit_Of_Work (Pool, UoW1, Default_Tx_Options, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK, "C1 BEGIN #2");
+      Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (UoW1.Phase = UoW_Active, "C1 UoW #2 active");
+
+      Commit_Unit_Of_Work (Pool, UoW1, Buf, F_Res);
+      Assert (F_Res.Error = UoW_OK and then UoW1.Phase = UoW_Commit_Pending,
+              "C1 COMMIT #2 pending");
+      Build_Error_Frame ("ERROR", "40001", Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_OK and then UoW1.Saw_Error_In_Commit,
+              "Serialization error recorded during COMMIT");
+      Build_Ready_Frame (Tx_Idle, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (B_Res.Error = UoW_Commit_Aborted
+                and then B_Res.Commit_Aborted
+                and then B_Res.Server_Released
+                and then UoW1.Phase = UoW_Rolled_Back
+                and then Server_Status (Pool, S1) = Server_Idle,
+              "Aborted COMMIT transitions to UoW_Rolled_Back and releases S1");
+
+      --  4. Mid-transaction Abort_Unit_Of_Work taints assigned server
+      Initialize_UoW (Pool, C1, UoW1);
+      Begin_Unit_Of_Work (Pool, UoW1, Default_Tx_Options, Buf, F_Res);
+      Build_Ready_Frame (Tx_In_Transaction, Buf, Last);
+      PG_Pooler.Transaction.On_Backend_Frame
+        (Pool, UoW1, Buf (1 .. Last), B_Res);
+      Assert (UoW1.Phase = UoW_Active, "C1 UoW #3 active");
+
+      Abort_Unit_Of_Work (Pool, UoW1, Taint, Aff_S);
+      Assert (Taint and then Aff_S = S1
+                and then UoW1.Phase = UoW_Errored
+                and then not UoW1.Has_Server
+                and then Server_Status (Pool, S1) = Server_Tainted
+                and then Client_Status (Pool, C1) = Client_Free,
+              "Abort_Unit_Of_Work taints server and frees client");
+      Assert (Pool_Invariant (Pool) and then UoW_Invariant (UoW1, Pool),
+              "Final invariants preserved");
+   end Test_Transaction_UoW;
+
 begin
    Test_Types;
    Test_Queue;
@@ -921,5 +1306,7 @@ begin
    Test_Pool_Strict_Release;
    Test_Pool_Wait_Queue;
    Test_Pool_Cancel_Routing;
+   Test_RLS;
+   Test_Transaction_UoW;
    Ada.Text_IO.Put_Line ("ALL PG_POOLER TESTS PASSED");
 end Test_PG_Pooler;
