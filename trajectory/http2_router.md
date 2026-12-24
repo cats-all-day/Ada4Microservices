@@ -228,3 +228,38 @@ is recorded here before modifying code.
 
 
 
+
+## Milestone 5 — Authentication & Authorization (`app_auth` Integration & `Route_Auth_Policy`)
+
+### Iteration 16 — `Spark_Router_Verify.Dispatch_Protected_Write` (unused assignment)
+- **Gate:** `gnatprove` (`tests/http2_router_tests.gpr -u spark_router_verify.ads`)
+- **Check / Message:** `spark_router_verify.adb:197:16: warning: unused assignment` (`Headers := HTTP2.HPACK.Empty_Field_List;`)
+- **Counterexample (if any):** N/A (`http2_router` library build passed in `0.96s`; `http2_router` crate proved **4841/4841 checks** with 0 errors and 0 warnings).
+- **Diagnosis:** Every return path in `Dispatch_Protected_Write` unconditionally writes `Headers` via `Build_Auth_Error_Response` or `Build_Basic_Response_Headers`, so the initial assignment to `Empty_Field_List` is a dead store (promoted to error by `--warnings=error`).
+- **Fix / Diff Summary:** Removed redundant `Headers := HTTP2.HPACK.Empty_Field_List;` in `http2_router/tests/src/spark_router_verify.adb`.
+- **Outcome:** Re-running `spark_router_verify.ads` proof and `alr -n test`.
+
+### Iteration 17 — `Test_HTTP2_Router.Test_Auth_Policy_And_Dispatch` (line length `-gnatyM`)
+- **Gate:** `test`
+- **Check / Message:**
+  - `test_http2_router.adb:1221:80: (style) this line is too long: 80 [-gnatyM]`
+  - `test_http2_router.adb:1242:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`spark_router_verify.ads` proved **5123/5123 checks**, 0 errors, 0 warnings).
+- **Diagnosis:** Two lines in `Test_Auth_Policy_And_Dispatch` were 80 characters, exceeding the 79-column `-gnatyg` limit.
+- **Fix / Diff Summary:** Wrapped lines 1221 and 1242 in `http2_router/tests/src/test_http2_router.adb` to <= 79 columns.
+- **Outcome:** Re-running `http2_router` test gate.
+
+### Iteration 18 — `Spark_Router_Verify` (redundant `with Interfaces;` in body `-gnatwr`)
+- **Gate:** `test`
+- **Check / Message:** `spark_router_verify.adb:3:06: warning: redundant with clause in body [-gnatwr]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `with Interfaces;` was added to `spark_router_verify.ads` for `Router_Timestamp`, making the existing `with Interfaces;` in `spark_router_verify.adb` redundant under `-gnatwae`.
+- **Fix / Diff Summary:** Removed redundant `with Interfaces;` from `http2_router/tests/src/spark_router_verify.adb`.
+- **Outcome:** Re-running `spark_router_verify.ads` proof and `http2_router` test gate.
+
+### Milestone 5 — `app_auth` Integration & `Route_Auth_Policy` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`0.96s`, 0 warnings/errors)
+- **GNATprove (library `http2_router.gpr`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4841/4841 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_router_verify.ads`, covering `Lookup_Grants(Subject)`, `Route_Auth_Policy`, `401`/`403` mapping, and `Pre` / `Grant_Witness` checks):** PASS (**5123/5123 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`, `Test_Auth_Policy_And_Dispatch`, `Test_Session_E2E` — `ALL TESTS PASSED`)
+- **Anti-Cheating / Sans-I/O Audit (`app_auth/src/` & `http2_router/src/`):** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode (Off)` / `SPARK_Mode => Off`, 0 heap allocators, 0 sockets/file I/O/wall-clock syscalls/C bindings.

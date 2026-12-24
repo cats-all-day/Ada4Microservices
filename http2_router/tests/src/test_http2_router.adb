@@ -8,7 +8,10 @@ with HTTP2.HPACK;
 with HTTP2.Fields;
 with HTTP2.Connection;
 with JSON_Binder.Types;
+with App_Auth.Types;
+with App_Auth.Principal;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
+with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
 with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
@@ -26,6 +29,7 @@ procedure Test_HTTP2_Router is
    procedure Test_Health;
    procedure Test_Static_Files;
    procedure Test_JSON_Glue;
+   procedure Test_Auth_Policy_And_Dispatch;
    procedure Test_Session_E2E;
 
    procedure Check (Cond : Boolean; Msg : String) is
@@ -1186,12 +1190,187 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_Session_E2E");
    end Test_Session_E2E;
 
+   procedure Test_Auth_Policy_And_Dispatch is
+      use App_Auth.Types;
+      use App_Auth.Principal;
+      use Spark_Router_Verify;
+
+      Table    : Route_Table := Empty_Route_Table;
+      OK       : Boolean;
+      M        : Match_Result;
+      Decision : Auth_Decision;
+      Now      : constant Router_Timestamp := 1_700_000_500;
+      Sess     : Router_Session_Record;
+      P_Anon   : constant Authenticated_Principal := Unauthenticated_Principal;
+      P_View   : Authenticated_Principal;
+      P_Write  : Authenticated_Principal;
+      P_Admin  : Authenticated_Principal;
+      A_Status : Auth_Status;
+      Both_Req : Grant_Set := Empty_Grant_Set;
+      Hdrs     : HTTP2.HPACK.Field_List;
+      Body_Buf : HTTP2.Types.Octet_Array (1 .. 64);
+      Body_Len : Natural;
+      Code     : HTTP_Status_Code;
+      Executed : Boolean;
+   begin
+      --  Authenticate test principals via Lookup_Grants(Subject).
+      Sess := (Subject    => Make_Subject ("viewer"),
+               Expires_At => 1_700_001_000,
+               Revoked    => False);
+      Router_Session_Auth.Authenticate_Session (Sess, Now, P_View, A_Status);
+      Check (App_Auth.Types.Is_OK (A_Status)
+               and then Is_Authenticated (P_View),
+             "Viewer authenticates");
+
+      Sess.Subject := Make_Subject ("writer");
+      Router_Session_Auth.Authenticate_Session (Sess, Now, P_Write, A_Status);
+      Check (App_Auth.Types.Is_OK (A_Status)
+               and then Is_Authenticated (P_Write),
+             "Writer authenticates");
+
+      Sess.Subject := Make_Subject ("admin");
+      Router_Session_Auth.Authenticate_Session (Sess, Now, P_Admin, A_Status);
+      Check (App_Auth.Types.Is_OK (A_Status)
+               and then Is_Authenticated (P_Admin),
+             "Admin authenticates");
+
+      Add_Grant (Both_Req, Grant_Items_Write, A_Status);
+      Check (App_Auth.Types.Is_OK (A_Status), "Both_Req add write");
+      Add_Grant (Both_Req, Grant_Items_Admin, A_Status);
+      Check (App_Auth.Types.Is_OK (A_Status), "Both_Req add admin");
+
+      --  1. Route with omitted Auth_Policy defaults to fail-closed deny.
+      Add_Route
+        (Table,
+         Make_Route ("/default-deny", Single_Method (Method_GET),
+                     Handler => 1),
+         OK);
+      Check (OK, "Add default-deny route");
+
+      --  2. Explicit public route (/healthz and custom /public).
+      Add_Route (Table, Liveness_Route, OK);
+      Check (OK, "Add liveness route");
+
+      --  3. Authenticated-only route.
+      Add_Route
+        (Table,
+         Make_Route ("/me", Single_Method (Method_GET), Handler => 2,
+                     Auth_Policy => Authenticated_Route_Policy),
+         OK);
+      Check (OK, "Add /me route");
+
+      --  4. Single required grant route.
+      Add_Route
+        (Table,
+         Make_Route ("/items", Single_Method (Method_POST), Handler => 3,
+                     Auth_Policy => Require_Grant_Policy (Grant_Items_Write)),
+         OK);
+      Check (OK, "Add /items route");
+
+      --  5. All-grants and Any-grant routes.
+      Add_Route
+        (Table,
+         Make_Route ("/admin/all", Single_Method (Method_DELETE), Handler => 4,
+                     Auth_Policy => Require_All_Grants_Policy (Both_Req)),
+         OK);
+      Check (OK, "Add /admin/all route");
+
+      Add_Route
+        (Table,
+         Make_Route ("/admin/any", Single_Method (Method_GET), Handler => 5,
+                     Auth_Policy => Require_Any_Grant_Policy (Both_Req)),
+         OK);
+      Check (OK, "Add /admin/any route");
+
+      --  Verify fail-closed default deny: 401 anon, 403 even for admin!
+      Match_Route (Table, Method_GET, Make_Path ("/default-deny"), False, M);
+      Check (M.Outcome = Match_OK
+               and then M.Auth_Policy = Default_Deny_Policy,
+             "Matched /default-deny carries Default_Deny_Policy");
+      Authorize_Match (M, P_Anon, Decision);
+      Check (Decision.Kind = Decision_Unauthorized
+               and then Decision.HTTP_Status = Status_401_Unauthorized,
+             "Default-deny rejects anon with 401");
+      Authorize_Match (M, P_Admin, Decision);
+      Check (Decision.Kind = Decision_Forbidden
+               and then Decision.HTTP_Status = Status_403_Forbidden
+               and then Decision.Status = Auth_Policy_Invalid,
+             "Default-deny rejects even admin with 403");
+
+      --  Verify explicit public route allows unauthenticated caller.
+      Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
+      Check (M.Outcome = Match_OK
+               and then Is_Explicitly_Public (M.Auth_Policy),
+             "/healthz is explicitly public");
+      Authorize_Match (M, P_Anon, Decision);
+      Check (Decision.Kind = Decision_Allow
+               and then Decision.HTTP_Status = Status_200_OK,
+             "Explicit public route allows anon");
+
+      --  Verify authenticated-only route: 401 anon, 200 viewer.
+      Match_Route (Table, Method_GET, Make_Path ("/me"), False, M);
+      Authorize_Match (M, P_Anon, Decision);
+      Check (Decision.HTTP_Status = Status_401_Unauthorized, "/me anon 401");
+      Authorize_Match (M, P_View, Decision);
+      Check (Decision.Kind = Decision_Allow, "/me viewer 200");
+
+      --  Verify grant-protected route + method-level Pre/witness pipeline.
+      Match_Route (Table, Method_POST, Make_Path ("/items"), False, M);
+      Dispatch_Protected_Write
+        (M, Method_POST, P_Anon, Hdrs, Body_Buf, Body_Len, Code, Executed);
+      Check (Code = Status_401_Unauthorized
+               and then not Executed
+               and then Hdrs.Count = 5
+               and then Body_Len > 0,
+             "POST /items anon -> 401 with www-authenticate");
+
+      Dispatch_Protected_Write
+        (M, Method_HEAD, P_Anon, Hdrs, Body_Buf, Body_Len, Code, Executed);
+      Check (Code = Status_401_Unauthorized
+               and then not Executed
+               and then Hdrs.Count = 5
+               and then Body_Len = 0,
+             "HEAD /items anon -> 401 with empty body");
+
+      Dispatch_Protected_Write
+        (M, Method_POST, P_View, Hdrs, Body_Buf, Body_Len, Code, Executed);
+      Check (Code = Status_403_Forbidden
+               and then not Executed
+               and then Hdrs.Count = 4
+               and then Body_Len > 0,
+             "POST /items viewer -> 403 Forbidden");
+
+      Dispatch_Protected_Write
+        (M, Method_POST, P_Write, Hdrs, Body_Buf, Body_Len, Code, Executed);
+      Check (Code = Status_200_OK and then Executed,
+             "POST /items writer -> 200 and witness-checked method executed");
+
+      --  Verify All-grants vs Any-grant semantics.
+      Match_Route (Table, Method_DELETE, Make_Path ("/admin/all"), False, M);
+      Authorize_Match (M, P_Write, Decision);
+      Check (Decision.HTTP_Status = Status_403_Forbidden,
+             "/admin/all denies writer missing admin grant");
+      Authorize_Match (M, P_Admin, Decision);
+      Check (Decision.Kind = Decision_Allow, "/admin/all allows admin");
+
+      Match_Route (Table, Method_GET, Make_Path ("/admin/any"), False, M);
+      Authorize_Match (M, P_View, Decision);
+      Check (Decision.HTTP_Status = Status_403_Forbidden,
+             "/admin/any denies viewer");
+      Authorize_Match (M, P_Write, Decision);
+      Check (Decision.Kind = Decision_Allow,
+             "/admin/any allows writer with write grant");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Auth_Policy_And_Dispatch");
+   end Test_Auth_Policy_And_Dispatch;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
    Test_Health;
    Test_Static_Files;
    Test_JSON_Glue;
+   Test_Auth_Policy_And_Dispatch;
    Test_Session_E2E;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;

@@ -1,7 +1,5 @@
 --  Implementation of Spark_Router_Verify typed DTO codecs and handler.
 
-with Interfaces;
-
 package body Spark_Router_Verify
   with SPARK_Mode => On
 is
@@ -117,5 +115,118 @@ is
       HTTP_Status := Status_201_Created;
       OK          := True;
    end Handle_Create_Item;
+
+   procedure Extract_Router_Subject
+     (Session : Router_Session_Record;
+      Subject : out Bounded_Subject;
+      OK      : out Boolean)
+   is
+   begin
+      if Is_Valid_Subject (Session.Subject) then
+         Subject := Session.Subject;
+         OK      := True;
+      else
+         Subject := Empty_Subject;
+         OK      := False;
+      end if;
+   end Extract_Router_Subject;
+
+   procedure Router_Lookup_Grants
+     (Subject : Bounded_Subject;
+      Grants  : out Grant_Set;
+      Found   : out Boolean)
+   is
+      Writer : constant Bounded_Subject := Make_Subject ("writer");
+      Admin  : constant Bounded_Subject := Make_Subject ("admin");
+      Viewer : constant Bounded_Subject := Make_Subject ("viewer");
+      Status : Auth_Status;
+   begin
+      Grants := Empty_Grant_Set;
+      Found  := False;
+
+      if Subjects_Equal (Subject, Writer) then
+         Add_Grant (Grants, Grant_Items_Write, Status);
+         if not App_Auth.Types.Is_OK (Status) then
+            Grants := Empty_Grant_Set;
+            return;
+         end if;
+         Found := True;
+      elsif Subjects_Equal (Subject, Admin) then
+         Add_Grant (Grants, Grant_Items_Write, Status);
+         if not App_Auth.Types.Is_OK (Status) then
+            Grants := Empty_Grant_Set;
+            return;
+         end if;
+         Add_Grant (Grants, Grant_Items_Admin, Status);
+         if not App_Auth.Types.Is_OK (Status) then
+            Grants := Empty_Grant_Set;
+            return;
+         end if;
+         Found := True;
+      elsif Subjects_Equal (Subject, Viewer) then
+         Found := True;
+      end if;
+   end Router_Lookup_Grants;
+
+   procedure Internal_Create_Item_Checked
+     (Principal : Authenticated_Principal;
+      Witness   : Grant_Witness;
+      Accepted  : out Boolean)
+   is
+      pragma Unreferenced (Principal, Witness);
+   begin
+      Accepted := True;
+   end Internal_Create_Item_Checked;
+
+   procedure Dispatch_Protected_Write
+     (Match       : Match_Result;
+      Method      : HTTP_Method;
+      Principal   : Authenticated_Principal;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code;
+      Executed    : out Boolean)
+   is
+      Decision : Auth_Decision;
+      Witness  : Grant_Witness;
+      W_Status : Auth_Status;
+   begin
+      Body_Buf := [others => 0];
+      Body_Len := 0;
+      Executed := False;
+
+      Authorize_Match (Match, Principal, Decision);
+      if Decision.Kind /= Decision_Allow then
+         Build_Auth_Error_Response
+           (Decision, Method, Headers, Body_Buf, Body_Len);
+         HTTP_Status := Decision.HTTP_Status;
+         return;
+      end if;
+
+      Acquire_Grant_Witness (Principal, Grant_Items_Write, Witness, W_Status);
+      if not App_Auth.Types.Is_OK (W_Status) then
+         if W_Status = Auth_Unauthenticated then
+            Decision :=
+              (Kind        => Decision_Unauthorized,
+               HTTP_Status => Status_401_Unauthorized,
+               Status      => Auth_Unauthenticated);
+         else
+            Decision :=
+              (Kind        => Decision_Forbidden,
+               HTTP_Status => Status_403_Forbidden,
+               Status      => Auth_Forbidden);
+         end if;
+         Build_Auth_Error_Response
+           (Decision, Method, Headers, Body_Buf, Body_Len);
+         HTTP_Status := Decision.HTTP_Status;
+         return;
+      end if;
+
+      Internal_Create_Item_Checked (Principal, Witness, Executed);
+      Build_Basic_Response_Headers
+        (Status_200_OK, Content_Type_JSON, 0, Headers);
+      HTTP_Status := Status_200_OK;
+   end Dispatch_Protected_Write;
 
 end Spark_Router_Verify;

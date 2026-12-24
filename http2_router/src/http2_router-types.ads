@@ -47,6 +47,7 @@ is
    Status_201_Created                : constant HTTP_Status_Code := 201;
    Status_204_No_Content             : constant HTTP_Status_Code := 204;
    Status_400_Bad_Request            : constant HTTP_Status_Code := 400;
+   Status_401_Unauthorized           : constant HTTP_Status_Code := 401;
    Status_403_Forbidden              : constant HTTP_Status_Code := 403;
    Status_404_Not_Found              : constant HTTP_Status_Code := 404;
    Status_405_Method_Not_Allowed     : constant HTTP_Status_Code := 405;

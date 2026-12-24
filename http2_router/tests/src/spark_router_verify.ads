@@ -1,12 +1,20 @@
 --  SPARK_Mode => On verification unit instantiating HTTP2_Router.JSON_Endpoint
 --  and HTTP2_Router.JSON_Glue.Encode_Typed_Response on realistic typed DTOs.
 
+with Interfaces;
+with HTTP2.Types;
+with HTTP2.HPACK;
 with JSON_Parser.Types;
 with JSON_Binder.Types;   use JSON_Binder.Types;
 with JSON_Binder.Decoder; use JSON_Binder.Decoder;
 with JSON_Binder.Writer;  use JSON_Binder.Writer;
 with JSON_Binder.Bounded_Strings;
+with App_Auth.Types;      use App_Auth.Types;
+with App_Auth.Principal;  use App_Auth.Principal;
+with App_Auth.Principal.Session_Provider;
 with HTTP2_Router.Types;  use HTTP2_Router.Types;
+with HTTP2_Router.Auth;   use HTTP2_Router.Auth;
+with HTTP2_Router.Dispatch; use HTTP2_Router.Dispatch;
 with HTTP2_Router.JSON_Glue;
 with HTTP2_Router.JSON_Endpoint;
 
@@ -74,5 +82,99 @@ is
        (Response_Type    => Create_Item_Response,
         Default_Response => Default_Create_Item_Response,
         Encode_Response  => Encode_Create_Item_Response);
+
+   --  Generic SPARK proof instantiation covering Lookup_Grants(Subject),
+   --  route-level policy evaluation, 401/403 mapping, and method-level
+   --  Pre / capability witness checks.
+   use type Interfaces.Integer_64;
+
+   subtype Router_Timestamp is
+     Interfaces.Integer_64 range 0 .. Interfaces.Integer_64'Last;
+
+   type Router_Session_Record is record
+      Subject    : Bounded_Subject  := (Data => [others => 0], Length => 0);
+      Expires_At : Router_Timestamp := 0;
+      Revoked    : Boolean          := False;
+   end record;
+
+   function Is_Router_Session_Active
+     (Session : Router_Session_Record;
+      Now     : Router_Timestamp) return Boolean
+   is (Is_Valid_Subject (Session.Subject)
+       and then not Session.Revoked
+       and then Now < Session.Expires_At);
+
+   procedure Extract_Router_Subject
+     (Session : Router_Session_Record;
+      Subject : out Bounded_Subject;
+      OK      : out Boolean)
+     with Post =>
+       (if OK then Is_Valid_Subject (Subject) else Subject.Length = 0);
+
+   procedure Router_Lookup_Grants
+     (Subject : Bounded_Subject;
+      Grants  : out Grant_Set;
+      Found   : out Boolean)
+     with Post => (if Found then Is_Valid_Grant_Set (Grants));
+
+   package Router_Session_Auth is new App_Auth.Principal.Session_Provider
+     (Session_Type      => Router_Session_Record,
+      Timestamp_Type    => Router_Timestamp,
+      Is_Session_Active => Is_Router_Session_Active,
+      Extract_Subject   => Extract_Router_Subject,
+      Lookup_Grants     => Router_Lookup_Grants);
+
+   Grant_Items_Write : constant Bounded_Grant :=
+     (Data =>
+        [1 => Character'Pos ('i'), 2 => Character'Pos ('t'),
+         3 => Character'Pos ('e'), 4 => Character'Pos ('m'),
+         5 => Character'Pos ('s'), 6 => Character'Pos (':'),
+         7 => Character'Pos ('w'), 8 => Character'Pos ('r'),
+         9 => Character'Pos ('i'), 10 => Character'Pos ('t'),
+         11 => Character'Pos ('e'), others => 0],
+      Length => 11);
+
+   Grant_Items_Admin : constant Bounded_Grant :=
+     (Data =>
+        [1 => Character'Pos ('i'), 2 => Character'Pos ('t'),
+         3 => Character'Pos ('e'), 4 => Character'Pos ('m'),
+         5 => Character'Pos ('s'), 6 => Character'Pos (':'),
+         7 => Character'Pos ('a'), 8 => Character'Pos ('d'),
+         9 => Character'Pos ('m'), 10 => Character'Pos ('i'),
+         11 => Character'Pos ('n'), others => 0],
+      Length => 11);
+
+   --  Internal method protected statically by Pre => Require_Grant.
+   procedure Internal_Create_Item_Checked
+     (Principal : Authenticated_Principal;
+      Witness   : Grant_Witness;
+      Accepted  : out Boolean)
+     with Pre  => Require_Grant (Principal, Grant_Items_Write)
+                  and then Grant_Witness_Matches
+                             (Witness, Principal, Grant_Items_Write),
+          Post => Accepted;
+
+   --  Verified routed auth pipeline: evaluates Match_Result.Auth_Policy,
+   --  emits 401/403 HTTP/2 error responses on denial, or acquires a
+   --  Grant_Witness and invokes Internal_Create_Item_Checked on allow.
+   procedure Dispatch_Protected_Write
+     (Match       : Match_Result;
+      Method      : HTTP_Method;
+      Principal   : Authenticated_Principal;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code;
+      Executed    : out Boolean)
+     with Pre  => Match.Outcome = Match_OK
+                  and then Body_Buf'Length >= Max_Auth_Error_Body_Size,
+          Post => Body_Len <= Body_Buf'Length
+                  and then (if Executed then
+                              HTTP_Status = Status_200_OK
+                              and then Require_Grant
+                                         (Principal, Grant_Items_Write)
+                            else
+                              HTTP_Status = Status_401_Unauthorized
+                              or else HTTP_Status = Status_403_Forbidden);
 
 end Spark_Router_Verify;

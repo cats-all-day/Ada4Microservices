@@ -4,6 +4,7 @@
 with HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP2_Router.Types;    use HTTP2_Router.Types;
+with HTTP2_Router.Auth;     use HTTP2_Router.Auth;
 with HTTP2_Router.Dispatch; use HTTP2_Router.Dispatch;
 
 package HTTP2_Router.Health
@@ -37,15 +38,17 @@ is
 
    function Liveness_Route return Route_Entry is
      (Make_Route
-        (Pattern => Liveness_Path,
-         Methods => GET_And_HEAD,
-         Target  => Target_Health_Live));
+        (Pattern     => Liveness_Path,
+         Methods     => GET_And_HEAD,
+         Target      => Target_Health_Live,
+         Auth_Policy => Public_Route_Policy));
 
    function Readiness_Route return Route_Entry is
      (Make_Route
-        (Pattern => Readiness_Path,
-         Methods => GET_And_HEAD,
-         Target  => Target_Health_Ready));
+        (Pattern     => Readiness_Path,
+         Methods     => GET_And_HEAD,
+         Target      => Target_Health_Ready,
+         Auth_Policy => Public_Route_Policy));
 
    --  Liveness probe handler (/healthz): 200 OK for GET/HEAD, 405 otherwise.
    procedure Handle_Liveness
