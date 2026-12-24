@@ -5,6 +5,7 @@ with JSON_Binder.Types;
 with JSON_Binder.Decoder;
 with JSON_Binder.Writer;
 with JSON_Binder.Bounded_Strings;
+with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
 with HTTP2_Router.JSON_Endpoint;
 with HTTP2_Router.JSON_Glue;    use HTTP2_Router.JSON_Glue;
 with HTTP2.Fields;
@@ -608,10 +609,7 @@ is
       Body_Len := Total;
    end Build_Rate_Limit_Response;
 
-   procedure Build_Route_Table
-     (Static_Prefix : String;
-      Table         : out Route_Table)
-   is
+   procedure Build_Route_Table (Table : out Route_Table) is
       OK : Boolean;
    begin
       Table := Empty_Route_Table;
@@ -622,19 +620,21 @@ is
       Add_Route
         (Table,
          Make_Route
-           (Pattern => Root_Path,
-            Methods => GET_And_HEAD,
-            Target  => Target_Handler,
-            Handler => Handler_Root),
+           (Pattern     => Root_Path,
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_Root,
+            Auth_Policy => Public_Route_Policy),
          OK);
       pragma Assert (OK);
       Add_Route
         (Table,
          Make_Route
-           (Pattern => Options_Path,
-            Methods => Single_Method (Method_OPTIONS),
-            Target  => Target_Handler,
-            Handler => Handler_Options),
+           (Pattern     => Options_Path,
+            Methods     => Single_Method (Method_OPTIONS),
+            Target      => Target_Handler,
+            Handler     => Handler_Options,
+            Auth_Policy => Public_Route_Policy),
          OK);
       pragma Assert (OK);
       Add_Route
@@ -644,16 +644,18 @@ is
             Methods        => Single_Method (Method_POST),
             Target         => Target_Handler,
             Handler        => Handler_Echo,
-            Max_Body_Bytes => Max_Echo_Body_Bytes),
+            Max_Body_Bytes => Max_Echo_Body_Bytes,
+            Auth_Policy    => Public_Route_Policy),
          OK);
       pragma Assert (OK);
       Add_Route
         (Table,
          Make_Route
-           (Pattern => DB_Ping_Path,
-            Methods => GET_And_HEAD,
-            Target  => Target_Handler,
-            Handler => Handler_DB_Ping),
+           (Pattern     => DB_Ping_Path,
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_DB_Ping,
+            Auth_Policy => Public_Route_Policy),
          OK);
       pragma Assert (OK);
       Add_Route
@@ -663,30 +665,11 @@ is
             Methods        => Single_Method (Method_POST),
             Target         => Target_Handler,
             Handler        => Handler_DB_Echo,
-            Max_Body_Bytes => Max_Echo_Body_Bytes),
-         OK);
-      pragma Assert (OK);
-      Add_Route
-        (Table,
-         Make_Route
-           (Pattern    => Static_Prefix,
-            Methods    => GET_And_HEAD,
-            Target     => Target_Static_Prefix,
-            Match_Kind => Match_Prefix),
+            Max_Body_Bytes => Max_Echo_Body_Bytes,
+            Auth_Policy    => Public_Route_Policy),
          OK);
       pragma Assert (OK);
    end Build_Route_Table;
-
-   function Build_Static_Config
-     (Static_Prefix : String;
-      Static_Root   : String) return Static_Mount_Config
-   is
-      Cfg : Static_Mount_Config := Default_Web_Assets_Config;
-   begin
-      Cfg.URL_Prefix := Make_Path (Static_Prefix);
-      Cfg.Root_Name  := Make_Path (Static_Root);
-      return Cfg;
-   end Build_Static_Config;
 
    function Compute_Readiness
      (Shutting_Down : Boolean;
@@ -1004,78 +987,5 @@ is
    begin
       Build_Error_JSON (Status, Code, Head_Only, Headers, Body_Buf, Body_Len);
    end Build_Service_Error_Response;
-
-   procedure Build_Static_Path_Error_Response
-     (Status    : Path_Validation_Status;
-      Head_Only : Boolean;
-      Headers   : out HTTP2.HPACK.Field_List;
-      Body_Buf  : out HTTP2.Types.Octet_Array;
-      Body_Len  : out Natural)
-   is
-      Code : constant HTTP_Status_Code := Map_Path_Error_To_HTTP (Status);
-   begin
-      case Status is
-         when Path_Traversal_Rejected =>
-            Build_Error_JSON
-              (Code, "path_traversal_rejected",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Extension_Forbidden =>
-            Build_Error_JSON
-              (Code, "extension_forbidden",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Null_Byte_Rejected =>
-            Build_Error_JSON
-              (Code, "null_byte_rejected",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Invalid_Encoding =>
-            Build_Error_JSON
-              (Code, "invalid_encoding",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Invalid_Character =>
-            Build_Error_JSON
-              (Code, "invalid_character",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Too_Long =>
-            Build_Error_JSON
-              (Code, "uri_too_long",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Outside_Prefix | Path_Empty =>
-            Build_Error_JSON
-              (Code, "not_found",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Path_Valid =>
-            Build_Error_JSON
-              (Code, "ok",
-               Head_Only, Headers, Body_Buf, Body_Len);
-      end case;
-   end Build_Static_Path_Error_Response;
-
-   procedure Build_Static_Desc_Error_Response
-     (Status    : Descriptor_Status;
-      Head_Only : Boolean;
-      Headers   : out HTTP2.HPACK.Field_List;
-      Body_Buf  : out HTTP2.Types.Octet_Array;
-      Body_Len  : out Natural)
-   is
-   begin
-      case Status is
-         when Desc_Method_Not_Allowed =>
-            Build_Error_JSON
-              (Status_405_Method_Not_Allowed, "method_not_allowed",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Desc_Not_Found =>
-            Build_Error_JSON
-              (Status_404_Not_Found, "not_found",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Desc_File_Too_Large =>
-            Build_Error_JSON
-              (Status_413_Payload_Too_Large, "file_too_large",
-               Head_Only, Headers, Body_Buf, Body_Len);
-         when Desc_OK =>
-            Build_Error_JSON
-              (Status_200_OK, "ok",
-               Head_Only, Headers, Body_Buf, Body_Len);
-      end case;
-   end Build_Static_Desc_Error_Response;
 
 end HTTP2_Webserver.App;

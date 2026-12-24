@@ -1,7 +1,7 @@
 --  Pure Sans-I/O routed HTTP/2 server session driving HTTP2.Connection.
 --  Automatically dispatches routes (404/405/414), serves /healthz and /readyz
 --  probes, enforces bounded per-route request bodies (413 overflow flagging),
---  and provides zero-buffering chunked streaming hooks for static files.
+--  and provides externally streamed response hooks for outer runtimes.
 
 with HTTP2.Types;            use HTTP2.Types;
 with HTTP2.HPACK;
@@ -59,7 +59,15 @@ is
            (Mode            => Auth_Deny_By_Default,
             Required_Grants =>
               (Items => [others => (Data => [others => 0], Length => 0)],
-               Count => 0)));
+               Count => 0)),
+         Pipeline        =>
+           (Before_Auth => (Steps => [others => 1], Count => 0),
+            During_Auth =>
+              (Mode            => Auth_Deny_By_Default,
+               Required_Grants =>
+                 (Items => [others => (Data => [others => 0], Length => 0)],
+                  Count => 0)),
+            After_Auth  => (Steps => [others => 1], Count => 0)));
       Body_Buf        : Octet_Array (1 .. Max_Request_Body_Size) :=
         [others => 0];
       Body_Len        : Request_Body_Len_Type := 0;
@@ -96,7 +104,15 @@ is
            (Mode            => Auth_Deny_By_Default,
             Required_Grants =>
               (Items => [others => (Data => [others => 0], Length => 0)],
-               Count => 0))),
+               Count => 0)),
+         Pipeline        =>
+           (Before_Auth => (Steps => [others => 1], Count => 0),
+            During_Auth =>
+              (Mode            => Auth_Deny_By_Default,
+               Required_Grants =>
+                 (Items => [others => (Data => [others => 0], Length => 0)],
+                  Count => 0)),
+            After_Auth  => (Steps => [others => 1], Count => 0))),
       Body_Buf        => [others => 0],
       Body_Len        => 0,
       Body_Overflowed => False,
@@ -147,7 +163,7 @@ is
 
    function Has_Pending_Request (Sess : Routed_Session) return Boolean;
 
-   --  Copies the next completed application/static request waiting for the
+   --  Copies the next completed application request waiting for the
    --  outer runtime. Leaves the slot open in Slot_Streaming_External until
    --  the runtime submits a buffered response or streams chunks and closes it.
    procedure Take_Pending_Request
@@ -179,8 +195,7 @@ is
                   and then Body_Len <= Body_Data'Length,
           Post => Session_Valid (Sess);
 
-   --  Begins an externally streamed response (e.g., static files via
-   --  Static_Files.Stream_Descriptor + Next_Chunk_Plan).
+   --  Begins an externally streamed response for the outer runtime.
    procedure Begin_Stream_Response
      (Sess       : in out Routed_Session;
       SID        : Non_Zero_Stream_ID;

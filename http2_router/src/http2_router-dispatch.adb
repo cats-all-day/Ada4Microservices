@@ -40,7 +40,8 @@ is
          Handler         => No_Handler,
          Max_Body_Bytes  => Max_Request_Body_Size,
          Allowed_Methods => No_Methods,
-         Auth_Policy     => Default_Deny_Policy);
+         Auth_Policy     => Default_Deny_Policy,
+         Pipeline        => Default_Route_Pipeline);
 
       if Path_Too_Long then
          Result.Outcome     := Match_URI_Too_Long;
@@ -84,7 +85,8 @@ is
                      Handler         => Item.Handler,
                      Max_Body_Bytes  => Item.Max_Body_Bytes,
                      Allowed_Methods => Item.Methods,
-                     Auth_Policy     => Item.Auth_Policy);
+                     Auth_Policy     => Item.Auth_Policy,
+                     Pipeline        => Item.Pipeline);
                   return;
                end if;
             end if;
@@ -100,7 +102,8 @@ is
             Handler         => No_Handler,
             Max_Body_Bytes  => Max_Request_Body_Size,
             Allowed_Methods => Allowed,
-            Auth_Policy     => Default_Deny_Policy);
+            Auth_Policy     => Default_Deny_Policy,
+            Pipeline        => Default_Route_Pipeline);
       end if;
    end Match_Route;
 

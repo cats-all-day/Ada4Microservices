@@ -376,3 +376,58 @@ fix cycle is recorded here before modifying code.
   - Enabled (`RATE_LIMIT_REQUESTS=3 RATE_LIMIT_WINDOW_SECONDS=10 PGPORT=19999 PGPASSWORD=super_secret_pw_do_not_log`): `/healthz`=200, `/readyz`=503, 3x `/` allowed (200), 4th `/` throttled (429 + `retry-after` + JSON body), distinct XFF allowed (200), throttled XFF still gets `/healthz`=200 and `/readyz`=503, untrusted quote/backslash/brace path & header cleanly JSON-escaped (404), raw LF header rejected with RFC 9113 `RST_STREAM`, PG connect retry logged as `WARNING`, `SIGTERM` clean exit `0`, 0 secret leaks, 17/17 stdout lines valid single-line JSON.
   - Disabled (`RATE_LIMIT_ENABLED=false`): 5/5 allowed (200), `SIGTERM` clean exit `0`, valid JSON logs.
 - **Anti-cheating audit:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access` in `http2_webserver/src/` and `rate_limiter/src/`; 0 `SPARK_Mode => Off` in `rate_limiter/src/`; 0 modifications to the 9 frozen pure Sans-I/O library crates.
+
+---
+
+## Milestone 9 — Static File Removal & Configurable Global Outer Bookends
+
+### Iteration 27 — `HTTP2_Webserver.POSIX` (`Has_Symlink_Component`)
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-posix.adb:191:13: error: missing body for "Has_Symlink_Component"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Removing `Open_Static_File_Read_Only` and the body of `Has_Symlink_Component` left the forward declaration of `Has_Symlink_Component` at line 191.
+- **Fix / Diff Summary:** Removed the stale forward declaration of `Has_Symlink_Component` from `http2_webserver/src/http2_webserver-posix.adb`.
+- **Outcome:** Re-running `build`, `gnatprove`, verify harness proof, and `test`.
+
+### Iteration 28 — `Spark_Webserver_Verify.Auth_Request` (`App_Auth.Principal` forging prevention)
+- **Gate:** `gnatprove` (`tests/http2_webserver_tests.gpr -u spark_webserver_verify.ads`)
+- **Check / Message:** `spark_webserver_verify.adb:46:10: error: "Make_Authenticated_Principal" is undefined`
+- **Counterexample (if any):** N/A (`http2_webserver` main crate build passed in `1.95s` and `gnatprove` proved **10,647/10,647 checks** with 0 errors and 0 warnings).
+- **Diagnosis:** `App_Auth.Principal.Authenticated_Principal` intentionally does not expose a direct constructor outside `App_Auth.Principal.Session_Provider` so principals cannot be forged without an active session + `Lookup_Grants(Subject)` provider.
+- **Fix / Diff Summary:** Instantiated `App_Auth.Principal.Session_Provider` inside `Spark_Webserver_Verify` (`Verify_Session_Auth`) and minted `Principal` via `Verify_Session_Auth.Authenticate_Session` in `Auth_Request`.
+- **Outcome:** Re-running `spark_webserver_verify.ads` proof and `alr -n test`.
+
+### Iteration 29 — `Spark_Webserver_Verify` & `HTTP2_Webserver.Bookends.Lifecycle` (aliasing & dead initializations)
+- **Gate:** `gnatprove` (`tests/http2_webserver_tests.gpr -u spark_webserver_verify.ads`)
+- **Check / Message:**
+  - `spark_webserver_verify.adb:139:28: high: formal parameters "Pipeline" and "Ctx" are aliased (SPARK RM 6.4.2)`
+  - `spark_webserver_verify.adb:142:23: warning: "Principal" is set by "Execute" but not used after the call`
+  - `http2_webserver-bookends-lifecycle.adb:12:07, 13:07: warning: initialization of "Status" / "Bytes_Sent" has no effect`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. Passing `State.Matched_Route` (`in`) and `State` (`in out`) simultaneously to `Route_Runner.Execute` violates SPARK's anti-aliasing rule (SPARK RM 6.4.2).
+  2. `Principal` returned by `Route_Runner.Execute` was not inspected afterwards.
+  3. `Status` and `Bytes_Sent` in `Bookends.Lifecycle.Execute_Request` are unconditionally assigned by `Run_Pipeline` (`out`), making their default initializers dead stores under `--warnings=error`.
+- **Fix / Diff Summary:**
+  1. Copy `Pipe : constant Route_Pipeline := State.Matched_Route;` before calling `Route_Runner.Execute`.
+  2. Record `State.Last_Authenticated := Is_Authenticated (Principal);` in `Verified_Server_State`.
+  3. Remove redundant initializers on `Status` and `Bytes_Sent` in `http2_webserver-bookends-lifecycle.adb`.
+- **Outcome:** Re-running `http2_webserver` build, `gnatprove`, verify harness proof, and `test`.
+
+### Iteration 30 — `Test_HTTP2_Webserver.Test_Outer_Bookends_And_Pipeline` (line length `-gnatyM`)
+- **Gate:** `test`
+- **Check / Message:** `test_http2_webserver.adb:963:80: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A (`http2_webserver` build passed, main `gnatprove` proved **10,647/10,647 checks**, and `spark_webserver_verify.ads` proved **9,634/9,634 checks**).
+- **Diagnosis:** One assertion message string in `Test_Outer_Bookends_And_Pipeline` was 81 columns, exceeding the 79-column `-gnatyg` limit.
+- **Fix / Diff Summary:** Shortened/wrapped line 963 in `http2_webserver/tests/src/test_http2_webserver.adb` to <= 79 columns.
+- **Outcome:** Re-running `alr -n test`.
+
+### Milestone 9 — Static File Removal & Configurable Global Outer Bookends (PASS)
+- **Static File Removal:** Stripped `STATIC_ROOT` / `--static-root` from `HTTP2_Webserver.Env`, removed `Static_Root` / `Static_Prefix` / `Max_Active_File_Streams` from `HTTP2_Webserver.Config`, removed `Open_Static_File_Read_Only` / `Read_File_Chunk` / `Close_File` from `HTTP2_Webserver.POSIX`, removed `HTTP2_Router.Static_Files` integration and static error formatters from `HTTP2_Webserver.App`, and removed chunked file-streaming slots/pumps from `HTTP2_Webserver.Server`. Unmatched `/static/...` paths now return clean `404 Not Found`.
+- **Configurable Global Outer Bookends (`HTTP2_Webserver.Bookends`, `HTTP2_Webserver.Bookends.Lifecycle`, `HTTP2_Webserver.Server.Outer_Bookends`):**
+  - Added pure SPARK Gold `Bookend_Request_Info`, `Bookend_Enter_Decision`, `Bookend_Response_Info`, `Noop_On_Request_Enter`, `Noop_On_Response_Emit`, and generic `HTTP2_Webserver.Bookends.Lifecycle` proving `On_Request_Enter -> Pipeline -> On_Response_Emit` and short-circuiting.
+  - Added `HTTP2_Webserver.Server.Outer_Bookends` (`Default_Bookends` no-op pass-through) parameter on `HTTP2_Webserver.Server.Run`, invoked before pipeline entry and after response emission (including async DB replies and short-circuited requests).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`0.56s` / `1.95s`, 0 warnings, 0 errors).
+- **GNATprove (main project, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**10,647/10,647 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`).
+- **GNATprove (generic harness `spark_webserver_verify.ads`, combining `Bookends.Lifecycle` + `HTTP2_Router.Pipeline.Runner` + `App_Auth.Principal.Session_Provider`):** PASS (**9,634/9,634 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`).
+- **Test (`alr -n test`):** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `Test_Rate_Limit_Helpers`, `Test_Logger`, `Test_Outer_Bookends_And_Pipeline` — `ALL TESTS PASSED`).

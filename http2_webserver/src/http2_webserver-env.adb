@@ -65,16 +65,6 @@ is
          Cfg.Port := Port;
       end if;
 
-      if EV.Exists ("STATIC_ROOT") and then EV.Value ("STATIC_ROOT") /= "" then
-         Set_CS (Cfg.Static_Root, EV.Value ("STATIC_ROOT"), Valid);
-         if not Valid then
-            Logger.Log_Event
-              (Logger.Severity_ERROR, "config_error",
-               "Invalid STATIC_ROOT length");
-            return;
-         end if;
-      end if;
-
       if EV.Exists ("SHUTDOWN_TIMEOUT_MS")
         and then EV.Value ("SHUTDOWN_TIMEOUT_MS") /= ""
       then
@@ -245,8 +235,6 @@ is
                   if Valid then
                      Cfg.Port := Port;
                   end if;
-               elsif Arg = "--static-root" then
-                  Set_CS (Cfg.Static_Root, Val, Valid);
                elsif Arg = "--pg-host" then
                   Set_CS (Cfg.PG_Host, Val, Valid);
                   if Valid then

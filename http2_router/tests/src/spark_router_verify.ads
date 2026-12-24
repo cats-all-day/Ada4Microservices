@@ -12,8 +12,10 @@ with JSON_Binder.Bounded_Strings;
 with App_Auth.Types;      use App_Auth.Types;
 with App_Auth.Principal;  use App_Auth.Principal;
 with App_Auth.Principal.Session_Provider;
-with HTTP2_Router.Types;  use HTTP2_Router.Types;
-with HTTP2_Router.Auth;   use HTTP2_Router.Auth;
+with HTTP2_Router.Types;    use HTTP2_Router.Types;
+with HTTP2_Router.Auth;     use HTTP2_Router.Auth;
+with HTTP2_Router.Pipeline; use HTTP2_Router.Pipeline;
+with HTTP2_Router.Pipeline.Runner;
 with HTTP2_Router.Dispatch; use HTTP2_Router.Dispatch;
 with HTTP2_Router.JSON_Glue;
 with HTTP2_Router.JSON_Endpoint;
@@ -176,5 +178,83 @@ is
                             else
                               HTTP_Status = Status_401_Unauthorized
                               or else HTTP_Status = Status_403_Forbidden);
+
+   --  Generic SPARK proof instantiation of HTTP2_Router.Pipeline.Runner
+   --  verifying compile-time fixed three-phase ordering
+   --  (before_auth -> during_auth -> after_auth -> handler) and fail-closed
+   --  short-circuiting.
+   Step_Before_Edge_Check  : constant Middleware_Step_ID := 1;
+   Step_Before_Header_Gate : constant Middleware_Step_ID := 2;
+   Step_After_Tenant_Check : constant Middleware_Step_ID := 10;
+   Step_After_Audit_Tag    : constant Middleware_Step_ID := 11;
+
+   Max_Order_Log : constant := 24;
+   subtype Order_Log_Count is Natural range 0 .. Max_Order_Log;
+   subtype Order_Log_Index is Positive range 1 .. Max_Order_Log;
+
+   type Order_Event_Kind is
+     (Evt_None,
+      Evt_Before_Step,
+      Evt_Auth_Lookup,
+      Evt_After_Step,
+      Evt_Handler);
+
+   type Order_Event is record
+      Kind : Order_Event_Kind := Evt_None;
+      ID   : Natural          := 0;
+   end record;
+
+   type Order_Event_Array is array (Order_Log_Index) of Order_Event;
+
+   type Pipeline_Test_Context is record
+      Session            : Router_Session_Record :=
+        (Subject    => (Data => [others => 0], Length => 0),
+         Expires_At => 0,
+         Revoked    => False);
+      Now                : Router_Timestamp := 0;
+      Reject_Before_Step : Natural          := 0;
+      Before_Reject_Code : HTTP_Status_Code := Status_400_Bad_Request;
+      Reject_After_Step  : Natural          := 0;
+      After_Reject_Code  : HTTP_Status_Code := Status_403_Forbidden;
+      Log                : Order_Event_Array :=
+        [others => (Kind => Evt_None, ID => 0)];
+      Log_Count          : Order_Log_Count  := 0;
+   end record;
+
+   procedure Demo_Before_Auth_Step
+     (Step_ID  : Middleware_Step_ID;
+      Ctx      : in out Pipeline_Test_Context;
+      Decision : out Step_Decision);
+
+   procedure Demo_Authenticate_Request
+     (Ctx       : in out Pipeline_Test_Context;
+      Principal : out Authenticated_Principal);
+
+   procedure Demo_After_Auth_Step
+     (Step_ID   : Middleware_Step_ID;
+      Principal : Authenticated_Principal;
+      Ctx       : in out Pipeline_Test_Context;
+      Decision  : out Step_Decision);
+
+   procedure Demo_Invoke_Handler
+     (Handler     : Natural;
+      Principal   : Authenticated_Principal;
+      Ctx         : in out Pipeline_Test_Context;
+      HTTP_Status : out HTTP_Status_Code);
+
+   package Demo_Pipeline_Runner is new HTTP2_Router.Pipeline.Runner
+     (Request_Context      => Pipeline_Test_Context,
+      Run_Before_Auth_Step => Demo_Before_Auth_Step,
+      Authenticate_Request => Demo_Authenticate_Request,
+      Run_After_Auth_Step  => Demo_After_Auth_Step,
+      Invoke_Handler       => Demo_Invoke_Handler);
+
+   procedure Execute_Matched_Pipeline
+     (Match     : Match_Result;
+      Ctx       : in out Pipeline_Test_Context;
+      Principal : out Authenticated_Principal;
+      Trace     : out Execution_Trace)
+     with Pre  => Match.Outcome = Match_OK,
+          Post => Pipeline_Ordering_Valid (Match.Pipeline, Trace, Principal);
 
 end Spark_Router_Verify;

@@ -8,9 +8,10 @@ with HTTP2.HPACK;
 with HTTP2.Fields;
 with HTTP2.Connection;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
+with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
+with HTTP2_Router.Pipeline;     use HTTP2_Router.Pipeline;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
-with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 with HTTP2_Router.Session;
 with PG_Wire.Types;
 with PG_Wire.Codec;
@@ -23,12 +24,17 @@ with JSON_Parser.Document;
 with Rate_Limiter.Types;
 with HTTP2_Webserver.Config;    use HTTP2_Webserver.Config;
 with HTTP2_Webserver.App;       use HTTP2_Webserver.App;
+with HTTP2_Webserver.Bookends;  use HTTP2_Webserver.Bookends;
+with HTTP2_Webserver.Server;
 with HTTP2_Webserver.Logger;
+with Spark_Webserver_Verify;
+with Test_Bookend_Hooks;
 
 procedure Test_HTTP2_Webserver is
    use type Interfaces.Integer_16;
    use type Interfaces.Integer_32;
    use type Interfaces.Unsigned_8;
+   use type Interfaces.Unsigned_64;
    use type HTTP2.Types.Stream_ID;
    use type PG_Data.Types.Data_Status;
    use type PG_Pooler.Types.Pool_Error;
@@ -66,6 +72,7 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Session_Integration;
    procedure Test_Rate_Limit_Helpers;
    procedure Test_Logger;
+   procedure Test_Outer_Bookends_And_Pipeline;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -328,7 +335,7 @@ procedure Test_HTTP2_Webserver is
       PG_Resp  : PG_Wire.Types.Octet_Array (1 .. 1024) := [others => 0];
       R_Pos    : PG_Wire.Types.Byte_Count;
    begin
-      Build_Route_Table (Default_Static_Prefix, Table);
+      Build_Route_Table (Table);
       Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
       Check (M.Outcome = Match_OK and then M.Target = Target_Health_Live,
              "route /healthz");
@@ -353,8 +360,9 @@ procedure Test_HTTP2_Webserver is
              "route /api/db/echo");
       Match_Route
         (Table, Method_GET, Make_Path ("/static/app.js"), False, M);
-      Check (M.Outcome = Match_OK and then M.Target = Target_Static_Prefix,
-             "route /static/app.js");
+      Check (M.Outcome = Match_Not_Found
+               and then M.HTTP_Status = Status_404_Not_Found,
+             "404 on removed /static/app.js");
 
       --  Readiness states
       PG_Pooler.Pool.Initialize (Pool, P_Cfg);
@@ -529,18 +537,6 @@ procedure Test_HTTP2_Webserver is
                and then Body_Contains (Resp_Buf, Resp_Len, "hello pg"),
              "Decode_DB_Echo_Response 200");
 
-      --  Static error formatters
-      Build_Static_Path_Error_Response
-        (Path_Traversal_Rejected, False, Hdrs, Resp_Buf, Resp_Len);
-      Check (HTTP2.Fields.Octets_Equal_String
-               (Hdrs.Items (1).Value (1 .. Hdrs.Items (1).Value_Len), "403"),
-             "static traversal 403");
-      Build_Static_Desc_Error_Response
-        (Desc_Not_Found, False, Hdrs, Resp_Buf, Resp_Len);
-      Check (HTTP2.Fields.Octets_Equal_String
-               (Hdrs.Items (1).Value (1 .. Hdrs.Items (1).Value_Len), "404"),
-             "static missing 404");
-
       Ada.Text_IO.Put_Line ("PASS: Test_App_Unit");
    end Test_App_Unit;
 
@@ -619,7 +615,7 @@ procedure Test_HTTP2_Webserver is
          end loop;
       end Pump_Srv_To_Cli;
    begin
-      Build_Route_Table (Default_Static_Prefix, Table);
+      Build_Route_Table (Table);
       Initialize (B.Cli, HTTP2.Types.Client);
       Initialize_Session (B.Srv);
 
@@ -665,6 +661,18 @@ procedure Test_HTTP2_Webserver is
       Check (OK, "submit root response");
       Pump_Srv_To_Cli ("200", Saw_200);
       Check (Saw_200, "GET / returned 200");
+
+      --  GET /static/app.js -> 404 Not Found
+      Hdrs := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Hdrs, ":method", "GET");
+      Append_Header (Hdrs, ":scheme", "http");
+      Append_Header (Hdrs, ":authority", "localhost");
+      Append_Header (Hdrs, ":path", "/static/app.js");
+      Queue_Request_Headers (B.Cli, 7, Hdrs, True, True, Stat);
+      Check (HTTP2.Types.Is_OK (Stat), "cli GET /static/app.js");
+      Pump_Cli_To_Srv (Ready_OK);
+      Pump_Srv_To_Cli ("404", OK);
+      Check (OK, "GET /static/app.js returned 404");
 
       Ada.Text_IO.Put_Line ("PASS: Test_Session_Integration");
    end Test_Session_Integration;
@@ -724,7 +732,7 @@ procedure Test_HTTP2_Webserver is
              "Resolve_Client_Key falls back to unknown");
 
       --  Exemption rules.
-      Build_Route_Table (Default_Static_Prefix, Table);
+      Build_Route_Table (Table);
       Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
       Check (Is_Rate_Limit_Exempt (M), "/healthz exempt");
       Match_Route (Table, Method_GET, Make_Path ("/readyz"), False, M);
@@ -841,11 +849,128 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Logger");
    end Test_Logger;
 
+   procedure Test_Outer_Bookends_And_Pipeline is
+      use Spark_Webserver_Verify;
+
+      Def_Hooks : constant HTTP2_Webserver.Server.Outer_Bookends :=
+        HTTP2_Webserver.Server.Default_Bookends;
+      Cus_Hooks : constant HTTP2_Webserver.Server.Outer_Bookends :=
+        (On_Request_Enter => Test_Bookend_Hooks.On_Enter'Access,
+         On_Response_Emit => Test_Bookend_Hooks.On_Exit'Access);
+      Req       : Bookend_Request_Info := Empty_Bookend_Request;
+      Dec       : Bookend_Enter_Decision;
+      Resp      : Bookend_Response_Info := Empty_Bookend_Response;
+      Table     : Route_Table := Empty_Route_Table;
+      B_Chain   : Before_Auth_Chain := Empty_Before_Auth_Chain;
+      A_Chain   : After_Auth_Chain  := Empty_After_Auth_Chain;
+      OK        : Boolean;
+      M         : Match_Result;
+      State     : Verified_Server_State;
+      Trace     : Bookend_Lifecycle_Trace;
+   begin
+      --  1. Default no-op outer bookends pass through cleanly.
+      Req.Stream_ID := 1;
+      Req.Method    := Method_GET;
+      Req.Path      := Make_Path ("/api/items");
+      Req.Matched   := True;
+      Req.Handler   := 1;
+
+      Def_Hooks.On_Request_Enter (Req, Dec);
+      Check (Dec.Proceed and then Dec.HTTP_Status = Status_200_OK,
+             "Default On_Request_Enter passes through");
+      Resp := (Stream_ID => 1, Method => Method_GET, Path => Req.Path,
+               HTTP_Status => Status_200_OK, Bytes_Sent => 16,
+               Short_Circuited => False);
+      Def_Hooks.On_Response_Emit (Resp);
+
+      --  2. Custom outer bookend callbacks execute cleanly.
+      Test_Bookend_Hooks.Enter_Count := 0;
+      Test_Bookend_Hooks.Exit_Count  := 0;
+      Cus_Hooks.On_Request_Enter (Req, Dec);
+      Check (Dec.Proceed and then Test_Bookend_Hooks.Enter_Count = 1,
+             "Custom On_Request_Enter invoked");
+      Cus_Hooks.On_Response_Emit (Resp);
+      Check (Test_Bookend_Hooks.Exit_Count = 1
+               and then Test_Bookend_Hooks.Last_Status = Status_200_OK,
+             "Custom On_Response_Emit invoked");
+
+      --  3. Generic SPARK lifecycle harness: outer bookends + 3-phase pipeline
+      Add_Before_Auth_Step (B_Chain, Step_Before_Edge, OK);
+      Check (OK, "Add before_auth step");
+      Add_After_Auth_Step (A_Chain, Step_After_Audit, OK);
+      Check (OK, "Add after_auth step");
+
+      Add_Route
+        (Table,
+         Make_Route
+           ("/protected", Single_Method (Method_GET), Handler => 1,
+            Auth_Policy => Authenticated_Route_Policy,
+            Before_Auth => B_Chain,
+            After_Auth  => A_Chain),
+         OK);
+      Check (OK, "Add /protected route");
+
+      Match_Route (Table, Method_GET, Make_Path ("/protected"), False, M);
+      Check (M.Outcome = Match_OK, "Match /protected");
+
+      --  3a. Pass-through: Enter -> Before -> Auth -> After -> Handler -> Exit
+      State := (Authenticated_User => True, others => <>);
+      Execute_With_Bookends (State, M, Req, Trace);
+      Check (Trace.Enter_Ran
+               and then Trace.Pipeline_Ran
+               and then Trace.Exit_Ran
+               and then not Trace.Short_Circuited
+               and then Trace.Final_Status = Status_200_OK
+               and then State.Last_Resp.Bytes_Sent = 42
+               and then State.Num_Events = 6
+               and then State.Events (1) = Evt_Bookend_Enter
+               and then State.Events (2) = Evt_Before_Auth
+               and then State.Events (3) = Evt_Auth_Lookup
+               and then State.Events (4) = Evt_After_Auth
+               and then State.Events (5) = Evt_Handler
+               and then State.Events (6) = Evt_Bookend_Exit,
+             "Full outer bookends + 3-phase pipeline ordering");
+
+      --  3b. Outer entry bookend short-circuits before pipeline entry
+      State := (Short_Circuit_Enter => True,
+                Enter_Status        => Status_503_Service_Unavailable,
+                Authenticated_User  => True,
+                others              => <>);
+      Execute_With_Bookends (State, M, Req, Trace);
+      Check (Trace.Enter_Ran
+               and then not Trace.Pipeline_Ran
+               and then Trace.Exit_Ran
+               and then Trace.Short_Circuited
+               and then Trace.Final_Status = Status_503_Service_Unavailable
+               and then State.Num_Events = 2
+               and then State.Events (1) = Evt_Bookend_Enter
+               and then State.Events (2) = Evt_Bookend_Exit,
+             "Outer bookend short-circuit skips pipeline and calls exit");
+
+      --  3c. Fail-closed during_auth 401 still invokes outer exit bookend
+      State := (Authenticated_User => False, others => <>);
+      Execute_With_Bookends (State, M, Req, Trace);
+      Check (Trace.Enter_Ran
+               and then Trace.Pipeline_Ran
+               and then Trace.Exit_Ran
+               and then not Trace.Short_Circuited
+               and then Trace.Final_Status = Status_401_Unauthorized
+               and then State.Num_Events = 4
+               and then State.Events (1) = Evt_Bookend_Enter
+               and then State.Events (2) = Evt_Before_Auth
+               and then State.Events (3) = Evt_Auth_Lookup
+               and then State.Events (4) = Evt_Bookend_Exit,
+             "during_auth 401 short-circuits and calls exit");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Outer_Bookends_And_Pipeline");
+   end Test_Outer_Bookends_And_Pipeline;
+
 begin
    Test_Config;
    Test_App_Unit;
    Test_Session_Integration;
    Test_Rate_Limit_Helpers;
    Test_Logger;
+   Test_Outer_Bookends_And_Pipeline;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Webserver;

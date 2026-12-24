@@ -1,5 +1,6 @@
 --  Linux POSIX syscall wrapper implementation (SPARK_Mode => Off).
 
+with GNAT.OS_Lib;
 with System;
 with GNAT.Sockets;
 
@@ -187,9 +188,6 @@ is
      (Host : String;
       Addr : out unsigned;
       OK   : out Boolean);
-   function Has_Symlink_Component
-     (Root_Dir : String;
-      Rel_Path : String) return Boolean;
 
    function Last_Errno return int is
       Ptr : constant Errno_Access := C_Errno_Location;
@@ -863,113 +861,6 @@ is
          Got_Signal := True;
       end loop;
    end Drain_Signal_FD;
-
-   function Has_Symlink_Component
-     (Root_Dir : String;
-      Rel_Path : String) return Boolean
-   is
-      Pos : Positive := Rel_Path'First;
-   begin
-      while Pos <= Rel_Path'Last loop
-         while Pos <= Rel_Path'Last and then Rel_Path (Pos) /= '/' loop
-            Pos := Pos + 1;
-         end loop;
-         declare
-            Prefix_Path : constant String :=
-              Root_Dir & "/" & Rel_Path (Rel_Path'First .. Pos - 1);
-         begin
-            if GNAT.OS_Lib.Is_Symbolic_Link (Prefix_Path) then
-               return True;
-            end if;
-         end;
-         Pos := Pos + 1;
-      end loop;
-      return False;
-   end Has_Symlink_Component;
-
-   procedure Open_Static_File_Read_Only
-     (Root_Dir  : String;
-      Rel_Path  : String;
-      FD        : out GNAT.OS_Lib.File_Descriptor;
-      File_Size : out Interfaces.Unsigned_64;
-      Exists    : out Boolean;
-      OK        : out Boolean)
-   is
-      use GNAT.OS_Lib;
-      Full_Path : constant String := Root_Dir & "/" & Rel_Path;
-      Len       : Long_Integer;
-   begin
-      FD        := GNAT.OS_Lib.Invalid_FD;
-      File_Size := 0;
-      Exists    := False;
-      OK        := True;
-
-      if Rel_Path'Length = 0
-        or else Has_Symlink_Component (Root_Dir, Rel_Path)
-      then
-         Exists := False;
-         return;
-      end if;
-
-      if not Is_Regular_File (Full_Path) then
-         Exists := False;
-         return;
-      end if;
-
-      FD := Open_Read (Full_Path, Binary);
-      if FD = GNAT.OS_Lib.Invalid_FD then
-         Exists := False;
-         OK     := False;
-         return;
-      end if;
-
-      Len := File_Length (FD);
-      if Len < 0 then
-         Close (FD);
-         FD     := GNAT.OS_Lib.Invalid_FD;
-         Exists := False;
-         OK     := False;
-         return;
-      end if;
-
-      File_Size := Unsigned_64 (Len);
-      Exists    := True;
-      OK        := True;
-   end Open_Static_File_Read_Only;
-
-   procedure Read_File_Chunk
-     (FD         : GNAT.OS_Lib.File_Descriptor;
-      Buf        : out HTTP2.Types.Octet_Array;
-      Max_Len    : Positive;
-      Bytes_Read : out Natural;
-      OK         : out Boolean)
-   is
-      Count : constant Integer :=
-        Natural'Min (Max_Len, Buf'Length);
-      N     : Integer;
-   begin
-      Bytes_Read := 0;
-      OK         := False;
-      if Count = 0 then
-         OK := True;
-         return;
-      end if;
-
-      N := GNAT.OS_Lib.Read (FD, Buf'Address, Count);
-      if N >= 0 then
-         Bytes_Read := Natural (N);
-         OK         := True;
-      end if;
-   end Read_File_Chunk;
-
-   procedure Close_File (FD : in out GNAT.OS_Lib.File_Descriptor) is
-      use GNAT.OS_Lib;
-   begin
-      if FD /= GNAT.OS_Lib.Invalid_FD then
-         Close (FD);
-         FD := GNAT.OS_Lib.Invalid_FD;
-      end if;
-   end Close_File;
 
    procedure Read_Random_Bytes
      (Buf : out PG_Wire.Types.Octet_Array;

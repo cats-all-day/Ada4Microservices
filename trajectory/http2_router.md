@@ -263,3 +263,16 @@ is recorded here before modifying code.
 - **GNATprove (generic instantiations `spark_router_verify.ads`, covering `Lookup_Grants(Subject)`, `Route_Auth_Policy`, `401`/`403` mapping, and `Pre` / `Grant_Witness` checks):** PASS (**5123/5123 checks proved**, 0 errors, 0 warnings, 0 `pragma Assume`)
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_Static_Files`, `Test_JSON_Glue`, `Test_Auth_Policy_And_Dispatch`, `Test_Session_E2E` — `ALL TESTS PASSED`)
 - **Anti-Cheating / Sans-I/O Audit (`app_auth/src/` & `http2_router/src/`):** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode (Off)` / `SPARK_Mode => Off`, 0 heap allocators, 0 sockets/file I/O/wall-clock syscalls/C bindings.
+
+---
+
+## Milestone 6 — Static File Removal & Three-Phase Route Pipeline
+
+- **Static File Removal:** Deleted `HTTP2_Router.Static_Files` (`src/http2_router-static_files.ads`/`.adb`), removed `Target_Static_Prefix` from `HTTP2_Router.Dispatch.Route_Target_Kind`, removed unused static-streaming chunk constants from `HTTP2_Router.Types`, and updated `Test_HTTP2_Router` to verify unmatched `/static/...` paths return clean `404 Not Found`.
+- **Three-Phase Route Pipeline (`HTTP2_Router.Pipeline` & `HTTP2_Router.Pipeline.Runner`):**
+  - Added statically bounded `Before_Auth_Chain` (`0 .. 8` steps), explicit fail-closed `During_Auth : Route_Auth_Policy` (default `Auth_Deny_By_Default`), and `After_Auth_Chain` (`0 .. 8` steps) into `Route_Pipeline`, embedded directly into `Route_Entry` and `Match_Result`.
+  - Added generic `HTTP2_Router.Pipeline.Runner` enforcing and formally proving `Pipeline_Ordering_Valid`: `before_auth` runs before any identity lookup and short-circuits on error; `during_auth` always runs fail-closed and short-circuits on `401`/`403`; `after_auth` runs only after `during_auth` allows (with verified `Authenticated_Principal` or explicit `Public_Route_Policy`); handler runs only after all three phases succeed.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (`1.16s`, 0 warnings, 0 errors)
+- **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4977/4977 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **GNATprove (generic instantiations `spark_router_verify.ads`, including `Demo_Pipeline_Runner`):** PASS (**5309/5309 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_JSON_Glue`, `Test_Auth_Policy_And_Dispatch`, `Test_Three_Phase_Pipeline`, `Test_Session_E2E` — `ALL TESTS PASSED`)

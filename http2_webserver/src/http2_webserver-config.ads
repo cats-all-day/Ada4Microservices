@@ -6,8 +6,6 @@ package HTTP2_Webserver.Config
 is
    Default_Host                : constant String   := "0.0.0.0";
    Default_Port                : constant Positive := 8080;
-   Default_Static_Root         : constant String   := "public";
-   Default_Static_Prefix       : constant String   := "/static";
    Default_Shutdown_Timeout_Ms : constant Positive := 9_000;
    Default_Idle_Timeout_Ms     : constant Positive := 2_000;
    Default_PG_Port             : constant Positive := 5432;
@@ -19,7 +17,6 @@ is
    Default_Rate_Limit_Window_S : constant Positive := 60;
 
    Max_HTTP_Connections    : constant Positive := 32;
-   Max_Active_File_Streams : constant Positive := 32;
    Max_PG_Servers          : constant Positive := 8;
    Max_PG_Clients          : constant Positive := 32;
    Max_Config_Text         : constant Positive := 256;
@@ -55,8 +52,6 @@ is
    type Runtime_Config is record
       Host                : Config_String     := Empty_Config_String;
       Port                : Port_Number       := Default_Port;
-      Static_Root         : Config_String     := Empty_Config_String;
-      Static_Prefix       : Config_String     := Empty_Config_String;
       Shutdown_Timeout_Ms : Positive          := Default_Shutdown_Timeout_Ms;
       Idle_Timeout_Ms     : Positive          := Default_Idle_Timeout_Ms;
       PG_Mode             : PG_Transport_Kind := PG_Disabled;

@@ -1,4 +1,4 @@
---  Environment variable ($PORT, PG*, STATIC_ROOT, timeouts) and optional CLI
+--  Environment variable ($PORT, PG*, rate limit, timeouts) and optional CLI
 --  override loader for the thin serverless runtime (SPARK_Mode => Off).
 
 with HTTP2_Webserver.Config;
