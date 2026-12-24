@@ -268,6 +268,7 @@ is
       Result : out Client_Step_Result)
      with Pre  => Pool_Invariant (Pool),
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then
                     (for all S in Server_Id =>
                        (if Pool.Servers'Old (S).State = Server_Assigned then
@@ -284,6 +285,15 @@ is
                                   Server_Assigned
                        and then Pool.Servers (Result.Target_Server).Client =
                                   Client
+                       and then
+                         (if Pool.Clients'Old (Client).State = Client_Assigned
+                          then
+                            Result.Target_Server =
+                              Pool.Clients'Old (Client).Server
+                            and then Pool.Servers (Result.Target_Server)
+                                       .Tx_Status =
+                                     Pool.Servers'Old (Result.Target_Server)
+                                       .Tx_Status)
                      elsif Result.Action = Client_Act_Queued then
                        Result.Error = Pool_OK
                        and then not Result.Has_Target_Server
@@ -302,10 +312,13 @@ is
       Result : out Backend_Step_Result)
      with Pre  => Pool_Invariant (Pool),
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then
                     (if Result.Server_Released then
                        Result.Action = Backend_Act_Forward_And_Release
                        and then Result.Has_Target_Client
+                       and then Result.Target_Client =
+                                  Pool.Servers'Old (Server).Client
                        and then Pool.Servers'Old (Server).State =
                                   Server_Assigned
                        and then Pool.Servers'Old (Server).Copy = Copy_None
@@ -339,7 +352,15 @@ is
                          (if Pool.Servers'Old (Server).State =
                                Server_Assigned
                           then
-                            Pool.Servers (Server).State /= Server_Idle));
+                            Pool.Servers (Server).State /= Server_Idle
+                            and then
+                              (if Result.Action =
+                                    Backend_Act_Forward_To_Client
+                               then
+                                 Pool.Servers (Server).State =
+                                   Server_Assigned
+                                 and then Pool.Servers (Server).Client =
+                                   Pool.Servers'Old (Server).Client)));
 
    procedure Disconnect_Client
      (Pool            : in out Pool_State;
@@ -348,6 +369,7 @@ is
       Affected_Server : out Server_Id)
      with Pre  => Pool_Invariant (Pool),
           Post => Pool_Invariant (Pool)
+                  and then Pool.Config = Pool.Config'Old
                   and then Pool.Clients (Client).State = Client_Free
                   and then not Pool.Clients (Client).Has_Server
                   and then not Contains (Pool.Wait_Queue, Client)
