@@ -1,3 +1,6 @@
+with "pg_wire.gpr";
+with "pg_data.gpr";
+
 library project Rate_Limiter is
 
    for Library_Name use "Rate_Limiter";
