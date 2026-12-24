@@ -12,6 +12,7 @@ project-files = ["http2_webserver.gpr"]
 executables = ["http2_webserver"]
 
 [[depends-on]]
+app_auth = "*"
 http2 = "*"
 http2_router = "*"
 json_binder = "*"
@@ -23,6 +24,7 @@ rate_limiter = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
+app_auth = { path = "../app_auth" }
 http2 = { path = "../http2" }
 http2_router = { path = "../http2_router" }
 json_binder = { path = "../json_binder" }

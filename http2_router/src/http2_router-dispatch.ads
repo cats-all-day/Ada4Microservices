@@ -6,8 +6,9 @@ with Interfaces;
 with HTTP2.Types;
 with HTTP2.HPACK;
 with App_Auth.Principal; use App_Auth.Principal;
-with HTTP2_Router.Types; use HTTP2_Router.Types;
-with HTTP2_Router.Auth;  use HTTP2_Router.Auth;
+with HTTP2_Router.Types;    use HTTP2_Router.Types;
+with HTTP2_Router.Auth;     use HTTP2_Router.Auth;
+with HTTP2_Router.Pipeline; use HTTP2_Router.Pipeline;
 
 package HTTP2_Router.Dispatch
   with Pure, SPARK_Mode => On
@@ -23,8 +24,7 @@ is
      (Target_None,
       Target_Handler,
       Target_Health_Live,
-      Target_Health_Ready,
-      Target_Static_Prefix);
+      Target_Health_Ready);
 
    type Route_Match_Kind is
      (Match_Exact,
@@ -38,6 +38,7 @@ is
       Handler        : Handler_ID              := No_Handler;
       Max_Body_Bytes : Request_Body_Len_Type   := Max_Request_Body_Size;
       Auth_Policy    : Route_Auth_Policy       := Default_Deny_Policy;
+      Pipeline       : Route_Pipeline          := Default_Route_Pipeline;
    end record;
 
    Empty_Route : constant Route_Entry :=
@@ -51,7 +52,15 @@ is
         (Mode            => Auth_Deny_By_Default,
          Required_Grants =>
            (Items => [others => (Data => [others => 0], Length => 0)],
-            Count => 0)));
+            Count => 0)),
+      Pipeline       =>
+        (Before_Auth => (Steps => [others => 1], Count => 0),
+         During_Auth =>
+           (Mode            => Auth_Deny_By_Default,
+            Required_Grants =>
+              (Items => [others => (Data => [others => 0], Length => 0)],
+               Count => 0)),
+         After_Auth  => (Steps => [others => 1], Count => 0)));
 
    type Route_Array is array (Route_Index_Type) of Route_Entry;
 
@@ -73,7 +82,16 @@ is
               (Mode            => Auth_Deny_By_Default,
                Required_Grants =>
                  (Items => [others => (Data => [others => 0], Length => 0)],
-                  Count => 0)))],
+                  Count => 0)),
+            Pipeline       =>
+              (Before_Auth => (Steps => [others => 1], Count => 0),
+               During_Auth =>
+                 (Mode            => Auth_Deny_By_Default,
+                  Required_Grants =>
+                    (Items =>
+                       [others => (Data => [others => 0], Length => 0)],
+                     Count => 0)),
+               After_Auth  => (Steps => [others => 1], Count => 0)))],
       Count   => 0);
 
    function Make_Route
@@ -83,7 +101,9 @@ is
       Handler        : Handler_ID := No_Handler;
       Match_Kind     : Route_Match_Kind := Match_Exact;
       Max_Body_Bytes : Request_Body_Len_Type := Max_Request_Body_Size;
-      Auth_Policy    : Route_Auth_Policy := Default_Deny_Policy)
+      Auth_Policy    : Route_Auth_Policy := Default_Deny_Policy;
+      Before_Auth    : Before_Auth_Chain := Empty_Before_Auth_Chain;
+      After_Auth     : After_Auth_Chain := Empty_After_Auth_Chain)
       return Route_Entry
    is ((Pattern        => Make_Path (Pattern),
         Match_Kind     => Match_Kind,
@@ -91,7 +111,12 @@ is
         Target         => Target,
         Handler        => Handler,
         Max_Body_Bytes => Max_Body_Bytes,
-        Auth_Policy    => Auth_Policy))
+        Auth_Policy    => Auth_Policy,
+        Pipeline       =>
+          Make_Pipeline
+            (During_Auth => Auth_Policy,
+             Before_Auth => Before_Auth,
+             After_Auth  => After_Auth)))
      with Pre => Pattern'Length <= Max_Path_Length;
 
    procedure Add_Route
@@ -107,7 +132,7 @@ is
           not OK and then Table = Table'Old);
 
    --  Exact match, or segment-boundary-safe prefix match (e.g. prefix
-   --  "/static" matches "/static" and "/static/a.js", never "/static_evil").
+   --  "/api/v1" matches "/api/v1" and "/api/v1/items", never "/api/v1_evil").
    function Path_Matches_Route
      (Pattern    : Bounded_Path;
       Match_Kind : Route_Match_Kind;
@@ -171,6 +196,7 @@ is
       Max_Body_Bytes  : Request_Body_Len_Type  := Max_Request_Body_Size;
       Allowed_Methods : Method_Set             := No_Methods;
       Auth_Policy     : Route_Auth_Policy      := Default_Deny_Policy;
+      Pipeline        : Route_Pipeline         := Default_Route_Pipeline;
    end record;
 
    procedure Match_Route
@@ -185,7 +211,8 @@ is
           and then Result.HTTP_Status = Status_414_URI_Too_Long
           and then Result.Matched_Index = 0
           and then Result.Allowed_Methods = No_Methods
-          and then Result.Auth_Policy = Default_Deny_Policy,
+          and then Result.Auth_Policy = Default_Deny_Policy
+          and then Result.Pipeline = Default_Route_Pipeline,
 
         not Path_Too_Long and then Any_Route_Matches (Table, Method, Path) =>
           Result.Outcome = Match_OK
@@ -199,7 +226,9 @@ is
           and then Result.Max_Body_Bytes =
                      Table.Entries (Result.Matched_Index).Max_Body_Bytes
           and then Result.Auth_Policy =
-                     Table.Entries (Result.Matched_Index).Auth_Policy,
+                     Table.Entries (Result.Matched_Index).Auth_Policy
+          and then Result.Pipeline =
+                     Table.Entries (Result.Matched_Index).Pipeline,
 
         not Path_Too_Long
         and then not Any_Route_Matches (Table, Method, Path)
@@ -211,7 +240,8 @@ is
           and then (for all M in Standard_Method =>
                       Result.Allowed_Methods (M) =
                         Method_Allowed_For_Path (Table, Path, M))
-          and then Result.Auth_Policy = Default_Deny_Policy,
+          and then Result.Auth_Policy = Default_Deny_Policy
+          and then Result.Pipeline = Default_Route_Pipeline,
 
         not Path_Too_Long
         and then not Any_Path_Matches (Table, Path) =>
@@ -219,7 +249,8 @@ is
           and then Result.HTTP_Status = Status_404_Not_Found
           and then Result.Matched_Index = 0
           and then Result.Allowed_Methods = No_Methods
-          and then Result.Auth_Policy = Default_Deny_Policy);
+          and then Result.Auth_Policy = Default_Deny_Policy
+          and then Result.Pipeline = Default_Route_Pipeline);
 
    procedure Match_Request_Head
      (Table  : Route_Table;

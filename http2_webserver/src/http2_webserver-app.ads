@@ -1,6 +1,6 @@
 --  Pure SPARK Gold application wiring delegating routing, JSON binding,
---  health readiness, static-file error formatting, and PostgreSQL Extended
---  Query encoding/decoding to the Sans-I/O library crates.
+--  health readiness, and PostgreSQL Extended Query encoding/decoding to the
+--  Sans-I/O library crates.
 
 with Interfaces;
 with HTTP2.Types;
@@ -8,7 +8,6 @@ with HTTP2.HPACK;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
-with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 with PG_Wire.Types;
 with PG_Pooler.Pool;
 with PG_Data.Types;
@@ -97,16 +96,7 @@ is
    Max_DB_Resp_Bytes    : constant := 16_384;
    Max_JSON_Resp_Bytes  : constant := 4_096;
 
-   procedure Build_Route_Table
-     (Static_Prefix : String;
-      Table         : out Route_Table)
-     with Pre => Static_Prefix'Length in 1 .. Max_Path_Length;
-
-   function Build_Static_Config
-     (Static_Prefix : String;
-      Static_Root   : String) return Static_Mount_Config
-     with Pre => Static_Prefix'Length in 1 .. Max_Path_Length
-                 and then Static_Root'Length in 1 .. Max_Path_Length;
+   procedure Build_Route_Table (Table : out Route_Table);
 
    function Compute_Readiness
      (Shutting_Down : Boolean;
@@ -230,30 +220,6 @@ is
       Body_Len    : out Natural)
      with Pre  => Body_Buf'Length >= Max_JSON_Resp_Bytes
                   and then Code'Length <= 64,
-          Post => Body_Len <= Body_Buf'Length
-                  and then Headers.Count = 4
-                  and then (if Head_Only then Body_Len = 0);
-
-   procedure Build_Static_Path_Error_Response
-     (Status    : Path_Validation_Status;
-      Head_Only : Boolean;
-      Headers   : out HTTP2.HPACK.Field_List;
-      Body_Buf  : out HTTP2.Types.Octet_Array;
-      Body_Len  : out Natural)
-     with Pre  => Status /= Path_Valid
-                  and then Body_Buf'Length >= Max_JSON_Resp_Bytes,
-          Post => Body_Len <= Body_Buf'Length
-                  and then Headers.Count = 4
-                  and then (if Head_Only then Body_Len = 0);
-
-   procedure Build_Static_Desc_Error_Response
-     (Status    : Descriptor_Status;
-      Head_Only : Boolean;
-      Headers   : out HTTP2.HPACK.Field_List;
-      Body_Buf  : out HTTP2.Types.Octet_Array;
-      Body_Len  : out Natural)
-     with Pre  => Status /= Desc_OK
-                  and then Body_Buf'Length >= Max_JSON_Resp_Bytes,
           Post => Body_Len <= Body_Buf'Length
                   and then Headers.Count = 4
                   and then (if Head_Only then Body_Len = 0);

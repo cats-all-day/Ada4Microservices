@@ -1,9 +1,8 @@
---  Thin Linux POSIX non-blocking socket, signalfd, poll, file-streaming, and
---  random-entropy boundary (SPARK_Mode => Off).
+--  Thin Linux POSIX non-blocking socket, signalfd, poll, and random-entropy
+--  boundary (SPARK_Mode => Off).
 
 with Interfaces;
 with Interfaces.C;
-with GNAT.OS_Lib;
 with HTTP2.Types;
 with PG_Wire.Types;
 
@@ -115,23 +114,6 @@ is
    procedure Drain_Signal_FD
      (Sig_FD     : FD_Type;
       Got_Signal : out Boolean);
-
-   procedure Open_Static_File_Read_Only
-     (Root_Dir  : String;
-      Rel_Path  : String;
-      FD        : out GNAT.OS_Lib.File_Descriptor;
-      File_Size : out Interfaces.Unsigned_64;
-      Exists    : out Boolean;
-      OK        : out Boolean);
-
-   procedure Read_File_Chunk
-     (FD         : GNAT.OS_Lib.File_Descriptor;
-      Buf        : out HTTP2.Types.Octet_Array;
-      Max_Len    : Positive;
-      Bytes_Read : out Natural;
-      OK         : out Boolean);
-
-   procedure Close_File (FD : in out GNAT.OS_Lib.File_Descriptor);
 
    procedure Read_Random_Bytes
      (Buf : out PG_Wire.Types.Octet_Array;

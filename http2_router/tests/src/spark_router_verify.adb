@@ -229,4 +229,92 @@ is
       HTTP_Status := Status_200_OK;
    end Dispatch_Protected_Write;
 
+   procedure Append_Order_Event
+     (Ctx  : in out Pipeline_Test_Context;
+      Kind : Order_Event_Kind;
+      ID   : Natural);
+
+   procedure Append_Order_Event
+     (Ctx  : in out Pipeline_Test_Context;
+      Kind : Order_Event_Kind;
+      ID   : Natural)
+   is
+   begin
+      if Ctx.Log_Count < Max_Order_Log then
+         Ctx.Log_Count := Ctx.Log_Count + 1;
+         Ctx.Log (Ctx.Log_Count) := (Kind => Kind, ID => ID);
+      end if;
+   end Append_Order_Event;
+
+   procedure Demo_Before_Auth_Step
+     (Step_ID  : Middleware_Step_ID;
+      Ctx      : in out Pipeline_Test_Context;
+      Decision : out Step_Decision)
+   is
+   begin
+      Append_Order_Event (Ctx, Evt_Before_Step, Natural (Step_ID));
+      if Ctx.Reject_Before_Step = Natural (Step_ID) then
+         Decision := Reject_Decision (Ctx.Before_Reject_Code);
+      else
+         Decision := Continue_Decision;
+      end if;
+   end Demo_Before_Auth_Step;
+
+   procedure Demo_Authenticate_Request
+     (Ctx       : in out Pipeline_Test_Context;
+      Principal : out Authenticated_Principal)
+   is
+      A_Status : Auth_Status;
+   begin
+      Append_Order_Event (Ctx, Evt_Auth_Lookup, 0);
+      Router_Session_Auth.Authenticate_Session
+        (Ctx.Session, Ctx.Now, Principal, A_Status);
+      if not App_Auth.Types.Is_OK (A_Status) then
+         Principal := Unauthenticated_Principal;
+      end if;
+   end Demo_Authenticate_Request;
+
+   procedure Demo_After_Auth_Step
+     (Step_ID   : Middleware_Step_ID;
+      Principal : Authenticated_Principal;
+      Ctx       : in out Pipeline_Test_Context;
+      Decision  : out Step_Decision)
+   is
+      pragma Unreferenced (Principal);
+   begin
+      Append_Order_Event (Ctx, Evt_After_Step, Natural (Step_ID));
+      if Ctx.Reject_After_Step = Natural (Step_ID) then
+         Decision := Reject_Decision (Ctx.After_Reject_Code);
+      else
+         Decision := Continue_Decision;
+      end if;
+   end Demo_After_Auth_Step;
+
+   procedure Demo_Invoke_Handler
+     (Handler     : Natural;
+      Principal   : Authenticated_Principal;
+      Ctx         : in out Pipeline_Test_Context;
+      HTTP_Status : out HTTP_Status_Code)
+   is
+      pragma Unreferenced (Principal);
+   begin
+      Append_Order_Event (Ctx, Evt_Handler, Handler);
+      HTTP_Status := Status_200_OK;
+   end Demo_Invoke_Handler;
+
+   procedure Execute_Matched_Pipeline
+     (Match     : Match_Result;
+      Ctx       : in out Pipeline_Test_Context;
+      Principal : out Authenticated_Principal;
+      Trace     : out Execution_Trace)
+   is
+   begin
+      Demo_Pipeline_Runner.Execute
+        (Pipeline  => Match.Pipeline,
+         Handler   => Natural (Match.Handler),
+         Ctx       => Ctx,
+         Principal => Principal,
+         Trace     => Trace);
+   end Execute_Matched_Pipeline;
+
 end Spark_Router_Verify;

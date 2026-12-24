@@ -12,24 +12,23 @@ with App_Auth.Types;
 with App_Auth.Principal;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
 with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
+with HTTP2_Router.Pipeline;     use HTTP2_Router.Pipeline;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
-with HTTP2_Router.Static_Files; use HTTP2_Router.Static_Files;
 with HTTP2_Router.JSON_Glue;
 with HTTP2_Router.Session;
 with Spark_Router_Verify;
 
 procedure Test_HTTP2_Router is
    use type Interfaces.Unsigned_32;
-   use type Interfaces.Unsigned_64;
 
    procedure Check (Cond : Boolean; Msg : String);
    procedure Test_Types_And_Head;
    procedure Test_Dispatch;
    procedure Test_Health;
-   procedure Test_Static_Files;
    procedure Test_JSON_Glue;
    procedure Test_Auth_Policy_And_Dispatch;
+   procedure Test_Three_Phase_Pipeline;
    procedure Test_Session_E2E;
 
    procedure Check (Cond : Boolean; Msg : String) is
@@ -160,10 +159,10 @@ procedure Test_HTTP2_Router is
       Add_Route
         (Table,
          Make_Route
-           ("/static", GET_And_HEAD, Target_Static_Prefix,
+           ("/api/v1", GET_And_HEAD, Target_Handler, Handler => 3,
             Match_Kind => Match_Prefix),
          OK);
-      Check (OK, "Add /static prefix");
+      Check (OK, "Add /api/v1 prefix");
 
       --  Exact matches across multiple routes sharing a path
       Match_Route
@@ -218,19 +217,26 @@ procedure Test_HTTP2_Router is
 
       --  Segment-safe prefix matching
       Match_Route
-        (Table, Method_GET, Make_Path ("/static/app.js"), False, Res);
-      Check (Res.Outcome = Match_OK and then Res.Target = Target_Static_Prefix,
-             "Prefix matches /static/app.js");
+        (Table, Method_GET, Make_Path ("/api/v1/items"), False, Res);
+      Check (Res.Outcome = Match_OK and then Res.Handler = 3,
+             "Prefix matches /api/v1/items");
 
       Match_Route
-        (Table, Method_GET, Make_Path ("/static"), False, Res);
-      Check (Res.Outcome = Match_OK and then Res.Target = Target_Static_Prefix,
-             "Prefix matches /static");
+        (Table, Method_GET, Make_Path ("/api/v1"), False, Res);
+      Check (Res.Outcome = Match_OK and then Res.Handler = 3,
+             "Prefix matches /api/v1");
 
       Match_Route
-        (Table, Method_GET, Make_Path ("/static_evil/app.js"), False, Res);
+        (Table, Method_GET, Make_Path ("/api/v1_evil/items"), False, Res);
       Check (Res.Outcome = Match_Not_Found,
-             "Prefix rejects /static_evil/app.js");
+             "Prefix rejects /api/v1_evil/items");
+
+      --  Removed static paths return clean 404 Not Found
+      Match_Route
+        (Table, Method_GET, Make_Path ("/static/app.js"), False, Res);
+      Check (Res.Outcome = Match_Not_Found
+               and then Res.HTTP_Status = Status_404_Not_Found,
+             "404 on removed /static/app.js");
 
       --  414 URI too long
       Match_Route (Table, Method_GET, Empty_Path, True, Res);
@@ -302,203 +308,6 @@ procedure Test_HTTP2_Router is
 
       Ada.Text_IO.Put_Line ("PASS: Test_Health");
    end Test_Health;
-
-   procedure Test_Static_Files is
-      Cfg     : Static_Mount_Config := Default_Web_Assets_Config;
-      Rel     : Bounded_Path;
-      St      : Path_Validation_Status;
-      Meta    : Static_File_Metadata;
-      Desc    : Stream_Descriptor;
-      Headers : HTTP2.HPACK.Field_List;
-      Code    : HTTP_Status_Code;
-      D_St    : Descriptor_Status;
-      Plan    : Chunk_Plan;
-   begin
-      Cfg.Chunk_Size := 4_096;
-
-      --  Valid nested asset and default index
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/js/app.js"), False, Rel, St);
-      Check (St = Path_Valid
-               and then Paths_Equal (Rel, Make_Path ("js/app.js")),
-             "Valid /static/js/app.js");
-
-      Resolve_Static_Path (Cfg, Make_Path ("/static"), False, Rel, St);
-      Check (St = Path_Valid
-               and then Paths_Equal (Rel, Make_Path ("index.html")),
-             "Valid default index /static");
-
-      Resolve_Static_Path (Cfg, Make_Path ("/static/"), False, Rel, St);
-      Check (St = Path_Valid
-               and then Paths_Equal (Rel, Make_Path ("index.html")),
-             "Valid default index /static/");
-
-      --  Case-insensitive extension allowlist
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/LOGO.PNG"), False, Rel, St);
-      Check (St = Path_Valid, "Case-insensitive .PNG allowed");
-
-      --  Outside prefix
-      Resolve_Static_Path (Cfg, Make_Path ("/other/app.js"), False, Rel, St);
-      Check (St = Path_Outside_Prefix, "Outside prefix rejected");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static_evil/app.js"), False, Rel, St);
-      Check (St = Path_Outside_Prefix,
-             "Prefix boundary /static_evil rejected");
-
-      --  Traversal attacks
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/../secret.txt"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected
-               and then Map_Path_Error_To_HTTP (St) = Status_403_Forbidden,
-             "Reject .. traversal");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/js/../../etc/passwd"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject nested .. traversal");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/./app.js"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject . segment");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/a//app.js"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject double slash");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/a\b.js"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject raw backslash");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/%2e%2e/secret.txt"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject %2e%2e traversal");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/%2E%2E%2fsecret.txt"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject %2E%2E%2f traversal");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/a%5cb.js"), False, Rel, St);
-      Check (St = Path_Traversal_Rejected, "Reject %5c encoded backslash");
-
-      --  Double-encoding & malformed encoding & null bytes
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/%252e%252e/secret.txt"), False, Rel, St);
-      Check (St = Path_Invalid_Encoding
-               and then Map_Path_Error_To_HTTP (St) = Status_400_Bad_Request,
-             "Reject %25 double encoding");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/bad%2.js"), False, Rel, St);
-      Check (St = Path_Invalid_Encoding, "Reject truncated percent encoding");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/app.js%00.png"), False, Rel, St);
-      Check (St = Path_Null_Byte_Rejected, "Reject %00 null byte");
-
-      declare
-         Raw_Nul : Bounded_Path := Make_Path ("/static/appX.js");
-      begin
-         Raw_Nul.Data (12) := 0;
-         Resolve_Static_Path (Cfg, Raw_Nul, False, Rel, St);
-         Check (St = Path_Null_Byte_Rejected, "Reject raw NUL byte");
-      end;
-
-      --  Colon / invalid char & forbidden extension
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/c:/win.ini"), False, Rel, St);
-      Check (St = Path_Invalid_Character, "Reject colon");
-
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/secret.env"), False, Rel, St);
-      Check (St = Path_Extension_Forbidden
-               and then Map_Path_Error_To_HTTP (St) = Status_403_Forbidden,
-             "Reject forbidden .env extension");
-
-      --  URI too long
-      Resolve_Static_Path (Cfg, Empty_Path, True, Rel, St);
-      Check (St = Path_Too_Long, "Reject overlong static path");
-
-      --  Stream descriptor & chunked streaming plan
-      Resolve_Static_Path
-        (Cfg, Make_Path ("/static/js/app.js"), False, Rel, St);
-      Check (St = Path_Valid, "Resolve js/app.js for descriptor");
-
-      Meta :=
-        (Exists            => True,
-         File_Size         => 10_000,
-         Has_ETag          => True,
-         ETag              => Make_Header_Text ("""abc123"""),
-         Has_Cache_Control => False,
-         Cache_Control     => Empty_Header_Text);
-
-      Build_Stream_Descriptor
-        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
-      Check (D_St = Desc_OK and then Code = Status_200_OK
-               and then Desc.Valid and then Headers.Count = 6,
-             "Build_Stream_Descriptor 200 with ETag + Cache-Control");
-
-      --  Chunk 1: 4096 bytes
-      Next_Chunk_Plan (Desc, 16_384, Plan);
-      Check (not Plan.Done and then Plan.Offset = 0
-               and then Plan.Length = 4_096 and then not Plan.Is_Final,
-             "Chunk 1 plan (4096)");
-      Advance_Stream (Desc, Plan.Length);
-
-      --  Chunk 2: limited by flow-control window (2000 bytes)
-      Next_Chunk_Plan (Desc, 2_000, Plan);
-      Check (not Plan.Done and then Plan.Offset = 4_096
-               and then Plan.Length = 2_000 and then not Plan.Is_Final,
-             "Chunk 2 window-capped plan (2000)");
-      Advance_Stream (Desc, Plan.Length);
-
-      --  Zero window pauses cleanly
-      Next_Chunk_Plan (Desc, 0, Plan);
-      Check (Plan.Done and then not Plan.Is_Final and then Plan.Length = 0,
-             "Zero window pauses without final");
-
-      --  Chunk 3: final 3904 bytes
-      Next_Chunk_Plan (Desc, 16_384, Plan);
-      Check (not Plan.Done and then Plan.Offset = 6_096
-               and then Plan.Length = 3_904 and then Plan.Is_Final,
-             "Chunk 3 final plan (3904)");
-      Advance_Stream (Desc, Plan.Length);
-
-      Next_Chunk_Plan (Desc, 16_384, Plan);
-      Check (Plan.Done and then Plan.Is_Final, "Stream complete");
-
-      --  HEAD descriptor produces Done/Is_Final immediately
-      Build_Stream_Descriptor
-        (Cfg, Method_HEAD, Rel, Meta, Desc, Headers, Code, D_St);
-      Check (D_St = Desc_OK and then Desc.Head_Only, "HEAD descriptor");
-      Next_Chunk_Plan (Desc, 16_384, Plan);
-      Check (Plan.Done and then Plan.Is_Final, "HEAD chunk plan done");
-
-      --  Missing file -> 404, oversized -> 413, POST -> 405
-      Meta.Exists := False;
-      Build_Stream_Descriptor
-        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
-      Check (D_St = Desc_Not_Found and then Code = Status_404_Not_Found,
-             "Missing file 404");
-
-      Meta.Exists    := True;
-      Meta.File_Size := Cfg.Max_File_Size + 1;
-      Build_Stream_Descriptor
-        (Cfg, Method_GET, Rel, Meta, Desc, Headers, Code, D_St);
-      Check (D_St = Desc_File_Too_Large
-               and then Code = Status_413_Payload_Too_Large,
-             "Oversized file 413");
-
-      Meta.File_Size := 100;
-      Build_Stream_Descriptor
-        (Cfg, Method_POST, Rel, Meta, Desc, Headers, Code, D_St);
-      Check (D_St = Desc_Method_Not_Allowed
-               and then Code = Status_405_Method_Not_Allowed,
-             "POST static file 405");
-
-      Ada.Text_IO.Put_Line ("PASS: Test_Static_Files");
-   end Test_Static_Files;
 
    procedure Test_JSON_Glue is
       use Spark_Router_Verify;
@@ -793,12 +602,10 @@ procedure Test_HTTP2_Router is
       use HTTP2.Connection;
       use HTTP2_Router.Session;
       use Spark_Router_Verify;
-      use type HTTP2.Types.Octet;
 
       Cli     : Connection;
       Server  : Routed_Session;
       Table   : Route_Table := Empty_Route_Table;
-      Cfg     : Static_Mount_Config := Default_Web_Assets_Config;
       Ready   : Readiness_State := Default_Readiness;
       Out_Buf : HTTP2.Types.Octet_Array (1 .. Max_Outbound_Buffer_Size);
       Out_Len : Natural;
@@ -972,13 +779,6 @@ procedure Test_HTTP2_Router is
          R_Len     : Natural;
          Code      : HTTP_Status_Code;
          B_St      : JSON_Binder.Types.Bind_Status;
-         Rel       : Bounded_Path;
-         P_St      : Path_Validation_Status;
-         Meta      : Static_File_Metadata;
-         Desc      : Stream_Descriptor;
-         D_St      : Descriptor_Status;
-         Plan      : Chunk_Plan;
-         Asset     : HTTP2.Types.Octet_Array (1 .. 10_000);
          Send_OK   : Boolean;
       begin
          Take_Pending_Request
@@ -999,62 +799,11 @@ procedure Test_HTTP2_Router is
             Submit_Buffered_Response
               (Server, SID, R_Hdrs, R_Body, R_Len, Send_OK);
             Check (Send_OK, "Submit buffered JSON response");
-         elsif M.Target = Target_Static_Prefix then
-            Resolve_Static_Path
-              (Cfg, Head.Path, Head.Path_Too_Long, Rel, P_St);
-            if P_St /= Path_Valid then
-               Code := Map_Path_Error_To_HTTP (P_St);
-               Build_Basic_Response_Headers
-                 (Code, Content_Type_JSON, 0, R_Hdrs);
-               Submit_Buffered_Response
-                 (Server, SID, R_Hdrs, R_Body, 0, Send_OK);
-               Check (Send_OK, "Submit static path error");
-               return;
-            end if;
-
-            for I in Asset'Range loop
-               Asset (I) :=
-                 HTTP2.Types.Octet (Character'Pos ('a') + (I mod 26));
-            end loop;
-
-            Meta :=
-              (Exists            => True,
-               File_Size         => Interfaces.Unsigned_64 (Asset'Length),
-               Has_ETag          => True,
-               ETag              => Make_Header_Text ("""js-v1"""),
-               Has_Cache_Control => False,
-               Cache_Control     => Empty_Header_Text);
-
-            Build_Stream_Descriptor
-              (Cfg, Head.Method, Rel, Meta, Desc, R_Hdrs, Code, D_St);
-            Check (D_St = Desc_OK, "Build static stream descriptor");
-            Begin_Stream_Response
-              (Server, SID, R_Hdrs, End_Stream => Desc.Head_Only,
-               OK => Send_OK);
-            Check (Send_OK, "Begin static stream response");
-
-            while not Desc.Head_Only loop
-               Next_Chunk_Plan
-                 (Desc, Available_Send_Window (Server, SID), Plan);
-               exit when Plan.Done;
-               declare
-                  Off : constant Natural := Natural (Plan.Offset);
-               begin
-                  Send_Stream_Chunk
-                    (Server, SID,
-                     Asset (Off + 1 .. Off + Plan.Length),
-                     End_Stream => Plan.Is_Final,
-                     OK         => Send_OK);
-                  Check (Send_OK, "Send static stream chunk");
-                  Advance_Stream (Desc, Plan.Length);
-               end;
-            end loop;
          else
             Check (False, "Unexpected route target");
          end if;
       end Serve_Pending_App;
    begin
-      Cfg.Chunk_Size := 4_096;
       Add_Route (Table, Liveness_Route, OK);
       Check (OK, "Add liveness route");
       Add_Route (Table, Readiness_Route, OK);
@@ -1066,13 +815,6 @@ procedure Test_HTTP2_Router is
             Target_Handler, Handler => 1, Max_Body_Bytes => 64),
          OK);
       Check (OK, "Add /api/items route");
-      Add_Route
-        (Table,
-         Make_Route
-           ("/static", GET_And_HEAD, Target_Static_Prefix,
-            Match_Kind => Match_Prefix),
-         OK);
-      Check (OK, "Add /static route");
 
       Initialize (Cli, HTTP2.Types.Client);
       Initialize_Session (Server);
@@ -1161,31 +903,11 @@ procedure Test_HTTP2_Router is
       Check (Header_Value (Last_Hdrs, ":status") = "415" and then Last_End,
              "E2E POST /api/items 415");
 
-      --  9. GET /static/js/app.js -> 200 multi-chunk streamed 10_000 bytes
+      --  9. Removed static paths return clean 404 Not Found
       Send_Request (19, "GET", "/static/js/app.js");
-      Serve_Pending_App;
       Pump_Server_To_Client;
-      Check (Header_Value (Last_Hdrs, ":status") = "200"
-               and then Header_Value (Last_Hdrs, "content-type")
-                        = "text/javascript; charset=utf-8"
-               and then Header_Value (Last_Hdrs, "etag") = """js-v1"""
-               and then Header_Value (Last_Hdrs, "cache-control")
-                        = "public, max-age=3600"
-               and then Last_Body_Len = 10_000
-               and then Last_End,
-             "E2E GET /static/js/app.js streamed 10000 bytes");
-      for I in 1 .. 10_000 loop
-         Check (Last_Body (I)
-                  = HTTP2.Types.Octet (Character'Pos ('a') + (I mod 26)),
-                "E2E streamed byte mismatch");
-      end loop;
-
-      --  10. GET /static/%2e%2e/secret.txt -> 403 Forbidden
-      Send_Request (21, "GET", "/static/%2e%2e/secret.txt");
-      Serve_Pending_App;
-      Pump_Server_To_Client;
-      Check (Header_Value (Last_Hdrs, ":status") = "403" and then Last_End,
-             "E2E GET /static/%2e%2e/secret.txt 403");
+      Check (Header_Value (Last_Hdrs, ":status") = "404" and then Last_End,
+             "E2E GET /static/js/app.js 404");
 
       Ada.Text_IO.Put_Line ("PASS: Test_Session_E2E");
    end Test_Session_E2E;
@@ -1364,13 +1086,210 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_Auth_Policy_And_Dispatch");
    end Test_Auth_Policy_And_Dispatch;
 
+   procedure Test_Three_Phase_Pipeline is
+      use App_Auth.Types;
+      use App_Auth.Principal;
+      use Spark_Router_Verify;
+
+      Table     : Route_Table := Empty_Route_Table;
+      B_Chain   : Before_Auth_Chain := Empty_Before_Auth_Chain;
+      A_Chain   : After_Auth_Chain  := Empty_After_Auth_Chain;
+      OK        : Boolean;
+      M         : Match_Result;
+      Ctx       : Pipeline_Test_Context;
+      Principal : Authenticated_Principal;
+      Trace     : Execution_Trace;
+      Now       : constant Router_Timestamp := 1_700_000_500;
+   begin
+      Add_Before_Auth_Step (B_Chain, Step_Before_Edge_Check, OK);
+      Check (OK, "Add before_auth step 1");
+      Add_Before_Auth_Step (B_Chain, Step_Before_Header_Gate, OK);
+      Check (OK, "Add before_auth step 2");
+
+      Add_After_Auth_Step (A_Chain, Step_After_Tenant_Check, OK);
+      Check (OK, "Add after_auth step 1");
+      Add_After_Auth_Step (A_Chain, Step_After_Audit_Tag, OK);
+      Check (OK, "Add after_auth step 2");
+
+      --  Route 1: explicit public, empty before_auth and empty after_auth
+      Add_Route
+        (Table,
+         Make_Route
+           ("/public-ping", Single_Method (Method_GET), Handler => 1,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "Add /public-ping");
+
+      --  Route 2: full three-phase protected route
+      Add_Route
+        (Table,
+         Make_Route
+           ("/items/write", Single_Method (Method_POST), Handler => 2,
+            Auth_Policy => Require_Grant_Policy (Grant_Items_Write),
+            Before_Auth => B_Chain,
+            After_Auth  => A_Chain),
+         OK);
+      Check (OK, "Add /items/write");
+
+      --  Route 3: default-deny route with populated before/after chains
+      Add_Route
+        (Table,
+         Make_Route
+           ("/unconfigured", Single_Method (Method_GET), Handler => 3,
+            Before_Auth => B_Chain,
+            After_Auth  => A_Chain),
+         OK);
+      Check (OK, "Add /unconfigured");
+
+      --  1. Empty before_auth/after_auth on explicit public route
+      Match_Route (Table, Method_GET, Make_Path ("/public-ping"), False, M);
+      Check (M.Outcome = Match_OK, "Match /public-ping");
+      Ctx := (Session => (Subject => Empty_Subject, Expires_At => 0,
+                          Revoked => False),
+              Now     => Now, others => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (Trace.Completed
+               and then Trace.Stopped_Phase = Phase_Handler
+               and then Trace.Before_Steps_Ran = 0
+               and then not Trace.Auth_Lookup_Ran
+               and then Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 0
+               and then Trace.Handler_Ran
+               and then Trace.Final_Status = Status_200_OK
+               and then Ctx.Log_Count = 1
+               and then Ctx.Log (1) = (Kind => Evt_Handler, ID => 1),
+             "Public route empty before/after executes handler directly");
+
+      --  2. Full three-phase ordering on authorized writer
+      Match_Route (Table, Method_POST, Make_Path ("/items/write"), False, M);
+      Check (M.Outcome = Match_OK, "Match /items/write");
+      Ctx := (Session => (Subject    => Make_Subject ("writer"),
+                          Expires_At => 1_700_001_000,
+                          Revoked    => False),
+              Now     => Now, others => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (Trace.Completed
+               and then Trace.Stopped_Phase = Phase_Handler
+               and then Trace.Before_Steps_Ran = 2
+               and then Trace.Auth_Lookup_Ran
+               and then Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 2
+               and then Trace.Handler_Ran
+               and then Is_Authenticated (Principal)
+               and then Trace.Final_Status = Status_200_OK
+               and then Ctx.Log_Count = 6
+               and then Ctx.Log (1) =
+                 (Kind => Evt_Before_Step,
+                  ID   => Natural (Step_Before_Edge_Check))
+               and then Ctx.Log (2) =
+                 (Kind => Evt_Before_Step,
+                  ID   => Natural (Step_Before_Header_Gate))
+               and then Ctx.Log (3) = (Kind => Evt_Auth_Lookup, ID => 0)
+               and then Ctx.Log (4) =
+                 (Kind => Evt_After_Step,
+                  ID   => Natural (Step_After_Tenant_Check))
+               and then Ctx.Log (5) =
+                 (Kind => Evt_After_Step,
+                  ID   => Natural (Step_After_Audit_Tag))
+               and then Ctx.Log (6) = (Kind => Evt_Handler, ID => 2),
+             "Full three-phase ordering before -> during -> after -> handler");
+
+      --  3. Short-circuit in before_auth skips auth lookup, after, handler
+      Ctx := (Session            => (Subject    => Make_Subject ("writer"),
+                                     Expires_At => 1_700_001_000,
+                                     Revoked    => False),
+              Now                => Now,
+              Reject_Before_Step => Natural (Step_Before_Edge_Check),
+              Before_Reject_Code => Status_400_Bad_Request,
+              others             => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (not Trace.Completed
+               and then Trace.Stopped_Phase = Phase_Before_Auth
+               and then Trace.Before_Steps_Ran = 1
+               and then not Trace.Auth_Lookup_Ran
+               and then not Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 0
+               and then not Trace.Handler_Ran
+               and then Trace.Final_Status = Status_400_Bad_Request
+               and then Ctx.Log_Count = 1,
+             "before_auth rejection short-circuits before identity lookup");
+
+      --  4. Fail-closed during_auth: 401 unauthenticated
+      Ctx := (Session => (Subject    => Empty_Subject,
+                          Expires_At => 0,
+                          Revoked    => False),
+              Now     => Now, others => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (not Trace.Completed
+               and then Trace.Stopped_Phase = Phase_During_Auth
+               and then Trace.Before_Steps_Ran = 2
+               and then Trace.Auth_Lookup_Ran
+               and then Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 0
+               and then not Trace.Handler_Ran
+               and then Trace.Final_Status = Status_401_Unauthorized
+               and then Ctx.Log_Count = 3,
+             "during_auth 401 short-circuits before after_auth");
+
+      --  5. Fail-closed during_auth: 403 viewer missing write grant
+      Ctx := (Session => (Subject    => Make_Subject ("viewer"),
+                          Expires_At => 1_700_001_000,
+                          Revoked    => False),
+              Now     => Now, others => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (not Trace.Completed
+               and then Trace.Stopped_Phase = Phase_During_Auth
+               and then Trace.Before_Steps_Ran = 2
+               and then Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 0
+               and then not Trace.Handler_Ran
+               and then Trace.Final_Status = Status_403_Forbidden,
+             "during_auth 403 short-circuits before after_auth");
+
+      --  6. Short-circuit in after_auth skips remaining after steps & handler
+      Ctx := (Session           => (Subject    => Make_Subject ("writer"),
+                                    Expires_At => 1_700_001_000,
+                                    Revoked    => False),
+              Now               => Now,
+              Reject_After_Step => Natural (Step_After_Tenant_Check),
+              After_Reject_Code => Status_403_Forbidden,
+              others            => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (not Trace.Completed
+               and then Trace.Stopped_Phase = Phase_After_Auth
+               and then Trace.Before_Steps_Ran = 2
+               and then Trace.During_Auth_Ran
+               and then Trace.After_Steps_Ran = 1
+               and then not Trace.Handler_Ran
+               and then Trace.Final_Status = Status_403_Forbidden
+               and then Ctx.Log_Count = 4,
+             "after_auth rejection short-circuits before handler");
+
+      --  7. Default-deny route rejects even admin in during_auth
+      Match_Route (Table, Method_GET, Make_Path ("/unconfigured"), False, M);
+      Check (M.Outcome = Match_OK, "Match /unconfigured");
+      Ctx := (Session => (Subject    => Make_Subject ("admin"),
+                          Expires_At => 1_700_001_000,
+                          Revoked    => False),
+              Now     => Now, others => <>);
+      Execute_Matched_Pipeline (M, Ctx, Principal, Trace);
+      Check (not Trace.Completed
+               and then Trace.Stopped_Phase = Phase_During_Auth
+               and then Trace.Final_Status = Status_403_Forbidden
+               and then Trace.After_Steps_Ran = 0
+               and then not Trace.Handler_Ran,
+             "Default-deny during_auth rejects admin fail-closed");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Three_Phase_Pipeline");
+   end Test_Three_Phase_Pipeline;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
    Test_Health;
-   Test_Static_Files;
    Test_JSON_Glue;
    Test_Auth_Policy_And_Dispatch;
+   Test_Three_Phase_Pipeline;
    Test_Session_E2E;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;

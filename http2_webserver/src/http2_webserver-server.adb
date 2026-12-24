@@ -7,7 +7,6 @@
 with Ada.Real_Time;
 with Interfaces;
 with Interfaces.C;
-with GNAT.OS_Lib;
 with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.Settings;
@@ -15,9 +14,10 @@ with HTTP2.Streams;
 with HTTP2.HPACK;
 with HTTP2.Connection;
 with HTTP2_Router.Types;
+with HTTP2_Router.Auth;
+with HTTP2_Router.Pipeline;
 with HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;
-with HTTP2_Router.Static_Files;
 with PG_Wire.Types;
 with PG_Data.Types;
 with Rate_Limiter.Types;
@@ -32,6 +32,7 @@ is
    use Ada.Real_Time;
    use Interfaces;
    use HTTP2_Webserver.Config;
+   use HTTP2_Webserver.Bookends;
    use type HTTP2.Types.Stream_ID;
    use type HTTP2.Types.Error_Scope;
    use type HTTP2.Types.Window_Size;
@@ -40,8 +41,6 @@ is
    use type HTTP2_Router.Types.HTTP_Method;
    use type HTTP2_Router.Dispatch.Match_Outcome;
    use type HTTP2_Router.Dispatch.Route_Target_Kind;
-   use type HTTP2_Router.Static_Files.Path_Validation_Status;
-   use type HTTP2_Router.Static_Files.Descriptor_Status;
    use type PG_Data.Types.Data_Status;
    use type PG_Driver.DB_Query_Kind;
    use type POSIX.FD_Type;
@@ -96,7 +95,9 @@ is
          Target          => HTTP2_Router.Dispatch.Target_None,
          Handler         => HTTP2_Router.Dispatch.No_Handler,
          Max_Body_Bytes  => HTTP2_Router.Types.Max_Request_Body_Size,
-         Allowed_Methods => HTTP2_Router.Types.No_Methods),
+         Allowed_Methods => HTTP2_Router.Types.No_Methods,
+         Auth_Policy     => HTTP2_Router.Auth.Default_Deny_Policy,
+         Pipeline        => HTTP2_Router.Pipeline.Default_Route_Pipeline),
       Body_Buf        => [others => 0],
       Body_Len        => 0,
       Body_Overflowed => False,
@@ -130,25 +131,14 @@ is
    type HTTP_Conn_Array is array (1 .. Max_HTTP_Connections) of
      HTTP_Conn_Access;
 
-   type File_Stream_Slot is record
-      Active     : Boolean                        := False;
-      Conn_Idx   : Positive                       := 1;
-      SID        : HTTP2.Types.Non_Zero_Stream_ID := 1;
-      FD         : GNAT.OS_Lib.File_Descriptor    := GNAT.OS_Lib.Invalid_FD;
-      Desc       : HTTP2_Router.Static_Files.Stream_Descriptor;
-      Meta       : App.Request_Metadata           :=
-        App.Empty_Request_Metadata;
-      Started_At : Time                           := Time_First;
-      Bytes_Sent : Unsigned_64                    := 0;
-   end record;
-
-   type File_Stream_Array is array (1 .. Max_Active_File_Streams) of
-     File_Stream_Slot;
-
    type In_Flight_DB_Slot is record
       Active     : Boolean                        := False;
       Conn_Idx   : Positive                       := 1;
       SID        : HTTP2.Types.Non_Zero_Stream_ID := 1;
+      Method     : HTTP2_Router.Types.HTTP_Method :=
+        HTTP2_Router.Types.Method_Unknown;
+      Path       : HTTP2_Router.Types.Bounded_Path :=
+        HTTP2_Router.Types.Empty_Path;
       Meta       : App.Request_Metadata           :=
         App.Empty_Request_Metadata;
       Started_At : Time                           := Time_First;
@@ -159,13 +149,12 @@ is
 
    type Server_State is record
       Cfg           : Runtime_Config;
+      Bookends      : Outer_Bookends := Default_Bookends;
       Table         : HTTP2_Router.Dispatch.Route_Table;
-      Static_Cfg    : HTTP2_Router.Static_Files.Static_Mount_Config;
       Limiter       : App.Client_Rate_Table.Rate_Table;
       Listen_FD     : POSIX.FD_Type := POSIX.Invalid_FD;
       Sig_FD        : POSIX.FD_Type := POSIX.Invalid_FD;
       Conns         : HTTP_Conn_Array := [others => null];
-      Files         : File_Stream_Array;
       DB_Logs       : In_Flight_DB_Array;
       PG            : PG_Driver.Driver_Access := null;
       Shutting_Down : Boolean := False;
@@ -174,8 +163,6 @@ is
         (1 .. HTTP2_Router.Types.Max_Request_Body_Size) := [others => 0];
       Scratch_Resp  : HTTP2.Types.Octet_Array (1 .. App.Max_JSON_Resp_Bytes) :=
         [others => 0];
-      Scratch_Chunk : HTTP2.Types.Octet_Array
-        (1 .. HTTP2_Router.Types.Default_Stream_Chunk_Size) := [others => 0];
       Scratch_PG    : PG_Wire.Types.Octet_Array (1 .. App.Max_DB_Query_Bytes)
         := [others => 0];
    end record;
@@ -204,6 +191,8 @@ is
      (Srv        : Server_Access;
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
+      Method     : HTTP2_Router.Types.HTTP_Method;
+      Path       : HTTP2_Router.Types.Bounded_Path;
       Meta       : App.Request_Metadata;
       Started_At : Time);
 
@@ -212,6 +201,8 @@ is
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
       Found      : out Boolean;
+      Method     : out HTTP2_Router.Types.HTTP_Method;
+      Path       : out HTTP2_Router.Types.Bounded_Path;
       Meta       : out App.Request_Metadata;
       Started_At : out Time);
 
@@ -267,20 +258,10 @@ is
    function Should_Close_Conn (C : HTTP_Conn_Access) return Boolean;
    function Has_Pending_Request (C : HTTP_Conn_Access) return Boolean;
    function Active_HTTP_Count (Srv : Server_Access) return Natural;
-   function Count_Active_Files
-     (Srv      : Server_Access;
-      Conn_Idx : Positive) return Natural;
    function Has_Open_Stream_Slots (C : HTTP_Conn_Access) return Boolean;
-   function Is_External_Slot_Open
-     (C   : HTTP_Conn_Access;
-      SID : HTTP2.Types.Non_Zero_Stream_ID) return Boolean;
-   function Available_Send_Window
-     (C   : HTTP_Conn_Access;
-      SID : HTTP2.Types.Non_Zero_Stream_ID) return Natural;
 
    procedure Pull_Outbound (C : HTTP_Conn_Access);
    procedure Flush_HTTP_Tx (C : HTTP_Conn_Access; OK : out Boolean);
-   procedure Close_File_Stream (Srv : Server_Access; Idx : Positive);
    procedure Close_HTTP_Conn (Srv : Server_Access; Conn_Idx : Positive);
 
    procedure Send_Buffered
@@ -290,33 +271,30 @@ is
       Body_Buf : HTTP2.Types.Octet_Array;
       Body_Len : Natural);
 
-   procedure Begin_Stream_Response
-     (C          : HTTP_Conn_Access;
-      SID        : HTTP2.Types.Non_Zero_Stream_ID;
-      Headers    : HTTP2.HPACK.Field_List;
-      End_Stream : Boolean;
-      OK         : out Boolean);
+   procedure Notify_Response_Emit
+     (Srv             : Server_Access;
+      SID             : HTTP2.Types.Non_Zero_Stream_ID;
+      Method          : HTTP2_Router.Types.HTTP_Method;
+      Path            : HTTP2_Router.Types.Bounded_Path;
+      HTTP_Status     : HTTP2_Router.Types.HTTP_Status_Code;
+      Bytes_Sent      : Unsigned_64;
+      Short_Circuited : Boolean := False);
 
-   procedure Send_Stream_Chunk
-     (C          : HTTP_Conn_Access;
-      SID        : HTTP2.Types.Non_Zero_Stream_ID;
-      Chunk      : HTTP2.Types.Octet_Array;
-      End_Stream : Boolean;
-      OK         : out Boolean);
-
-   procedure Dispatch_Static_Request
+   procedure Dispatch_Matched_Request
      (Srv        : Server_Access;
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
+      Match      : HTTP2_Router.Dispatch.Match_Result;
       Head       : HTTP2_Router.Types.Request_Head;
       Meta       : App.Request_Metadata;
-      Started_At : Time);
+      Started_At : Time;
+      Body_Len   : HTTP2_Router.Types.Request_Body_Len_Type;
+      Overflow   : Boolean);
 
    procedure Drain_Pending_Requests
      (Srv      : Server_Access;
       Conn_Idx : Positive);
 
-   procedure Pump_File_Streams (Srv : Server_Access);
    procedure Deliver_DB_Replies (Srv : Server_Access);
    procedure Accept_Pending_Clients (Srv : Server_Access);
    procedure Handle_HTTP_IO
@@ -428,6 +406,8 @@ is
      (Srv        : Server_Access;
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
+      Method     : HTTP2_Router.Types.HTTP_Method;
+      Path       : HTTP2_Router.Types.Bounded_Path;
       Meta       : App.Request_Metadata;
       Started_At : Time)
    is
@@ -438,6 +418,8 @@ is
               (Active     => True,
                Conn_Idx   => Conn_Idx,
                SID        => SID,
+               Method     => Method,
+               Path       => Path,
                Meta       => Meta,
                Started_At => Started_At);
             return;
@@ -450,11 +432,15 @@ is
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
       Found      : out Boolean;
+      Method     : out HTTP2_Router.Types.HTTP_Method;
+      Path       : out HTTP2_Router.Types.Bounded_Path;
       Meta       : out App.Request_Metadata;
       Started_At : out Time)
    is
    begin
       Found      := False;
+      Method     := HTTP2_Router.Types.Method_Unknown;
+      Path       := HTTP2_Router.Types.Empty_Path;
       Meta       := App.Empty_Request_Metadata;
       Started_At := Clock;
       for I in Srv.DB_Logs'Range loop
@@ -463,6 +449,8 @@ is
            and then Srv.DB_Logs (I).SID = SID
          then
             Found      := True;
+            Method     := Srv.DB_Logs (I).Method;
+            Path       := Srv.DB_Logs (I).Path;
             Meta       := Srv.DB_Logs (I).Meta;
             Started_At := Srv.DB_Logs (I).Started_At;
             Srv.DB_Logs (I).Active := False;
@@ -906,21 +894,6 @@ is
       return Cnt;
    end Active_HTTP_Count;
 
-   function Count_Active_Files
-     (Srv      : Server_Access;
-      Conn_Idx : Positive) return Natural
-   is
-      Cnt : Natural := 0;
-   begin
-      for I in Srv.Files'Range loop
-         if Srv.Files (I).Active and then Srv.Files (I).Conn_Idx = Conn_Idx
-         then
-            Cnt := Cnt + 1;
-         end if;
-      end loop;
-      return Cnt;
-   end Count_Active_Files;
-
    function Has_Open_Stream_Slots (C : HTTP_Conn_Access) return Boolean is
    begin
       for I in Session_Slot_Index loop
@@ -930,46 +903,6 @@ is
       end loop;
       return False;
    end Has_Open_Stream_Slots;
-
-   function Is_External_Slot_Open
-     (C   : HTTP_Conn_Access;
-      SID : HTTP2.Types.Non_Zero_Stream_ID) return Boolean
-   is
-   begin
-      for I in Session_Slot_Index loop
-         if C.Slots (I).Phase = Slot_Streaming_External
-           and then C.Slots (I).ID = SID
-         then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Is_External_Slot_Open;
-
-   function Available_Send_Window
-     (C   : HTTP_Conn_Access;
-      SID : HTTP2.Types.Non_Zero_Stream_ID) return Natural
-   is
-      S_Found : Boolean;
-      S_Slot  : HTTP2.Streams.Stream_Slot_Index;
-      Max_F   : constant Natural :=
-        Natural (C.Conn.Peer_Settings.Max_Frame_Size_Val);
-      Conn_W  : constant Natural := Natural (C.Conn.Send_Conn_Window);
-      Strm_W  : HTTP2.Types.Window_Size;
-   begin
-      if C.Conn.State = HTTP2.Connection.Closed or else Conn_W = 0 then
-         return 0;
-      end if;
-      HTTP2.Streams.Find_Slot (C.Conn.Streams, SID, S_Found, S_Slot);
-      if not S_Found then
-         return 0;
-      end if;
-      Strm_W := C.Conn.Streams.Entries (S_Slot).Send_Window;
-      if Strm_W <= 0 then
-         return 0;
-      end if;
-      return Natural'Min (Max_F, Natural'Min (Conn_W, Natural (Strm_W)));
-   end Available_Send_Window;
 
    procedure Pull_Outbound (C : HTTP_Conn_Access) is
       Out_Len : Natural;
@@ -1012,32 +945,12 @@ is
       end loop;
    end Flush_HTTP_Tx;
 
-   procedure Close_File_Stream (Srv : Server_Access; Idx : Positive) is
-   begin
-      if Srv.Files (Idx).Active then
-         Emit_Access_Log
-           (Srv.Files (Idx).Meta,
-            Srv.Files (Idx).Started_At,
-            200,
-            Srv.Files (Idx).Bytes_Sent);
-         POSIX.Close_File (Srv.Files (Idx).FD);
-         Srv.Files (Idx).Active := False;
-      end if;
-   end Close_File_Stream;
-
    procedure Close_HTTP_Conn (Srv : Server_Access; Conn_Idx : Positive) is
       C : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
    begin
       if C = null or else not C.Active then
          return;
       end if;
-
-      for I in Srv.Files'Range loop
-         if Srv.Files (I).Active and then Srv.Files (I).Conn_Idx = Conn_Idx
-         then
-            Close_File_Stream (Srv, I);
-         end if;
-      end loop;
 
       Clear_DB_Logs_For_Conn (Srv, Conn_Idx);
       PG_Driver.Cancel_For_HTTP_Connection (Srv.PG, Conn_Idx);
@@ -1097,196 +1010,177 @@ is
       Pull_Outbound (C);
    end Send_Buffered;
 
-   procedure Begin_Stream_Response
-     (C          : HTTP_Conn_Access;
-      SID        : HTTP2.Types.Non_Zero_Stream_ID;
-      Headers    : HTTP2.HPACK.Field_List;
-      End_Stream : Boolean;
-      OK         : out Boolean)
+   procedure Notify_Response_Emit
+     (Srv             : Server_Access;
+      SID             : HTTP2.Types.Non_Zero_Stream_ID;
+      Method          : HTTP2_Router.Types.HTTP_Method;
+      Path            : HTTP2_Router.Types.Bounded_Path;
+      HTTP_Status     : HTTP2_Router.Types.HTTP_Status_Code;
+      Bytes_Sent      : Unsigned_64;
+      Short_Circuited : Boolean := False)
    is
-      Found : Boolean;
-      Slot  : Session_Slot_Index;
-      Stat  : HTTP2.Types.Protocol_Status;
+      Resp : constant Bookend_Response_Info :=
+        (Stream_ID       => SID,
+         Method          => Method,
+         Path            => Path,
+         HTTP_Status     => HTTP_Status,
+         Bytes_Sent      => Bytes_Sent,
+         Short_Circuited => Short_Circuited);
    begin
-      OK := False;
-      Find_Slot (C.Slots, SID, Found, Slot);
-      if not Found then
-         return;
-      end if;
+      Srv.Bookends.On_Response_Emit (Resp);
+   end Notify_Response_Emit;
 
-      HTTP2.Connection.Queue_Response_Headers
-        (C.Conn, SID, Headers, End_Stream => End_Stream,
-         Use_Huffman => True, Status => Stat);
-      if not HTTP2.Types.Is_OK (Stat) or else End_Stream then
-         OK := HTTP2.Types.Is_OK (Stat);
-         C.Slots (Slot) := Empty_Slot;
-         return;
-      end if;
-
-      C.Slots (Slot).Phase := Slot_Streaming_External;
-      OK := True;
-   end Begin_Stream_Response;
-
-   procedure Send_Stream_Chunk
-     (C          : HTTP_Conn_Access;
-      SID        : HTTP2.Types.Non_Zero_Stream_ID;
-      Chunk      : HTTP2.Types.Octet_Array;
-      End_Stream : Boolean;
-      OK         : out Boolean)
-   is
-      Found : Boolean;
-      Slot  : Session_Slot_Index;
-      Stat  : HTTP2.Types.Protocol_Status;
-   begin
-      OK := False;
-      Find_Slot (C.Slots, SID, Found, Slot);
-      if not Found then
-         return;
-      end if;
-
-      HTTP2.Connection.Queue_Data
-        (C.Conn, SID, Chunk, End_Stream => End_Stream, Status => Stat);
-      if not HTTP2.Types.Is_OK (Stat) or else End_Stream then
-         OK := HTTP2.Types.Is_OK (Stat);
-         C.Slots (Slot) := Empty_Slot;
-         return;
-      end if;
-
-      OK := True;
-   end Send_Stream_Chunk;
-
-   procedure Dispatch_Static_Request
+   procedure Dispatch_Matched_Request
      (Srv        : Server_Access;
       Conn_Idx   : Positive;
       SID        : HTTP2.Types.Non_Zero_Stream_ID;
+      Match      : HTTP2_Router.Dispatch.Match_Result;
       Head       : HTTP2_Router.Types.Request_Head;
       Meta       : App.Request_Metadata;
-      Started_At : Time)
+      Started_At : Time;
+      Body_Len   : HTTP2_Router.Types.Request_Body_Len_Type;
+      Overflow   : Boolean)
    is
-      use HTTP2_Router.Static_Files;
       C         : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
       Head_Only : constant Boolean :=
         (Head.Method = HTTP2_Router.Types.Method_HEAD);
-      Rel_Path  : HTTP2_Router.Types.Bounded_Path;
-      P_Stat    : Path_Validation_Status;
       Hdrs      : HTTP2.HPACK.Field_List;
-      Body_Len  : Natural;
-      File_FD   : GNAT.OS_Lib.File_Descriptor := GNAT.OS_Lib.Invalid_FD;
-      File_Size : Unsigned_64 := 0;
-      Exists    : Boolean := False;
-      IO_OK     : Boolean := True;
-      Meta_File : Static_File_Metadata;
-      Desc      : Stream_Descriptor;
-      HTTP_Code : HTTP2_Router.Types.HTTP_Status_Code;
-      D_Stat    : Descriptor_Status;
-      Begin_OK  : Boolean;
-      Slot_Idx  : Natural := 0;
+      Resp_Len  : Natural;
+      Code      : HTTP2_Router.Types.HTTP_Status_Code;
+      PG_Last   : PG_Wire.Types.Byte_Count;
+      D_Stat    : PG_Data.Types.Data_Status;
+      Ready_DB  : Boolean;
+      Accepted  : Boolean;
+      Disp_Buf  : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Router.Dispatch.Max_Dispatch_Error_Body_Size);
    begin
-      Resolve_Static_Path
-        (Srv.Static_Cfg, Head.Path, Head.Path_Too_Long, Rel_Path, P_Stat);
-      if P_Stat /= Path_Valid then
-         App.Build_Static_Path_Error_Response
-           (P_Stat, Head_Only, Hdrs, Srv.Scratch_Resp, Body_Len);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Body_Len);
+      if Match.Outcome /= HTTP2_Router.Dispatch.Match_OK then
+         HTTP2_Router.Dispatch.Build_Dispatch_Error_Response
+           (Match, Head.Method, Hdrs, Disp_Buf, Resp_Len);
+         Send_Buffered (C, SID, Hdrs, Disp_Buf, Resp_Len);
          Emit_Access_Log
-           (Meta, Started_At,
-            Natural (Map_Path_Error_To_HTTP (P_Stat)),
-            Unsigned_64 (Body_Len));
-         return;
-      end if;
-
-      declare
-         Root_Str : constant String := To_String (Srv.Cfg.Static_Root);
-         Rel_Str  : String (1 .. Rel_Path.Length);
-      begin
-         for I in 1 .. Rel_Path.Length loop
-            Rel_Str (I) := Character'Val (Rel_Path.Data (I));
-         end loop;
-         POSIX.Open_Static_File_Read_Only
-           (Root_Str, Rel_Str, File_FD, File_Size, Exists, IO_OK);
-      end;
-
-      if not IO_OK then
-         Logger.Log_Event
-           (Logger.Severity_ERROR, "static_io_error",
-            "Failed to open static file");
-      end if;
-
-      Meta_File :=
-        (Exists            => Exists and then IO_OK,
-         File_Size         => File_Size,
-         Has_ETag          => False,
-         ETag              => HTTP2_Router.Types.Empty_Header_Text,
-         Has_Cache_Control => False,
-         Cache_Control     => HTTP2_Router.Types.Empty_Header_Text);
-
-      Build_Stream_Descriptor
-        (Srv.Static_Cfg, Head.Method, Rel_Path, Meta_File,
-         Desc, Hdrs, HTTP_Code, D_Stat);
-
-      if D_Stat /= Desc_OK then
-         POSIX.Close_File (File_FD);
-         App.Build_Static_Desc_Error_Response
-           (D_Stat, Head_Only, Hdrs, Srv.Scratch_Resp, Body_Len);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Body_Len);
+           (Meta, Started_At, Natural (Match.HTTP_Status),
+            Unsigned_64 (Resp_Len));
+         Notify_Response_Emit
+           (Srv, SID, Head.Method, Head.Path, Match.HTTP_Status,
+            Unsigned_64 (Resp_Len));
+      elsif Match.Handler = App.Handler_Root then
+         App.Handle_Root
+           (Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
+         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
          Emit_Access_Log
-           (Meta, Started_At,
-            (case D_Stat is
-               when Desc_Method_Not_Allowed => 405,
-               when Desc_File_Too_Large     => 413,
-               when Desc_Not_Found          => 404,
-               when Desc_OK                 => 200),
-            Unsigned_64 (Body_Len));
-         return;
-      end if;
-      pragma Assert (HTTP_Code = HTTP2_Router.Types.Status_200_OK);
-
-      if Desc.Head_Only or else Desc.Content_Length = 0 then
-         POSIX.Close_File (File_FD);
-         Begin_Stream_Response (C, SID, Hdrs, End_Stream => True,
-                                OK => Begin_OK);
-         if Begin_OK then
-            Pull_Outbound (C);
+           (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
+         Notify_Response_Emit
+           (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
+      elsif Match.Handler = App.Handler_Options then
+         App.Handle_Options (Hdrs, Resp_Len);
+         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+         Emit_Access_Log
+           (Meta, Started_At, 204, Unsigned_64 (Resp_Len));
+         Notify_Response_Emit
+           (Srv, SID, Head.Method, Head.Path,
+            HTTP2_Router.Types.Status_204_No_Content, Unsigned_64 (Resp_Len));
+      elsif Match.Handler = App.Handler_Echo then
+         App.Handle_Echo
+           (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
+            Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
+         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+         Emit_Access_Log
+           (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
+         Notify_Response_Emit
+           (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
+      elsif Match.Handler = App.Handler_DB_Ping then
+         App.Encode_DB_Ping_Query (Srv.Scratch_PG, PG_Last, D_Stat);
+         if D_Stat /= PG_Data.Types.Data_OK then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "db_error",
+               "Failed to encode DB ping query");
+            App.Build_Service_Error_Response
+              (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+               "db_encode_failed", Head_Only,
+               Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Emit_Access_Log
+              (Meta, Started_At, 500, Unsigned_64 (Resp_Len));
+            Notify_Response_Emit
+              (Srv, SID, Head.Method, Head.Path,
+               HTTP2_Router.Types.Status_500_Internal_Server_Error,
+               Unsigned_64 (Resp_Len));
+         else
+            PG_Driver.Submit_Query
+              (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Ping, Head_Only,
+               Srv.Scratch_PG, PG_Last, Accepted);
+            if Accepted then
+               C.Pending_DB := C.Pending_DB + 1;
+               Record_DB_Log
+                 (Srv, Conn_Idx, SID, Head.Method, Head.Path,
+                  Meta, Started_At);
+            else
+               Logger.Log_Event
+                 (Logger.Severity_ERROR, "db_error",
+                  "Database unavailable for ping query");
+               App.Build_Service_Error_Response
+                 (HTTP2_Router.Types.Status_503_Service_Unavailable,
+                  "db_unavailable", Head_Only,
+                  Hdrs, Srv.Scratch_Resp, Resp_Len);
+               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+               Emit_Access_Log
+                 (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
+               Notify_Response_Emit
+                 (Srv, SID, Head.Method, Head.Path,
+                  HTTP2_Router.Types.Status_503_Service_Unavailable,
+                  Unsigned_64 (Resp_Len));
+            end if;
          end if;
-         Emit_Access_Log (Meta, Started_At, 200, 0);
-         return;
-      end if;
-
-      for I in Srv.Files'Range loop
-         if not Srv.Files (I).Active then
-            Slot_Idx := I;
-            exit;
+      elsif Match.Handler = App.Handler_DB_Echo then
+         App.Prepare_DB_Echo_Query
+           (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
+            Srv.Scratch_PG, PG_Last, Ready_DB,
+            Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
+         if not Ready_DB then
+            Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Emit_Access_Log
+              (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
+            Notify_Response_Emit
+              (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
+         else
+            PG_Driver.Submit_Query
+              (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Echo, Head_Only,
+               Srv.Scratch_PG, PG_Last, Accepted);
+            if Accepted then
+               C.Pending_DB := C.Pending_DB + 1;
+               Record_DB_Log
+                 (Srv, Conn_Idx, SID, Head.Method, Head.Path,
+                  Meta, Started_At);
+            else
+               Logger.Log_Event
+                 (Logger.Severity_ERROR, "db_error",
+                  "Database unavailable for echo query");
+               App.Build_Service_Error_Response
+                 (HTTP2_Router.Types.Status_503_Service_Unavailable,
+                  "db_unavailable", Head_Only,
+                  Hdrs, Srv.Scratch_Resp, Resp_Len);
+               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+               Emit_Access_Log
+                 (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
+               Notify_Response_Emit
+                 (Srv, SID, Head.Method, Head.Path,
+                  HTTP2_Router.Types.Status_503_Service_Unavailable,
+                  Unsigned_64 (Resp_Len));
+            end if;
          end if;
-      end loop;
-
-      if Slot_Idx = 0 then
-         POSIX.Close_File (File_FD);
+      else
          App.Build_Service_Error_Response
-           (HTTP2_Router.Types.Status_503_Service_Unavailable,
-            "too_many_streams", Head_Only, Hdrs, Srv.Scratch_Resp, Body_Len);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Body_Len);
-         Emit_Access_Log (Meta, Started_At, 503, Unsigned_64 (Body_Len));
-         return;
+           (HTTP2_Router.Types.Status_404_Not_Found,
+            "not_found", Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len);
+         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+         Emit_Access_Log
+           (Meta, Started_At, 404, Unsigned_64 (Resp_Len));
+         Notify_Response_Emit
+           (Srv, SID, Head.Method, Head.Path,
+            HTTP2_Router.Types.Status_404_Not_Found, Unsigned_64 (Resp_Len));
       end if;
-
-      Begin_Stream_Response (C, SID, Hdrs, End_Stream => False,
-                             OK => Begin_OK);
-      if not Begin_OK then
-         POSIX.Close_File (File_FD);
-         return;
-      end if;
-
-      Srv.Files (Slot_Idx) :=
-        (Active     => True,
-         Conn_Idx   => Conn_Idx,
-         SID        => SID,
-         FD         => File_FD,
-         Desc       => Desc,
-         Meta       => Meta,
-         Started_At => Started_At,
-         Bytes_Sent => 0);
-      Pull_Outbound (C);
-   end Dispatch_Static_Request;
+   end Dispatch_Matched_Request;
 
    procedure Drain_Pending_Requests
      (Srv      : Server_Access;
@@ -1304,19 +1198,15 @@ is
       Hdrs       : HTTP2.HPACK.Field_List;
       Resp_Len   : Natural;
       Code       : HTTP2_Router.Types.HTTP_Status_Code;
-      PG_Last    : PG_Wire.Types.Byte_Count;
-      D_Stat     : PG_Data.Types.Data_Status;
-      Ready_DB   : Boolean;
-      Accepted   : Boolean;
       R_State    : HTTP2_Router.Health.Readiness_State;
       Health_Buf : HTTP2.Types.Octet_Array
         (1 .. HTTP2_Router.Health.Max_Health_Body_Size);
-      Disp_Buf   : HTTP2.Types.Octet_Array
-        (1 .. HTTP2_Router.Dispatch.Max_Dispatch_Error_Body_Size);
       Client_Key : Rate_Limiter.Types.Rate_Key;
       Rule       : Rate_Limiter.Types.Rate_Policy;
       Decision   : Rate_Limiter.Types.Rate_Decision;
       Head_Only  : Boolean;
+      Req_Info   : Bookend_Request_Info;
+      Enter_Dec  : Bookend_Enter_Decision;
    begin
       loop
          Slot_Idx := 0;
@@ -1343,8 +1233,49 @@ is
          C.Last_Activity             := Clock;
          Head_Only := (Head.Method = HTTP2_Router.Types.Method_HEAD);
 
+         --  0. Global outer entry bookend (before pipeline entry).
+         Req_Info :=
+           (Stream_ID      => SID,
+            Method         => Head.Method,
+            Path           => Head.Path,
+            Has_Request_ID => Meta.Has_Request_ID,
+            Request_ID     => Meta.Request_ID,
+            Has_Trace      => Meta.Has_Trace,
+            Trace_Context  => Meta.Trace_Context,
+            Matched        => (Match.Outcome = HTTP2_Router.Dispatch.Match_OK),
+            Handler        => Match.Handler);
+         Srv.Bookends.On_Request_Enter (Req_Info, Enter_Dec);
+
+         if not Enter_Dec.Proceed then
+            declare
+               Err_Len : constant Natural :=
+                 Natural'Min
+                   (Enter_Dec.Error_Code.Length, Max_Bookend_Error_Code_Len);
+               Err_Str : String (1 .. Err_Len);
+            begin
+               for K in 1 .. Err_Len loop
+                  Err_Str (K) := Character'Val (Enter_Dec.Error_Code.Data (K));
+               end loop;
+               if Err_Len > 0 then
+                  App.Build_Service_Error_Response
+                    (Enter_Dec.HTTP_Status, Err_Str, Head_Only,
+                     Hdrs, Srv.Scratch_Resp, Resp_Len);
+               else
+                  App.Build_Service_Error_Response
+                    (Enter_Dec.HTTP_Status, "request_rejected", Head_Only,
+                     Hdrs, Srv.Scratch_Resp, Resp_Len);
+               end if;
+            end;
+            Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Emit_Access_Log
+              (Meta, Started_At, Natural (Enter_Dec.HTTP_Status),
+               Unsigned_64 (Resp_Len));
+            Notify_Response_Emit
+              (Srv, SID, Head.Method, Head.Path, Enter_Dec.HTTP_Status,
+               Unsigned_64 (Resp_Len), Short_Circuited => True);
+
          --  1. Platform probes (/healthz, /readyz) are always exempt.
-         if App.Is_Rate_Limit_Exempt (Match) then
+         elsif App.Is_Rate_Limit_Exempt (Match) then
             if Match.Target = HTTP2_Router.Dispatch.Target_Health_Live then
                HTTP2_Router.Health.Handle_Liveness
                  (Head.Method, Hdrs, Health_Buf, Resp_Len, Code);
@@ -1358,6 +1289,8 @@ is
             Send_Buffered (C, SID, Hdrs, Health_Buf, Resp_Len);
             Emit_Access_Log
               (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
+            Notify_Response_Emit
+              (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
 
          --  2. Enforce per-instance rate limit for all non-exempt requests.
          elsif Srv.Cfg.Rate_Limit_Enabled then
@@ -1379,288 +1312,23 @@ is
                  (Meta, Started_At, 429, Unsigned_64 (Resp_Len),
                   Rate_Limited => True,
                   Retry_After  => Decision.Retry_After_Seconds);
-            elsif Match.Outcome /= HTTP2_Router.Dispatch.Match_OK then
-               HTTP2_Router.Dispatch.Build_Dispatch_Error_Response
-                 (Match, Head.Method, Hdrs, Disp_Buf, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Disp_Buf, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Match.HTTP_Status),
-                  Unsigned_64 (Resp_Len));
-            elsif Match.Target =
-              HTTP2_Router.Dispatch.Target_Static_Prefix
-            then
-               Dispatch_Static_Request
-                 (Srv, Conn_Idx, SID, Head, Meta, Started_At);
-            elsif Match.Handler = App.Handler_Root then
-               App.Handle_Root
-                 (Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_Options then
-               App.Handle_Options (Hdrs, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 204, Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_Echo then
-               App.Handle_Echo
-                 (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_DB_Ping then
-               App.Encode_DB_Ping_Query (Srv.Scratch_PG, PG_Last, D_Stat);
-               if D_Stat /= PG_Data.Types.Data_OK then
-                  Logger.Log_Event
-                    (Logger.Severity_ERROR, "db_error",
-                     "Failed to encode DB ping query");
-                  App.Build_Service_Error_Response
-                    (HTTP2_Router.Types.Status_500_Internal_Server_Error,
-                     "db_encode_failed", Head_Only,
-                     Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Emit_Access_Log
-                    (Meta, Started_At, 500, Unsigned_64 (Resp_Len));
-               else
-                  PG_Driver.Submit_Query
-                    (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Ping, Head_Only,
-                     Srv.Scratch_PG, PG_Last, Accepted);
-                  if Accepted then
-                     C.Pending_DB := C.Pending_DB + 1;
-                     Record_DB_Log (Srv, Conn_Idx, SID, Meta, Started_At);
-                  else
-                     Logger.Log_Event
-                       (Logger.Severity_ERROR, "db_error",
-                        "Database unavailable for ping query");
-                     App.Build_Service_Error_Response
-                       (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                        "db_unavailable", Head_Only,
-                        Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Emit_Access_Log
-                       (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-                  end if;
-               end if;
-            elsif Match.Handler = App.Handler_DB_Echo then
-               App.Prepare_DB_Echo_Query
-                 (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-                  Srv.Scratch_PG, PG_Last, Ready_DB,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               if not Ready_DB then
-                  Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Emit_Access_Log
-                    (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-               else
-                  PG_Driver.Submit_Query
-                    (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Echo, Head_Only,
-                     Srv.Scratch_PG, PG_Last, Accepted);
-                  if Accepted then
-                     C.Pending_DB := C.Pending_DB + 1;
-                     Record_DB_Log (Srv, Conn_Idx, SID, Meta, Started_At);
-                  else
-                     Logger.Log_Event
-                       (Logger.Severity_ERROR, "db_error",
-                        "Database unavailable for echo query");
-                     App.Build_Service_Error_Response
-                       (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                        "db_unavailable", Head_Only,
-                        Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Emit_Access_Log
-                       (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-                  end if;
-               end if;
+               Notify_Response_Emit
+                 (Srv, SID, Head.Method, Head.Path,
+                  App.Status_429_Too_Many_Requests, Unsigned_64 (Resp_Len));
             else
-               App.Build_Service_Error_Response
-                 (HTTP2_Router.Types.Status_404_Not_Found,
-                  "not_found", Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 404, Unsigned_64 (Resp_Len));
+               Dispatch_Matched_Request
+                 (Srv, Conn_Idx, SID, Match, Head, Meta, Started_At,
+                  Body_Len, Overflow);
             end if;
 
          --  3. Rate limiting disabled: dispatch directly.
          else
-            if Match.Outcome /= HTTP2_Router.Dispatch.Match_OK then
-               HTTP2_Router.Dispatch.Build_Dispatch_Error_Response
-                 (Match, Head.Method, Hdrs, Disp_Buf, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Disp_Buf, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Match.HTTP_Status),
-                  Unsigned_64 (Resp_Len));
-            elsif Match.Target =
-              HTTP2_Router.Dispatch.Target_Static_Prefix
-            then
-               Dispatch_Static_Request
-                 (Srv, Conn_Idx, SID, Head, Meta, Started_At);
-            elsif Match.Handler = App.Handler_Root then
-               App.Handle_Root
-                 (Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_Options then
-               App.Handle_Options (Hdrs, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 204, Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_Echo then
-               App.Handle_Echo
-                 (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-            elsif Match.Handler = App.Handler_DB_Ping then
-               App.Encode_DB_Ping_Query (Srv.Scratch_PG, PG_Last, D_Stat);
-               if D_Stat /= PG_Data.Types.Data_OK then
-                  Logger.Log_Event
-                    (Logger.Severity_ERROR, "db_error",
-                     "Failed to encode DB ping query");
-                  App.Build_Service_Error_Response
-                    (HTTP2_Router.Types.Status_500_Internal_Server_Error,
-                     "db_encode_failed", Head_Only,
-                     Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Emit_Access_Log
-                    (Meta, Started_At, 500, Unsigned_64 (Resp_Len));
-               else
-                  PG_Driver.Submit_Query
-                    (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Ping, Head_Only,
-                     Srv.Scratch_PG, PG_Last, Accepted);
-                  if Accepted then
-                     C.Pending_DB := C.Pending_DB + 1;
-                     Record_DB_Log (Srv, Conn_Idx, SID, Meta, Started_At);
-                  else
-                     Logger.Log_Event
-                       (Logger.Severity_ERROR, "db_error",
-                        "Database unavailable for ping query");
-                     App.Build_Service_Error_Response
-                       (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                        "db_unavailable", Head_Only,
-                        Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Emit_Access_Log
-                       (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-                  end if;
-               end if;
-            elsif Match.Handler = App.Handler_DB_Echo then
-               App.Prepare_DB_Echo_Query
-                 (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-                  Srv.Scratch_PG, PG_Last, Ready_DB,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               if not Ready_DB then
-                  Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                  Emit_Access_Log
-                    (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-               else
-                  PG_Driver.Submit_Query
-                    (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Echo, Head_Only,
-                     Srv.Scratch_PG, PG_Last, Accepted);
-                  if Accepted then
-                     C.Pending_DB := C.Pending_DB + 1;
-                     Record_DB_Log (Srv, Conn_Idx, SID, Meta, Started_At);
-                  else
-                     Logger.Log_Event
-                       (Logger.Severity_ERROR, "db_error",
-                        "Database unavailable for echo query");
-                     App.Build_Service_Error_Response
-                       (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                        "db_unavailable", Head_Only,
-                        Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-                     Emit_Access_Log
-                       (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-                  end if;
-               end if;
-            else
-               App.Build_Service_Error_Response
-                 (HTTP2_Router.Types.Status_404_Not_Found,
-                  "not_found", Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 404, Unsigned_64 (Resp_Len));
-            end if;
+            Dispatch_Matched_Request
+              (Srv, Conn_Idx, SID, Match, Head, Meta, Started_At,
+               Body_Len, Overflow);
          end if;
       end loop;
    end Drain_Pending_Requests;
-
-   procedure Pump_File_Streams (Srv : Server_Access) is
-      use HTTP2_Router.Static_Files;
-      C        : HTTP_Conn_Access;
-      Win      : Natural;
-      Out_Free : Natural;
-      Budget   : Natural;
-      Plan     : Chunk_Plan;
-      N_Read   : Natural;
-      Read_OK  : Boolean;
-      Send_OK  : Boolean;
-   begin
-      for I in Srv.Files'Range loop
-         if Srv.Files (I).Active then
-            C := Srv.Conns (Srv.Files (I).Conn_Idx);
-            if C = null
-              or else not C.Active
-              or else Should_Close_Conn (C)
-              or else not Is_External_Slot_Open (C, Srv.Files (I).SID)
-            then
-               Close_File_Stream (Srv, I);
-            else
-               Pull_Outbound (C);
-               if C.Conn.Out_Len <
-                 HTTP2.Connection.Max_Outbound_Buffer_Size - 256
-               then
-                  Out_Free :=
-                    (HTTP2.Connection.Max_Outbound_Buffer_Size - 256)
-                    - C.Conn.Out_Len;
-                  Win := Available_Send_Window (C, Srv.Files (I).SID);
-                  Budget := Natural'Min
-                    (Win,
-                     Natural'Min (Srv.Scratch_Chunk'Length, Out_Free));
-
-                  if Budget > 0 then
-                     Next_Chunk_Plan (Srv.Files (I).Desc, Budget, Plan);
-                     if Plan.Done then
-                        Close_File_Stream (Srv, I);
-                     else
-                        POSIX.Read_File_Chunk
-                          (Srv.Files (I).FD, Srv.Scratch_Chunk,
-                           Plan.Length, N_Read, Read_OK);
-                        if not Read_OK or else N_Read = 0 then
-                           Close_File_Stream (Srv, I);
-                        else
-                           declare
-                              Is_End : constant Boolean :=
-                                Plan.Is_Final and then N_Read = Plan.Length;
-                           begin
-                              Send_Stream_Chunk
-                                (C, Srv.Files (I).SID,
-                                 Srv.Scratch_Chunk (1 .. N_Read),
-                                 End_Stream => Is_End,
-                                 OK         => Send_OK);
-                              Pull_Outbound (C);
-                              C.Last_Activity := Clock;
-                              if not Send_OK then
-                                 Close_File_Stream (Srv, I);
-                              else
-                                 Srv.Files (I).Bytes_Sent :=
-                                   Srv.Files (I).Bytes_Sent
-                                   + Unsigned_64 (N_Read);
-                                 Advance_Stream (Srv.Files (I).Desc, N_Read);
-                                 if Is_End then
-                                    Close_File_Stream (Srv, I);
-                                 end if;
-                              end if;
-                           end;
-                        end if;
-                     end if;
-                  end if;
-               end if;
-            end if;
-         end if;
-      end loop;
-   end Pump_File_Streams;
 
    procedure Deliver_DB_Replies (Srv : Server_Access) is
       Found      : Boolean;
@@ -1670,6 +1338,8 @@ is
       Resp_Len   : Natural;
       Code       : HTTP2_Router.Types.HTTP_Status_Code;
       Log_Found  : Boolean;
+      DB_Method  : HTTP2_Router.Types.HTTP_Method;
+      DB_Path    : HTTP2_Router.Types.Bounded_Path;
       Meta       : App.Request_Metadata;
       Started_At : Time;
    begin
@@ -1679,7 +1349,7 @@ is
 
          Take_DB_Log
            (Srv, Reply.HTTP_Conn, Reply.Stream_ID,
-            Log_Found, Meta, Started_At);
+            Log_Found, DB_Method, DB_Path, Meta, Started_At);
 
          C := Srv.Conns (Reply.HTTP_Conn);
          if C /= null and then C.Active then
@@ -1713,6 +1383,9 @@ is
             if Log_Found then
                Emit_Access_Log
                  (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
+               Notify_Response_Emit
+                 (Srv, Reply.Stream_ID, DB_Method, DB_Path, Code,
+                  Unsigned_64 (Resp_Len));
             end if;
          end if;
       end loop;
@@ -1910,11 +1583,6 @@ is
       if PG_Driver.In_Flight_Count (Srv.PG) > 0 then
          return False;
       end if;
-      for I in Srv.Files'Range loop
-         if Srv.Files (I).Active then
-            return False;
-         end if;
-      end loop;
       for I in Srv.Conns'Range loop
          C := Srv.Conns (I);
          if C /= null and then C.Active then
@@ -1932,8 +1600,9 @@ is
    end All_Drained;
 
    procedure Run
-     (Cfg : Runtime_Config;
-      OK  : out Boolean)
+     (Cfg      : Runtime_Config;
+      OK       : out Boolean;
+      Bookends : Outer_Bookends := Default_Bookends)
    is
       use Interfaces.C;
       Srv          : constant Server_Access := new Server_State;
@@ -1961,10 +1630,9 @@ is
       Mask         : short;
    begin
       OK := False;
-      Srv.Cfg := Cfg;
-      App.Build_Route_Table (To_String (Cfg.Static_Prefix), Srv.Table);
-      Srv.Static_Cfg := App.Build_Static_Config
-        (To_String (Cfg.Static_Prefix), To_String (Cfg.Static_Root));
+      Srv.Cfg      := Cfg;
+      Srv.Bookends := Bookends;
+      App.Build_Route_Table (Srv.Table);
       App.Client_Rate_Table.Initialize (Srv.Limiter);
 
       POSIX.Setup_Shutdown_Signal_FD (Srv.Sig_FD, Sig_OK);
@@ -1997,7 +1665,6 @@ is
       loop
          PG_Driver.Maintain_Connections (Srv.PG);
          Deliver_DB_Replies (Srv);
-         Pump_File_Streams (Srv);
 
          Now := Clock;
          for I in Srv.Conns'Range loop
@@ -2012,7 +1679,6 @@ is
                      Close_HTTP_Conn (Srv, I);
                   elsif not Srv.Shutting_Down
                     and then C.Pending_DB = 0
-                    and then Count_Active_Files (Srv, I) = 0
                     and then C.Tx_Len = 0
                     and then Now - C.Last_Activity >= Idle_Span
                   then
@@ -2071,15 +1737,8 @@ is
          PG_Driver.Append_Poll_FDs
            (Srv.PG, FDs, Count, PG_Map, PG_First, PG_Last);
 
-         Timeout_Ms := 100;
-         for I in Srv.Files'Range loop
-            if Srv.Files (I).Active then
-               Timeout_Ms := 1;
-               exit;
-            end if;
-         end loop;
          Timeout_Ms := PG_Driver.Next_Reconnect_Timeout_Ms
-           (Srv.PG, Timeout_Ms);
+           (Srv.PG, 100);
 
          if Srv.Shutting_Down then
             if Clock >= Srv.Deadline then

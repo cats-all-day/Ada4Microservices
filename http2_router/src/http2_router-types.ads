@@ -23,10 +23,7 @@ is
    Max_Routes                : constant := 64;
    Max_Request_Body_Size     : constant := 16_384;
    Max_Response_Body_Size    : constant := 16_384;
-   Default_Stream_Chunk_Size : constant := 16_384;
-   Max_Stream_Chunk_Size     : constant := 65_536;
 
-   subtype Stream_Chunk_Size is Positive range 1 .. Max_Stream_Chunk_Size;
    subtype Request_Body_Len_Type is Natural range 0 .. Max_Request_Body_Size;
    subtype Response_Body_Len_Type is Natural range 0 .. Max_Response_Body_Size;
 
@@ -42,7 +39,7 @@ is
      HTTP2.Types.Octet_Array (Header_Text_Index_Type);
 
    --  HTTP status code constants used across routing, JSON glue, health, and
-   --  static file descriptors.
+   --  pipeline middleware stages.
    Status_200_OK                     : constant HTTP_Status_Code := 200;
    Status_201_Created                : constant HTTP_Status_Code := 201;
    Status_204_No_Content             : constant HTTP_Status_Code := 204;

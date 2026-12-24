@@ -25,8 +25,6 @@ is
       return
         (Host                => Make_Config_String (Default_Host),
          Port                => Default_Port,
-         Static_Root         => Make_Config_String (Default_Static_Root),
-         Static_Prefix       => Make_Config_String (Default_Static_Prefix),
          Shutdown_Timeout_Ms => Default_Shutdown_Timeout_Ms,
          Idle_Timeout_Ms     => Default_Idle_Timeout_Ms,
          PG_Mode             => PG_Disabled,

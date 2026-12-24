@@ -1,3 +1,4 @@
+with "app_auth.gpr";
 with "http2.gpr";
 with "http2_router.gpr";
 with "json_binder.gpr";
