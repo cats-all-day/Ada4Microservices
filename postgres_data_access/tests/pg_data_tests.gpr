@@ -1,6 +1,8 @@
 with "../pg_data.gpr";
 with "../../postgres_connection_pooler/pg_pooler.gpr";
 with "pg_wire.gpr";
+with "json_parser.gpr";
+with "json_binder.gpr";
 
 project Pg_Data_Tests is
 
