@@ -1,0 +1,28 @@
+with "../tls_client.gpr";
+
+project Tls_Client_Tests is
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("test_tls_client.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+   package Linker is
+      for Default_Switches ("Ada") use
+        ("-L" & Project'Project_Dir & "../build/install/lib",
+         "-lada4m_tls",
+         "-ls2n",
+         "-lcrypto",
+         "-lpthread",
+         "-ldl");
+   end Linker;
+
+end Tls_Client_Tests;
