@@ -121,3 +121,90 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Success: Test ended successfully.`)
 - **Anti-cheating audit:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode => Off`.
 - **Note:** Real postcondition bug caught & fixed in `Scan_Table` (Iteration 5: missing `not Matched and then` before `not Has_Free`).
+
+
+---
+
+## PostgreSQL-Backed Rate Limiter (Milestone 2)
+
+### Iteration 9 — `Rate_Limiter.Postgres_Store`
+- **Gate:** `build`
+- **Check / Message:**
+  - `rate_limiter-postgres_store.ads:46:17: error: this expression must be parenthesized`
+  - `rate_limiter-postgres_store.ads:356,358,410,412: error: "Frontend_Tag_Parse" / "Frontend_Tag_Sync" not declared in "Frontend"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:**
+  1. Membership expression `Seconds in 0 .. Max_PG_Unix_Seconds` as a `Contract_Cases` guard must be parenthesized under Ada 2022 syntax.
+  2. `Frontend_Tag_Parse` and `Frontend_Tag_Sync` are declared in `PG_Wire.Types`, not `PG_Wire.Frontend`.
+- **Fix / Diff Summary:** Parenthesized `(Seconds in 0 .. Max_PG_Unix_Seconds)`, switched `Frontend_Tag_Parse`/`Frontend_Tag_Sync` to `PG_Wire.Types`, and removed unused `with PG_Wire.Frontend;`.
+- **Outcome:** Pending re-run of `build`.
+
+### Iteration 10 — `Test_Rate_Limiter` (`tests/src/test_rate_limiter.adb`)
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:**
+  - `test_rate_limiter.adb:160,797,805: (style) this line is too long: 80/81 [-gnatyM]`
+  - `test_rate_limiter.adb:165..809: error: "Backend_Tag_*" / "Err_Field_*" not declared in "Backend"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Wire tag constants (`Backend_Tag_*`, `Err_Field_*`) are declared in `PG_Wire.Types`, not `PG_Wire.Backend`, and three lines in `test_rate_limiter.adb` exceeded the 79-column style limit.
+- **Fix / Diff Summary:** Replaced `PG_Wire.Backend.` qualifiers with `PG_Wire.Types.`, removed unused `with PG_Wire.Backend;`, and wrapped lines 160, 797, and 805 to <= 79 columns.
+- **Outcome:** Pending re-run of `build`, `test`, and `gnatprove`.
+
+### Iteration 11 — `Test_Rate_Limiter` (`tests/src/test_rate_limiter.adb`)
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:** `test_rate_limiter.adb:19,22,23: warning: use clause for type "Interfaces.Integer_16" / "Unsigned_8" / "Unsigned_32" has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Three unused `use type` clauses in `test_rate_limiter.adb` treated as errors under `-gnatwae`.
+- **Fix / Diff Summary:** Removed the three unused `use type` clauses from `test_rate_limiter.adb`.
+- **Outcome:** Pending re-run of `build`, `test`, and `gnatprove`.
+
+### Iteration 12 — `Spark_Rate_Limiter_Verify`
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:**
+  - `spark_rate_limiter_verify.ads:11:18: warning: unit "Rate_Limiter.Postgres_Store" is not referenced in spec [-gnatwu]`
+  - `spark_rate_limiter_verify.ads:35:21: warning: condition is always True [-gnatwc]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Rate_Limiter.Postgres_Store` was only referenced in the body of `Spark_Rate_Limiter_Verify`, and `T.Round_Trips <= Natural'Last` is trivially true on `Natural`.
+- **Fix / Diff Summary:** Moved `with Rate_Limiter.Postgres_Store;` to `spark_rate_limiter_verify.adb` and changed `Stub_Transport_Valid` to `T.Round_Trips < Natural'Last` (incrementing only when `< Natural'Last - 1`).
+- **Outcome:** Pending re-run of `build`, `test`, and `gnatprove`.
+
+### Iteration 13 — `Rate_Limiter.Postgres_Store.Map_Window_Row`
+- **Gate:** `gnatprove` (`--level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `rate_limiter-postgres_store.adb:189:07: warning: initialization of "Result" has no effect`
+  - `rate_limiter-postgres_store.adb:199,205,215,221,227,233: warning: "Is_Null" is set by "Read_*" but not used after the call`
+- **Counterexample (if any):** N/A (0 unproved proof VCs; flow warnings only)
+- **Diagnosis:** Every field of local `Result` was unconditionally overwritten before returning, making its initial `:= Empty_Window_Row` dead; and `Is_Null` out-parameters from `PG_Data.Values.Read_*` were not checked after each call.
+- **Fix / Diff Summary:** Removed redundant `Result` initialization (assigning `Entity` directly) and checked `if Status /= PG_Data.Types.Data_OK or else Is_Null then` after each `Read_*` call.
+- **Outcome:** Pending re-run of `build`, `test`, and `gnatprove` (library + generic harness).
+
+### Iteration 14 — `Rate_Limiter.Postgres_Store.Encode_Check_Upsert` / `Spark_Rate_Limiter_Verify`
+- **Gate:** `gnatprove` (`tests/rate_limiter_tests.gpr -u spark_rate_limiter_verify.adb`)
+- **Check / Message:**
+  - `rate_limiter-postgres_backend.adb:36:22: medium: precondition might fail` (`Error_Decision (Val_Status)`)
+  - `spark_rate_limiter_verify.adb:92:20: warning: "Buf" is set by "Encode_Upsert" but not used after the call`
+- **Counterexample (if any):** Provers could not rule out `Val_Status = Status_Throttled` because `Encode_Check_Upsert`'s postcondition omitted `Validation_Status /= Status_Throttled`.
+- **Diagnosis:**
+  1. `Error_Decision` requires `Status not in Status_OK | Status_Throttled`. Although `Validate_Request` never returns `Status_Throttled`, `Encode_Check_Upsert` did not export `Validation_Status /= Status_Throttled` in its postcondition.
+  2. `Exercise_Postgres` wrote encoded wire bytes into `Buf` without consuming `Buf` afterwards.
+- **Fix / Diff Summary:**
+  1. Strengthened `Encode_Check_Upsert`'s postcondition in `rate_limiter-postgres_store.ads` with `Validation_Status /= Status_Throttled`.
+  2. Passed `Buf` to `Window_Row_Upsert.Decode_Upsert_Response` inside `Spark_Rate_Limiter_Verify.Exercise_Postgres` (also expanding SPARK proof coverage to `Decode_Upsert_Response`).
+- **Outcome:** Pending re-run of `build`, `test`, and `gnatprove` (library + generic harness). Note: library GNATprove already passed **382/382 checks proved** (0 unproved, 0 warnings).
+
+### Iteration 15 — `Spark_Rate_Limiter_Verify.Exercise_Postgres`
+- **Gate:** `gnatprove` (`tests/rate_limiter_tests.gpr -u spark_rate_limiter_verify.adb`)
+- **Check / Message:**
+  - `spark_rate_limiter_verify.adb:94,95: warning: "Buf" / "Last" is set by "Encode_Upsert" but not used after the call`
+  - `spark_rate_limiter_verify.adb:97: warning: statement has no effect` (`Decode_Upsert_Response`)
+- **Counterexample (if any):** N/A (**0 unproved VCs** across both library and generic harness; flow warning only)
+- **Diagnosis:** Because `Up_Res` and `Consumed` were local and marked `pragma Unreferenced`, GNATprove flow analysis determined `Decode_Upsert_Response` did not contribute to any `out` parameter of `Exercise_Postgres`, making `Buf` and `Last` unused.
+- **Fix / Diff Summary:** Exported `Up_Outcome : out PG_Data.Types.Operation_Outcome` (set to `Up_Res.Outcome`) from `Exercise_Postgres` and asserted it in `Test_Rate_Limiter`.
+- **Outcome:** Pending final verification run of all four gates.
+
+### Milestone 2 — PostgreSQL-Backed Rate Limiter (`Rate_Limiter.Postgres_Store` & `Rate_Limiter.Postgres_Backend`) (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (2.87s, 0 errors, 0 warnings)
+- **GNATprove Library (`--level=2 --mode=all --warnings=error --checks-as-errors=on -u rate_limiter.ads rate_limiter-types.adb rate_limiter-postgres_store.adb`):** PASS (**382/382 checks proved**, 0 unproved, 0 warnings)
+- **GNATprove Generic Harness (`tests/rate_limiter_tests.gpr -u spark_rate_limiter_verify.adb`):** PASS (**792/792 checks proved**, 0 unproved, 0 warnings; covers `Small_Table`, `Large_Table`, `Small_Limiter`, `Large_Limiter`, `PG_Backend`, `PG_Backend.Limiter`, `Window_Row_Upsert`, and `Exercise_Postgres`)
+- **Test (`alr -n test`):** PASS (`Success: Test ended successfully.` — 8/8 test suites including `Test_Postgres_Upsert_Encoding`, `Test_Postgres_Decision_Mapping`, `Test_Postgres_TTL_Cleanup`, and `Test_Postgres_Backend_Facade`)
+- **Anti-cheating audit:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode => Off`.
+- **Note:** Real missing postcondition caught & fixed in `Encode_Check_Upsert` (Iteration 14: added `Validation_Status /= Status_Throttled` so `Postgres_Backend.Check_And_Record` proves `Error_Decision (Val_Status)` without weakening contracts).
