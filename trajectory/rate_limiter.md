@@ -208,3 +208,18 @@ is recorded here before modifying code.
 - **Test (`alr -n test`):** PASS (`Success: Test ended successfully.` — 8/8 test suites including `Test_Postgres_Upsert_Encoding`, `Test_Postgres_Decision_Mapping`, `Test_Postgres_TTL_Cleanup`, and `Test_Postgres_Backend_Facade`)
 - **Anti-cheating audit:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`, 0 `SPARK_Mode => Off`.
 - **Note:** Real missing postcondition caught & fixed in `Encode_Check_Upsert` (Iteration 14: added `Validation_Status /= Status_Throttled` so `Postgres_Backend.Check_And_Record` proves `Error_Decision (Val_Status)` without weakening contracts).
+
+
+### Iteration (Split to leaf crate) — `Test_Rate_Limiter`
+- **Gate:** `test` (after `build` PASS and `gnatprove` PASS with 106/106 checks proved)
+- **Check / Message:** `test_rate_limiter.adb:317:01: (style) multiple blank lines [-gnatyu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Splitting out the PostgreSQL tests left an extra blank line before `begin`.
+- **Fix / Diff Summary:** Removed the duplicate blank line in `rate_limiter/tests/src/test_rate_limiter.adb`.
+- **Outcome:** Pending re-run.
+
+### Milestone 3 — Restore `rate_limiter` to Zero-Dependency Leaf Crate (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove Library (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**106/106 checks proved**, 0 unproved, 0 warnings)
+- **GNATprove Generic Harness (`spark_rate_limiter_verify.adb`):** PASS (**446/446 checks proved**, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`ALL RATE_LIMITER TESTS PASSED` — 4/4 suites)

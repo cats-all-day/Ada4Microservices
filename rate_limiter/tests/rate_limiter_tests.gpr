@@ -1,5 +1,3 @@
-with "pg_wire.gpr";
-with "pg_data.gpr";
 with "../rate_limiter.gpr";
 
 project Rate_Limiter_Tests is

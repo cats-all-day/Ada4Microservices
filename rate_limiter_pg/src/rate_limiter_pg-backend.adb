@@ -1,6 +1,6 @@
---  Implementation of Rate_Limiter.Postgres_Backend.
+--  Implementation of Rate_Limiter_PG.Backend.
 
-package body Rate_Limiter.Postgres_Backend
+package body Rate_Limiter_PG.Backend
   with SPARK_Mode => On
 is
    use type PG_Data.Types.Data_Status;
@@ -158,4 +158,4 @@ is
       end if;
    end Purge_Expired;
 
-end Rate_Limiter.Postgres_Backend;
+end Rate_Limiter_PG.Backend;
