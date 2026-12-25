@@ -1,7 +1,7 @@
 --  High-level pure Sans-I/O session workflow composition combining Cookies,
 --  Tokens, and Lifecycle for thin outer runtimes (e.g., http2_webserver).
 
-with PG_Wire.Types;
+with Crypto.Types;
 with HTTP2.HPACK;
 with App_Session_Management.Types;     use App_Session_Management.Types;
 with App_Session_Management.Tokens;    use App_Session_Management.Tokens;
@@ -11,7 +11,7 @@ with App_Session_Management.Cookies;   use App_Session_Management.Cookies;
 package App_Session_Management.Flow
   with Pure, SPARK_Mode => On
 is
-   use type PG_Wire.Types.Octet_Array;
+   use type Crypto.Types.Octet_Array;
 
    --  Creates a new session record, derives its opaque token + SHA-256 hash,
    --  and formats the Set-Cookie header value with the policy's initial TTL.
@@ -58,7 +58,7 @@ is
 
    --  Same as Prepare_Lookup_From_Headers for a single raw Cookie header.
    procedure Prepare_Lookup_From_Cookie
-     (Cookie_Header : PG_Wire.Types.Octet_Array;
+     (Cookie_Header : Crypto.Types.Octet_Array;
       Cookie_Cfg    : Cookie_Config;
       Raw_Token     : out Bounded_Token;
       Lookup_Hash   : out Token_Hash;

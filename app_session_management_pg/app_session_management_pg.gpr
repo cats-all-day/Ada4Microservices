@@ -1,0 +1,25 @@
+with "app_session_management.gpr";
+with "pg_wire.gpr";
+with "pg_data.gpr";
+
+library project App_Session_Management_PG is
+
+   for Library_Name use "App_Session_Management_PG";
+   for Library_Kind use "static";
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Library_Dir use "lib";
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("-j0");
+   end Prove;
+
+end App_Session_Management_PG;

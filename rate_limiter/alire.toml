@@ -1,5 +1,5 @@
 name = "rate_limiter"
-description = "Pure SPARK Gold Sans-I/O bounded rate limiter crate"
+description = "Pure SPARK Gold Sans-I/O bounded rate limiter leaf crate"
 version = "0.1.0-dev"
 
 authors = ["SPARK Developer"]
@@ -11,13 +11,7 @@ tags = ["rate-limit", "sans-io", "spark", "verification", "cloud-run"]
 project-files = ["rate_limiter.gpr"]
 
 [[depends-on]]
-pg_wire = "*"
-pg_data = "*"
 gnatprove = "^16.2.0"
-
-[[pins]]
-pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
-pg_data = { path = "../postgres_data_access" }
 
 [[actions]]
 type = "test"

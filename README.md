@@ -108,16 +108,16 @@
 ### Architectural Principles & Constraints
 
 - **Sans-I/O Core + Isolated I/O & FFI Shells:**
-  - **11 of 13 Alire crates** are pure, platform-independent Sans-I/O static libraries with `SPARK_Mode => On` on every `.ads`/`.adb` file, zero OS/socket/filesystem/clock/RNG/C bindings (`Interfaces.C`, `GNAT.Sockets`, `Ada.Text_IO`, `Ada.Calendar`, `Ada.Containers`, `Unbounded_String`, `Import`), and zero heap allocations / `access` types.
+  - **15 of 17 Alire crates** are pure, platform-independent Sans-I/O static libraries with `SPARK_Mode => On` on every `.ads`/`.adb` file, zero OS/socket/filesystem/clock/RNG/C bindings (`Interfaces.C`, `GNAT.Sockets`, `Ada.Text_IO`, `Ada.Calendar`, `Ada.Containers`, `Unbounded_String`, `Import`), and zero heap allocations / `access` types.
   - All operating-system interaction (`poll(2)`, `signalfd(2)`, TCP & `AF_UNIX` sockets, `/dev/urandom`, wall-clock timestamps, unbuffered structured JSON logging to `stdout`, environment/CLI loading) is confined exclusively to 5 explicitly annotated `SPARK_Mode => Off` boundary packages inside the linkable `http2_webserver` library (`POSIX`, `Logger`, `Env`, `PG_Driver`, `Server`). Static file serving and demo routes have been removed from `http2_webserver` so applications own their own startup, route tables, handlers, and middleware.
   - Client-only TLS (`tls_client`) is isolated in its own standalone crate wrapping `s2n-tls` (`v1.7.17`) and `AWS-LC` (`v5.19.0`) behind a minimal C11 shim (`c_shim/ada4m_tls.c`/`.h`), with `SPARK_Mode => Off` strictly confined to `TLS_Client.Shim` while its public types and handle-lifecycle session state machine (`TLS_Client`, `TLS_Client.Types`, `TLS_Client.Session`) are formally proved in SPARK Gold.
 - **Statically Bounded Memory:** Every pure library crate operates over fixed-capacity arenas, ring buffers, bounded strings, and caller-provided octet buffers with deterministic memory bounds and zero garbage collection.
-- **Pure Ada/SPARK Cryptography in Core Crates:** `PG_Wire.Crypto` implements FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA-256, PBKDF2-HMAC-SHA-256, RFC 1321 MD5, strict RFC 4648 Base64, and constant-time equality directly in verified SPARK; `app_session_management` and `one_time_code` reuse these primitives with zero C crypto bindings (`s2n-tls`/`AWS-LC` are confined exclusively to the isolated `tls_client` crate).
+- **Pure Ada/SPARK Cryptography in Core Crates:** The zero-dependency `crypto` leaf crate implements FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA-256, PBKDF2-HMAC-SHA-256, RFC 1321 MD5, strict RFC 4648 Base64, strict unpadded RFC 4648 §5 Base64URL, lowercase hex encoding, and constant-time equality directly in verified SPARK; `pg_wire`, `app_session_management`, and `one_time_code` depend on `crypto` with zero C crypto bindings (`s2n-tls`/`AWS-LC` are confined exclusively to the isolated `tls_client` crate).
 - **SPARK Gold Anti-Cheating Invariants (from [`AGENTS.md`](AGENTS.md)):**
-  - **0** `pragma Assume` across all 13 crates' `src/` directories.
-  - **0** `Unchecked_Conversion` and **0** `Unchecked_Access` across all 13 crates' `src/` directories.
-  - **0** `SPARK_Mode => Off` inside any of the 11 pure Sans-I/O library crates.
-  - Contracts (`Pre`, `Post`, `Contract_Cases`, subtype bounds) are never weakened to silence `gnatprove`; generic crates (`json_binder`, `app_auth`, `http2_router`, `pg_data`, `rate_limiter`, `http2_webserver`) ship dedicated SPARK instantiation harnesses (`spark_binder_verify`, `spark_auth_verify`, `spark_router_verify`, `spark_repo_verify`, `spark_orm_verify`, `spark_rate_limiter_verify`, `spark_webserver_verify`) so concrete generic instantiations are formally proved alongside library units.
+  - **0** `pragma Assume` across all 17 crates' `src/` directories.
+  - **0** `Unchecked_Conversion` and **0** `Unchecked_Access` across all 17 crates' `src/` directories.
+  - **0** `SPARK_Mode => Off` inside any of the 15 pure Sans-I/O library crates.
+  - Contracts (`Pre`, `Post`, `Contract_Cases`, subtype bounds) are never weakened to silence `gnatprove`; generic crates (`json_binder`, `app_auth`, `http2_router`, `pg_data`, `rate_limiter`, `rate_limiter_pg`, `http2_webserver`) ship dedicated SPARK instantiation harnesses (`spark_binder_verify`, `spark_auth_verify`, `spark_router_verify`, `spark_repo_verify`, `spark_orm_verify`, `spark_rate_limiter_verify`, `spark_rate_limiter_pg_verify`, `spark_webserver_verify`) so concrete generic instantiations are formally proved alongside library units.
 - **Strict Compiler, Style, & Line-Ending Enforcement:**
   - Every crate `.gpr` compiles with `-gnat2022 -gnatwae -gnatyg -gnata` (Ada 2022, all warnings as errors, GNAT style checks including 79-column line limit, and runtime contract assertions active).
   - `.gitattributes` enforces `LF` line endings for `*.ads`, `*.adb`, `*.gpr`, `*.toml`, `Containerfile`, and `*.sh` because `-gnatyg` rejects `CRLF`.
@@ -131,65 +131,55 @@
 
 ### Crate Dependency Graph
 
-All inter-crate dependencies are pinned locally via `[[pins]]` in each crate's `alire.toml` (and `with`ed in `.gpr` project files):
+All inter-crate dependencies are pinned locally via `[[pins]]` in each crate's `alire.toml` (and `with`ed in `.gpr` project files). Core domain crates are completely storage-agnostic; PostgreSQL persistence lives in dedicated per-domain `*_pg` adapter crates at Layer 2:
 
 ```text
-Leaf Sans-I/O crates (no internal crate deps):            Isolated FFI crate:
-  http2     app_auth     json_parser     pg_wire            tls_client
-    │          │            │   │          │  │             (wraps s2n-tls
-    │          │            │   ▼          │  │              & AWS-LC)
-    │          │            │ json_binder  │  │
-    │          │            │  │   │       │  │
-    │          │            ▼  ▼   │       │  ▼
-    │          │           pg_data ◄───────┼──┤
-    │          │           (postgres_      │  ▼
-    │          │           data_access)    │ pg_pooler
-    │          │           │     │         │ (postgres_
-    ▼          ▼           │     ▼         │  connection_
-  http2_router ◄───────────┼─────┼─────────┤  pooler)
-    │  (uses http2,        │     ▼         │     │
-    │   app_auth,          │  rate_        │     │
-    │   json_parser,       │  limiter      │     │
-    │   json_binder)       │     │         │     │
-    │                      ▼     │         │     │
-    │               app_session_ │         │     │
-    │                management  │         │     │
-    │               (uses http2, │         │     │
-    │                pg_wire,    │         │     │
-    │                pg_data)    │         │     │
-    │                   │        │         │     │
-    │                   ▼        │         │     │
-    │              one_time_code │         │     │
-    │              (uses pg_wire,│         │     │
-    │               pg_data,     │         │     │
-    │               app_session) │         │     │
-    ▼                            ▼         ▼     ▼
-  http2_webserver (static library) ◄──────────────
-    (direct deps: http2, http2_router, pg_wire,
-                  pg_pooler, rate_limiter)
+Layer 0 — Leaf Sans-I/O Crates (0 internal deps) + Isolated FFI:
+  crypto   http2   app_auth   json_parser   rate_limiter   tls_client
+                                                           (s2n-tls/AWS-LC)
+Layer 1 — Protocol & Pure Storage-Agnostic Domain:
+  pg_wire                -> crypto
+  json_binder            -> json_parser
+  one_time_code          -> crypto
+  app_session_management -> crypto, http2
+  http2_router           -> http2, app_auth, json_parser, json_binder
+
+Layer 2 — Data Access & Per-Domain PostgreSQL Adapters:
+  pg_pooler                 -> pg_wire
+  pg_data                   -> pg_wire, json_parser, json_binder
+  rate_limiter_pg           -> rate_limiter, pg_data
+  app_session_management_pg -> app_session_management, pg_data
+  one_time_code_pg          -> one_time_code, pg_data
+
+Layer 3 — Runtime:
+  http2_webserver -> http2, http2_router, pg_wire, pg_pooler, rate_limiter
 ```
 
 ---
 
 ### Crates & Subdirectories
 
-Across the **13 Alire crates**, the codebase contains **188 Ada/SPARK source files (53,658 non-blank LOC)**, **2 C11 shim files (279 non-blank LOC)** in `tls_client/c_shim/`, and **31 Ada/SPARK test/verification harness files (15,189 non-blank LOC)** — **219 Ada/SPARK files (68,847 LOC)** and **221 total source/test files (69,126 LOC)**. Every crate's latest milestone recorded **0 unproved checks** and **0 justified checks** under GNATprove `--level=2 --mode=all --warnings=error`.
+Across the **17 Alire crates**, the codebase contains **198 Ada/SPARK source files (53,305 non-blank LOC)**, **2 C11 shim files (279 non-blank LOC)** in `tls_client/c_shim/`, and **37 Ada/SPARK test/verification harness files (15,238 non-blank LOC)** — **235 Ada/SPARK files (68,543 LOC)** and **237 total source/test files (68,822 LOC)**. Every crate's latest milestone recorded **0 unproved checks** and **0 justified checks** under GNATprove `--level=2 --mode=all --warnings=error`.
 
-| Directory | Alire Crate (`Kind`) | Internal Deps (`.gpr`) | `src` Files / LOC | `tests/src` Files / LOC | SPARK Scope | Recorded GNATprove Milestone |
+| Directory | Alire Crate (`Kind`) | Internal Deps | `src` Files / LOC | `tests/src` Files / LOC | SPARK Scope | Recorded GNATprove Milestone |
 | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| [`crypto/`](crypto/) | `crypto` (static lib) | — | 10 / 1,283 | 1 / 229 | 100% SPARK Gold (`Pure`) | 481 / 481 proved |
 | [`http2/`](http2/) | `http2` (static lib) | — | 21 / 7,242 | 1 / 895 | 100% SPARK Gold (`Pure`) | 1,788 / 1,788 proved |
 | [`json_parser/`](json_parser/) | `json_parser` (static lib) | — | 13 / 3,496 | 3 / 1,751 | 100% SPARK Gold (`Pure`) | 1,236 / 1,236 proved |
 | [`json_binder/`](json_binder/) | `json_binder` (static lib) | `json_parser` | 15 / 4,759 | 3 / 1,284 | 100% SPARK Gold | 2,262 / 2,262 lib; 2,619 / 2,619 verify |
 | [`app_auth/`](app_auth/) | `app_auth` (static lib) | — | 7 / 578 | 3 / 395 | 100% SPARK Gold (`Pure`) | 122 / 122 lib; 155 / 155 verify |
 | [`http2_router/`](http2_router/) | `http2_router` (static lib) | `http2`, `json_binder`, `json_parser`, `app_auth` | 19 / 3,394 | 3 / 1,686 | 100% SPARK Gold | 4,977 / 4,977 lib; 5,309 / 5,309 verify |
-| [`postgres_wire_protocol_pg18_and_later/`](postgres_wire_protocol_pg18_and_later/) | `pg_wire` (static lib) | — | 17 / 8,115 | 1 / 1,184 | 100% SPARK Gold (`Pure`) | 2,501 / 2,501 proved |
+| [`postgres_wire_protocol_pg18_and_later/`](postgres_wire_protocol_pg18_and_later/) | `pg_wire` (static lib) | `crypto` | 17 / 7,373 | 1 / 1,184 | 100% SPARK Gold (`Pure`) | 2,891 / 2,891 proved (`--no-subprojects`) |
 | [`postgres_connection_pooler/`](postgres_connection_pooler/) | `pg_pooler` (static lib) | `pg_wire` | 13 / 4,410 | 1 / 1,179 | 100% SPARK Gold (`Pure`) | 3,286 / 3,286 proved (`--no-subprojects`) |
 | [`postgres_data_access/`](postgres_data_access/) | `pg_data` (static lib) | `pg_wire`, `json_parser`, `json_binder` | 21 / 7,622 | 5 / 2,521 | 100% SPARK Gold | 4,921 / 4,921 lib; 6,843 / 6,843 verify (`--no-subprojects`) |
-| [`app_session_management/`](app_session_management/) | `app_session_management` (static lib) | `pg_wire`, `pg_data`, `http2` | 13 / 2,797 | 1 / 853 | 100% SPARK Gold | 2,548 / 2,548 proved (`--no-subprojects`) |
-| [`one_time_code/`](one_time_code/) | `one_time_code` (static lib) | `pg_wire`, `pg_data`, `app_session_management` | 11 / 1,923 | 1 / 785 | 100% SPARK Gold | 3,076 / 3,076 proved (`--no-subprojects`) |
-| [`rate_limiter/`](rate_limiter/) | `rate_limiter` (static lib) | `pg_wire`, `pg_data` | 11 / 2,396 | 3 / 1,135 | 100% SPARK Gold | 382 / 382 lib; 792 / 792 verify |
+| [`app_session_management/`](app_session_management/) | `app_session_management` (static lib) | `crypto`, `http2` | 11 / 2,176 | 1 / 507 | 100% SPARK Gold (`Pure`) | 547 / 547 proved |
+| [`app_session_management_pg/`](app_session_management_pg/) | `app_session_management_pg` (static lib) | `app_session_management`, `pg_data` | 3 / 634 | 1 / 377 | 100% SPARK Gold | 329 / 329 proved |
+| [`one_time_code/`](one_time_code/) | `one_time_code` (static lib) | `crypto` | 7 / 955 | 1 / 277 | 100% SPARK Gold (`Pure`) | 173 / 173 proved |
+| [`one_time_code_pg/`](one_time_code_pg/) | `one_time_code_pg` (static lib) | `one_time_code`, `pg_data` | 3 / 741 | 1 / 424 | 100% SPARK Gold | 382 / 382 proved |
+| [`rate_limiter/`](rate_limiter/) | `rate_limiter` (static lib) | — | 7 / 1,166 | 3 / 357 | 100% SPARK Gold (`Pure`) | 106 / 106 lib; 446 / 446 verify |
+| [`rate_limiter_pg/`](rate_limiter_pg/) | `rate_limiter_pg` (static lib) | `rate_limiter`, `pg_data` | 5 / 1,235 | 3 / 811 | 100% SPARK Gold | 293 / 293 lib; 374 / 374 verify |
 | [`tls_client/`](tls_client/) | `tls_client` (static lib) | — *(wraps `s2n-tls` & `AWS-LC`)* | 7 / 564 *(+ 2 C / 279)* | 1 / 304 | Core (`Root`, `Types`, `Session`) SPARK Gold; `Shim` `SPARK_Mode => Off` | 63 / 63 proved |
-| [`http2_webserver/`](http2_webserver/) | `http2_webserver` (static lib) | `http2`, `http2_router`, `pg_wire`, `pg_pooler`, `rate_limiter` | 19 / — | 5 / — | Core (`Root`, `Config`, `App`, `Bookends`, `Bookends.Lifecycle`) SPARK Gold; 5 I/O units `SPARK_Mode => Off` | 2,688 / 2,688 lib; 2,769 / 2,769 verify (`--no-subprojects`) |
+| [`http2_webserver/`](http2_webserver/) | `http2_webserver` (static lib) | `http2`, `http2_router`, `pg_wire`, `pg_pooler`, `rate_limiter` | 19 / 5,677 | 5 / 1,057 | Core (`Root`, `Config`, `App`, `Bookends`, `Bookends.Lifecycle`) SPARK Gold; 5 I/O units `SPARK_Mode => Off` | 2,688 / 2,688 lib; 2,769 / 2,769 verify (`--no-subprojects`) |
 
 > **Note on proof check counts:** Counts reflect each crate's recorded milestone run in `trajectory/` (some include upstream subprojects or generic verification instantiations, while others run with `--no-subprojects` against already-verified upstream crates). All runs use `--level=2 --mode=all --warnings=error` with 0 unproved checks.
 
@@ -229,23 +219,27 @@ Across the **13 Alire crates**, the codebase contains **188 Ada/SPARK source fil
    - **Packages:** `PG_Data`, `Types`, `Values`, `Protocol`, `Query`, `Schema`, `CRUD_SQL`, `Repository`, `JSONB`, `Join`, `Postgres`.
    - **Scope & Invariants:** Generic Sans-I/O data-access layer designed for transaction-mode pooling: unnamed Extended Query framing (`Parse`/`Bind`/`Execute`/`Sync`), strict `ReadyForQuery` transaction-status surfacing, binary and text column/parameter codecs with zero heap allocation, validated quoted SQL identifiers and `$1..$N` placeholders (no value interpolation), statically bounded pagination, custom parameterized queries (`PG_Data.Query`), read-only schema introspection (`PG_Data.Schema` — validate-only; never emits DDL), `JSONB` wire codec (`0x01` version prefix + RFC 8259 validation and typed `json_binder` integration), compile-time typed `INNER`/`LEFT` joins via zero-copy `Row_View` slicing (`PG_Data.Join` — zero lazy loading, zero reflection), and PostgreSQL-native helpers (`PG_Data.Postgres`: `ON CONFLICT` upserts with optional `RETURNING`, `FOR UPDATE SKIP LOCKED` / `NOWAIT` locking selects & atomic CTE claims, and generalized batched/scoped TTL cleanup `DELETE` queries). Generic instantiations are formally proved in `tests/src/spark_repo_verify.ads` and `tests/src/spark_orm_verify.ads`.
 
-9. **`app_session_management/` (`app_session_management` — Opaque Session Lifecycle & HTTP Cookies)**
-   - **Packages:** `App_Session_Management`, `Types`, `Tokens`, `Lifecycle`, `Cookies`, `Store`, `Flow`.
-   - **Scope & Invariants:** URL-safe opaque token derivation (unpadded RFC 4648 §5 Base64URL), SHA-256 token hashing (`PG_Wire.Crypto`), constant-time verification, and explicit secret zeroization; fixed absolute TTL + optional sliding idle renewal capped at the absolute ceiling + idempotent revocation + atomic rotation; strict RFC 6265 / 6265bis `Cookie` parsing and `Set-Cookie` formatting (rejecting duplicate cookies including cross-header duplicates in HTTP/2 `Field_List`, enforcing `__Host-`/`__Secure-` and `SameSite` invariants, guarding against header injection); checked Unix-seconds ↔ `TIMESTAMPTZ` conversion; static metadata for `public.app_sessions` with a concrete `PG_Session_Repository` instantiation of `PG_Data.Repository`.
+9. **`crypto/` (`crypto` — Pure Ada/SPARK Cryptographic Primitives)**
+   - **Packages:** `Crypto`, `Types`, `SHA256`, `MD5`, `Encoding`, `Constant_Time`.
+   - **Scope & Invariants:** Zero-dependency leaf crate providing FIPS 180-4 SHA-256 (one-shot & incremental), RFC 2104 HMAC-SHA-256 (single-, 2-, and 5-part), PBKDF2-HMAC-SHA-256, RFC 1321 MD5, lowercase hex encoding, strict RFC 4648 Base64, strict unpadded RFC 4648 §5 Base64URL, and constant-time equality. Reused by `pg_wire`, `app_session_management`, and `one_time_code`.
 
-10. **`one_time_code/` (`one_time_code` — OTP & Magic-Link Authentication)**
-    - **Packages:** `One_Time_Code`, `Types`, `Codes`, `Challenges`, `Store`, `Handoff`.
-    - **Scope & Invariants:** RFC 9562 UUIDv4 challenge IDs, unbiased 6-digit numeric OTP derivation via rejection sampling, magic-link token derivation via `App_Session_Management.Tokens`, SHA-256 hashing and constant-time comparison; challenge state machine enforcing expiry, failed-attempt lockout, single-use consumption, and zeroization; `public.otp_challenges` metadata with concrete `PG_OTP_Repository` and `PG_OTP_Single_Query` instantiations; and direct Sans-I/O `Handoff` into `App_Session_Management.Flow.Issue_Session`.
+10. **`app_session_management/` & `app_session_management_pg/` (Opaque Session Lifecycle, HTTP Cookies, & PG Adapter)**
+    - **Core (`app_session_management` -> `crypto`, `http2`):** `App_Session_Management`, `Types`, `Tokens`, `Lifecycle`, `Cookies`, `Flow`. Storage-agnostic URL-safe opaque token derivation (unpadded RFC 4648 §5 Base64URL), SHA-256 hashing (`Crypto.SHA256`), constant-time verification (`Crypto.Constant_Time`), explicit secret zeroization, fixed absolute TTL + optional sliding idle renewal capped at the absolute ceiling + idempotent revocation + atomic rotation, and strict RFC 6265 / 6265bis `Cookie` parsing and `Set-Cookie` formatting (rejecting duplicate cookies including cross-header duplicates in HTTP/2 `Field_List`, enforcing `__Host-`/`__Secure-` and `SameSite` invariants, guarding against header injection).
+    - **PostgreSQL Adapter (`app_session_management_pg` -> `app_session_management`, `pg_data`):** `App_Session_Management_PG`, `Store` — checked Unix-seconds ↔ `TIMESTAMPTZ` conversion, static metadata for `public.app_sessions`, expired/revoked cleanup query encoding, and concrete `PG_Session_Repository` instantiation of `PG_Data.Repository`.
 
-11. **`rate_limiter/` (`rate_limiter` — Pure Sans-I/O Bounded In-Memory & PostgreSQL-Backed Rate Limiter)**
-    - **Packages:** `Rate_Limiter`, `Types`, `Memory_Table`, `Limiter`, `Postgres_Store`, `Postgres_Backend`.
-    - **Scope & Invariants:** Zero-heap, caller-clocked fixed-window rate limiter keyed by opaque single or composite (`scope:subject`) keys with pure FNV-1a 64-bit hashing and ghost congruence lemma. Returns a flat `Rate_Decision` (`Outcome_Allowed` / `Outcome_Throttled` / `Outcome_Error`, `Limit`, `Used`, `Remaining`, `Reset_At_Seconds`, `Retry_After_Seconds`, `Evicted_Existing`). Ships two backends behind the generic `Limiter` facade: (1) generic in-memory `Memory_Table` with static slot capacity, deterministic `free -> expired -> LRU` eviction, no-duplicate-key / exact-count ghost invariants, and sequence rebasing; and (2) `Postgres_Store` + generic `Postgres_Backend` implementing cross-instance shared rate limiting via `PG_Data.Postgres` `ON CONFLICT` upserts and batched TTL cleanup over the pooler-safe unnamed Extended Query wire path. Generic instantiations (`Small_Table`, `Large_Table`, `Small_Limiter`, `Large_Limiter`, `PG_Backend`, `PG_Backend.Limiter`, `Window_Row_Upsert`) are formally proved in `tests/src/spark_rate_limiter_verify.ads`.
+11. **`one_time_code/` & `one_time_code_pg/` (Standalone OTP & Magic-Link Authentication + PG Adapter)**
+    - **Core (`one_time_code` -> `crypto`):** `One_Time_Code`, `Types`, `Codes`, `Challenges`. Completely decoupled from `app_session_management` and storage backends: RFC 9562 UUIDv4 challenge IDs, unbiased 6-digit numeric OTP derivation via rejection sampling, unpadded Base64URL magic-link token derivation via `Crypto.Encoding`, SHA-256 hashing and constant-time comparison, and challenge state machine enforcing expiry, failed-attempt lockout, single-use consumption, and zeroization.
+    - **PostgreSQL Adapter (`one_time_code_pg` -> `one_time_code`, `pg_data`):** `One_Time_Code_PG`, `Store` — self-contained `TIMESTAMPTZ` helpers, `public.otp_challenges` metadata, active/hash/cleanup query encoders, and concrete `PG_OTP_Repository` and `PG_OTP_Single_Query` instantiations.
 
-12. **`tls_client/` (`tls_client` — Isolated Client-Only TLS Wrapper over `s2n-tls` & `AWS-LC`)**
+12. **`rate_limiter/` & `rate_limiter_pg/` (Pure Leaf Rate Limiter + PG Adapter)**
+    - **Core (`rate_limiter` — 0 internal deps):** `Rate_Limiter`, `Types`, `Memory_Table`, `Limiter`. Zero-heap, caller-clocked fixed-window rate limiter keyed by opaque single or composite (`scope:subject`) keys with pure FNV-1a 64-bit hashing and ghost congruence lemma. Returns a flat `Rate_Decision` (`Outcome_Allowed` / `Outcome_Throttled` / `Outcome_Error`, `Limit`, `Used`, `Remaining`, `Reset_At_Seconds`, `Retry_After_Seconds`, `Evicted_Existing`). Ships generic in-memory `Memory_Table` (static slot capacity, deterministic `free -> expired -> LRU` eviction, no-duplicate-key / exact-count ghost invariants, sequence rebasing) and the backend-agnostic `Limiter` facade. Generic instantiations (`Small_Table`, `Large_Table`, `Small_Limiter`, `Large_Limiter`) are formally proved in `tests/src/spark_rate_limiter_verify.ads`.
+    - **PostgreSQL Adapter (`rate_limiter_pg` -> `rate_limiter`, `pg_data`):** `Rate_Limiter_PG`, `Store`, `Backend` — cross-instance shared rate limiting via `PG_Data.Postgres` `ON CONFLICT` upserts and batched TTL cleanup over the pooler-safe unnamed Extended Query wire path. Generic instantiations (`PG_Backend`, `PG_Backend.Limiter`, `Window_Row_Upsert`) are formally proved in `tests/src/spark_rate_limiter_pg_verify.ads`.
+
+13. **`tls_client/` (`tls_client` — Isolated Client-Only TLS Wrapper over `s2n-tls` & `AWS-LC`)**
     - **Packages:** `TLS_Client`, `Types`, `Shim` (`SPARK_Mode => Off`), `Session`, plus minimal C11 shim (`c_shim/ada4m_tls.c`/`.h`) linking static `s2n-tls v1.7.17` (`libs2n.a`) and `AWS-LC v5.19.0` (`libcrypto.a`).
     - **Scope & Invariants:** Kept outside the 11 pure Sans-I/O core crates so none of them require CMake or C crypto libraries. `TLS_Client.Session` is formally proved in SPARK Gold to enforce handle-leak freedom (`State = State_Closed <=> not Is_Open`), strict handshake-before-I/O ordering, buffer bounds, and validated SNI/CA inputs. Verified with 39/39 runtime tests including loopback TLS handshake, encrypted `Write`, decrypted `Read`, and `Close`.
 
-13. **`http2_webserver/` (`http2_webserver` — Linkable Serverless Linux Outer Runtime Library)**
+14. **`http2_webserver/` (`http2_webserver` — Linkable Serverless Linux Outer Runtime Library)**
     - **SPARK Gold Core Packages:** `HTTP2_Webserver`, `Config` (bounded static defaults, port/integer/`Parse_Boolean` parsers, rate-limit settings, Unix socket path builder), `App` (probe-only `Build_Probe_Route_Table`, `Compute_Readiness`, `Client_Rate_Table` & `Client_Rate_Limiter` instantiations, leftmost trimmed `X-Forwarded-For` / `x-request-id` / `x-cloud-trace-context` extraction, `/healthz` & `/readyz` exemption, `429` + `retry-after` and generic service-error JSON response builders), `Bookends`, and generic `Bookends.Lifecycle` (proving `On_Request_Enter -> Pipeline -> On_Response_Emit` ordering and short-circuiting). Concrete generic compositions (`Bookends.Lifecycle` + `HTTP2_Router.Pipeline.Runner` + `App_Auth.Principal.Session_Provider`) are formally proved in `tests/src/spark_webserver_verify.ads`.
     - **Isolated `SPARK_Mode => Off` Boundary Packages:** `POSIX` (Linux `poll(2)`, `signalfd(2)`, non-blocking TCP & `AF_UNIX`, peer IPv4 capture, `clock_gettime`, unbuffered `stdout` writer, `/dev/urandom`), `Logger` (zero-heap single-line Cloud Logging JSON access & event logger with RFC 3339 UTC timestamps and RFC 8259/UTF-8 escaping), `Env`, `PG_Driver` (drives `PG_Pooler.Pool`, `PG_Wire.Session`, and `PG_Wire.Auth` for trust/cleartext/MD5/SCRAM-SHA-256 with opaque `Query_Tag` routing, reconnect backoff, and structured retry/auth/disconnect/pool logs without secrets), `Server` (single-threaded non-blocking event loop accepting application-supplied `Runtime_Config`, `Route_Table`, `App_Handlers` (`On_Request` + `On_DB_Reply`), and `Outer_Bookends`, per-request rate limiting, single-line access logging, and RFC 9113 two-phase `GOAWAY` `SIGTERM` drain).
     - **Static Runtime Limits (`HTTP2_Webserver.Config`):** `Max_HTTP_Connections = 32`, `Max_PG_Servers = 8`, `Max_PG_Clients = 32`, `Max_DB_Query_Bytes = 2_048`, `Max_DB_Resp_Bytes = 16_384`, `Max_Unix_Socket_Path = 107`, `Max_Timeout_Ms = 600_000`, `Max_Rate_Limit_Entries = 256`, `Max_Rate_Limit_Requests = 1_000_000`, `Max_Rate_Limit_Window_S = 86_400`.
@@ -256,7 +250,7 @@ Across the **13 Alire crates**, the codebase contains **188 Ada/SPARK source fil
 #### Top-Level Support Files & Directories
 
 - [`meta_e2e_testing/`](meta_e2e_testing/): Reproducible Compose-based integration suite (`compose.yaml`, `Containerfile`, `test_pg19_e2e.py`, and minimal `e2e_app/` runner linking `http2_webserver`) testing against a live `postgres:19` container over both TCP and Cloud SQL-style `AF_UNIX` sockets with `SCRAM-SHA-256`, readiness lifecycle (`503 -> 200`), `PG_POOL_SIZE=1` concurrency/multiplexing contention, and clean two-phase `GOAWAY` `SIGTERM` graceful drain.
-- [`trajectory/`](trajectory/): Append-only hill-climbing logs for all 13 crates plus the E2E suite (`app_auth.md`, `app_session_management.md`, `http2.md`, `http2_router.md`, `http2_webserver.md`, `json_binder.md`, `json_parser.md`, `meta_e2e_testing.md`, `one_time_code.md`, `pg_data.md`, `pg_pooler.md`, `pg_wire.md`, `rate_limiter.md`, `tls_client.md`), recording compiler/prover/test failures, counterexamples, diagnoses, fixes, and final verification summaries.
+- [`trajectory/`](trajectory/): Append-only hill-climbing logs for all 17 crates plus the E2E suite (`app_auth.md`, `app_session_management.md`, `app_session_management_pg.md`, `crypto.md`, `http2.md`, `http2_router.md`, `http2_webserver.md`, `json_binder.md`, `json_parser.md`, `meta_e2e_testing.md`, `one_time_code.md`, `one_time_code_pg.md`, `pg_data.md`, `pg_pooler.md`, `pg_wire.md`, `rate_limiter.md`, `rate_limiter_pg.md`, `tls_client.md`), recording compiler/prover/test failures, counterexamples, diagnoses, fixes, and final verification summaries.
 - [`third_party/`](third_party/): Git submodules (`s2n-tls` `v1.7.17` and `aws-lc` `v5.19.0`) used exclusively by the isolated `tls_client` crate.
 - [`AGENTS.md`](AGENTS.md): Repository engineering protocol defining the hill-climbing loop, deterministic gates, non-negotiable anti-cheating rules, and trajectory log schema.
 - [`Containerfile`](Containerfile): Reproducible Linux development/verification image based on **Ubuntu 24.04 LTS** (provides GLIBC 2.39, required by GNATprove 16.2.0's bundled Z3 prover requiring GLIBC 2.38+, alongside Alt-Ergo and CVC5), installing **Alire 2.1.0**, native FSF GNAT (Ada 2022), GPRbuild, `gnatprove ^16.2.0`, and the global `alr gnatprove` alias (`exec -P1 gnatprove`).

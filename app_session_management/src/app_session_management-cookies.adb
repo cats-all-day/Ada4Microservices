@@ -9,12 +9,12 @@ is
 
    Expired_Date : constant String := "Thu, 01 Jan 1970 00:00:00 GMT";
 
-   function Is_OWS (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_OWS (B : Crypto.Types.Octet) return Boolean is
      (B = Character'Pos (' ') or else B = Character'Pos (ASCII.HT));
 
    function Name_Matches_Slice
      (Target : Bounded_Cookie_Name;
-      Buf    : PG_Wire.Types.Octet_Array;
+      Buf    : Crypto.Types.Octet_Array;
       First  : Natural;
       Length : Natural) return Boolean
      with Pre => First >= Buf'First
@@ -24,7 +24,7 @@ is
 
    function Name_Matches_Slice
      (Target : Bounded_Cookie_Name;
-      Buf    : PG_Wire.Types.Octet_Array;
+      Buf    : Crypto.Types.Octet_Array;
       First  : Natural;
       Length : Natural) return Boolean
    is
@@ -71,7 +71,7 @@ is
                   and then
                     (for all I in Text'Range =>
                        Is_Printable_ASCII_No_CTL
-                         (PG_Wire.Types.Octet (Character'Pos (Text (I))))),
+                         (Crypto.Types.Octet (Character'Pos (Text (I))))),
           Post => Is_Header_Safe_Bytes (Header)
                   and then
                     (if OK then
@@ -92,7 +92,7 @@ is
 
       for K in 0 .. Text'Length - 1 loop
          Header.Data (Header.Length + 1 + K) :=
-           PG_Wire.Types.Octet (Character'Pos (Text (Text'First + K)));
+           Crypto.Types.Octet (Character'Pos (Text (Text'First + K)));
          pragma Loop_Invariant
            (for all I in 1 .. Header.Length + 1 + K =>
               Is_Printable_ASCII_No_CTL (Header.Data (I)));
@@ -103,7 +103,7 @@ is
 
    procedure Append_Octets
      (Header : in out Bounded_Set_Cookie;
-      Data   : PG_Wire.Types.Octet_Array;
+      Data   : Crypto.Types.Octet_Array;
       OK     : out Boolean)
      with Pre  => Is_Header_Safe_Bytes (Header)
                   and then
@@ -118,7 +118,7 @@ is
 
    procedure Append_Octets
      (Header : in out Bounded_Set_Cookie;
-      Data   : PG_Wire.Types.Octet_Array;
+      Data   : Crypto.Types.Octet_Array;
       OK     : out Boolean)
    is
    begin
@@ -152,11 +152,11 @@ is
       Value  : Duration_Seconds;
       OK     : out Boolean)
    is
-      Buf   : PG_Wire.Types.Octet_Array (1 .. 20) := [others => 0];
+      Buf   : Crypto.Types.Octet_Array (1 .. 20) := [others => 0];
       Len   : Natural range 0 .. 20 := 0;
       Cur   : Duration_Seconds := Value;
       Digit : Duration_Seconds;
-      Out_B : PG_Wire.Types.Octet_Array (1 .. 20) := [others => 0];
+      Out_B : Crypto.Types.Octet_Array (1 .. 20) := [others => 0];
    begin
       if Value = 0 then
          Out_B (1) := Character'Pos ('0');
@@ -174,7 +174,7 @@ is
          Digit := Cur mod 10;
          Cur   := Cur / 10;
          Len   := Len + 1;
-         Buf (Len) := PG_Wire.Types.Octet (Character'Pos ('0') + Digit);
+         Buf (Len) := Crypto.Types.Octet (Character'Pos ('0') + Digit);
       end loop;
 
       pragma Assert (Len >= 1);
@@ -258,7 +258,7 @@ is
    end Append_Common_Attributes;
 
    procedure Parse_Cookie_Header
-     (Header_Value : PG_Wire.Types.Octet_Array;
+     (Header_Value : Crypto.Types.Octet_Array;
       Target_Name  : Bounded_Cookie_Name;
       Token        : out Bounded_Token;
       Status       : out Session_Status)
@@ -295,7 +295,7 @@ is
       --  Reject any CTL, CR, LF, NUL, or non-ASCII byte upfront.
       for I in Header_Value'Range loop
          declare
-            B : constant PG_Wire.Types.Octet := Header_Value (I);
+            B : constant Crypto.Types.Octet := Header_Value (I);
          begin
             if not Is_Printable_ASCII_No_CTL (B)
               and then B /= Character'Pos (ASCII.HT)
@@ -510,13 +510,13 @@ is
             declare
                V_Len  : constant HTTP2.HPACK.Field_Value_Length :=
                  Fields.Items (I).Value_Len;
-               PG_Val : PG_Wire.Types.Octet_Array (1 .. V_Len) :=
+               PG_Val : Crypto.Types.Octet_Array (1 .. V_Len) :=
                  [others => 0];
                Cur_T  : Bounded_Token;
                Cur_S  : Session_Status;
             begin
                if V_Len > 0 then
-                  Copy_HTTP2_To_PG
+                  Copy_HTTP2_To_Crypto
                     (Fields.Items (I).Value (1 .. V_Len), PG_Val, V_Len);
                end if;
 
@@ -660,7 +660,7 @@ is
       for I in Name_Str'Range loop
          H2_Name (I) := HTTP2.Types.Octet (Character'Pos (Name_Str (I)));
       end loop;
-      Copy_PG_To_HTTP2 (Header.Data (1 .. Header.Length), H2_Val,
+      Copy_Crypto_To_HTTP2 (Header.Data (1 .. Header.Length), H2_Val,
                         Header.Length);
       Fields.Count := Fields.Count + 1;
       Fields.Items (Fields.Count) :=

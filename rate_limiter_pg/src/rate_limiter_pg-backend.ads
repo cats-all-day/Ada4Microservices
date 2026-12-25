@@ -9,7 +9,7 @@ with PG_Data.Types;
 with PG_Data.Postgres;
 with Rate_Limiter.Types;          use Rate_Limiter.Types;
 with Rate_Limiter.Limiter;
-with Rate_Limiter.Postgres_Store; use Rate_Limiter.Postgres_Store;
+with Rate_Limiter_PG.Store; use Rate_Limiter_PG.Store;
 
 generic
    type Transport_State is limited private;
@@ -23,10 +23,10 @@ generic
       OK        : out Boolean);
    Wire_Buffer_Size : Positive := 2048;
    Upsert_Config    : PG_Data.Postgres.Upsert_Spec :=
-     Rate_Limiter.Postgres_Store.Window_Upsert_Spec;
+     Rate_Limiter_PG.Store.Window_Upsert_Spec;
    TTL_Config       : PG_Data.Postgres.TTL_Cleanup_Spec :=
-     Rate_Limiter.Postgres_Store.Window_TTL_Spec;
-package Rate_Limiter.Postgres_Backend
+     Rate_Limiter_PG.Store.Window_TTL_Spec;
+package Rate_Limiter_PG.Backend
   with SPARK_Mode => On
 is
    use type Interfaces.Integer_64;
@@ -82,4 +82,4 @@ is
       State_Valid   => State_Valid,
       Execute_Check => Check_And_Record);
 
-end Rate_Limiter.Postgres_Backend;
+end Rate_Limiter_PG.Backend;

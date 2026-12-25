@@ -1,8 +1,8 @@
---  Implementation of App_Session_Management.Store.
+--  Implementation of App_Session_Management_PG.Store.
 
 with PG_Data.Query;
 
-package body App_Session_Management.Store
+package body App_Session_Management_PG.Store
   with SPARK_Mode => On
 is
 
@@ -410,4 +410,4 @@ is
       end case;
    end Map_PG_Outcome;
 
-end App_Session_Management.Store;
+end App_Session_Management_PG.Store;

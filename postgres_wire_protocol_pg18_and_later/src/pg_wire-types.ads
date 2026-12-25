@@ -2,6 +2,7 @@
 --  protocol versions, message tags, OIDs, format codes, and status types.
 
 with Interfaces;
+with Crypto.Types;
 
 package PG_Wire.Types
   with Pure, SPARK_Mode => On
@@ -12,10 +13,10 @@ is
    use type Interfaces.Integer_16;
 
    --  Network-byte-order integer primitives.
-   subtype Octet is Interfaces.Unsigned_8;
-   subtype UInt16 is Interfaces.Unsigned_16;
-   subtype UInt32 is Interfaces.Unsigned_32;
-   subtype UInt64 is Interfaces.Unsigned_64;
+   subtype Octet is Crypto.Types.Octet;
+   subtype UInt16 is Crypto.Types.UInt16;
+   subtype UInt32 is Crypto.Types.UInt32;
+   subtype UInt64 is Crypto.Types.UInt64;
 
    subtype Int8 is Interfaces.Integer_8;
    subtype Int16 is Interfaces.Integer_16;
@@ -24,13 +25,28 @@ is
 
    --  Bounded index space covering wire messages up to 16 MiB while ensuring
    --  overflow-free index arithmetic in SPARK proofs.
-   Max_Buffer_Length : constant := 2**24;
+   Max_Buffer_Length : constant := Crypto.Types.Max_Buffer_Length;
 
-   subtype Byte_Count is Natural range 0 .. Max_Buffer_Length;
-   subtype Byte_Index is Positive range 1 .. Max_Buffer_Length;
-   subtype Cursor_Index is Positive range 1 .. Max_Buffer_Length + 1;
+   subtype Byte_Count is Crypto.Types.Byte_Count;
+   subtype Byte_Index is Crypto.Types.Byte_Index;
+   subtype Cursor_Index is Crypto.Types.Cursor_Index;
 
-   type Octet_Array is array (Byte_Index range <>) of Octet;
+   subtype Octet_Array is Crypto.Types.Octet_Array;
+
+   function "=" (Left, Right : Octet_Array) return Boolean
+     renames Crypto.Types."=";
+
+   function "&" (Left, Right : Octet_Array) return Octet_Array
+     renames Crypto.Types."&";
+
+   function "&" (Left : Octet_Array; Right : Octet) return Octet_Array
+     renames Crypto.Types."&";
+
+   function "&" (Left : Octet; Right : Octet_Array) return Octet_Array
+     renames Crypto.Types."&";
+
+   function "&" (Left, Right : Octet) return Octet_Array
+     renames Crypto.Types."&";
 
    --  Zero-copy byte span referencing a slice inside a message buffer.
    type Byte_Span is record

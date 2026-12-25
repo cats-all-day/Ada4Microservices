@@ -1,13 +1,9 @@
---  Implementation of One_Time_Code.Store.
+--  Implementation of One_Time_Code_PG.Store.
 
-with Interfaces;
-with App_Session_Management.Store;
-
-package body One_Time_Code.Store
+package body One_Time_Code_PG.Store
   with SPARK_Mode => On
 is
    use type Interfaces.Integer_32;
-   use type App_Session_Management.Types.Session_Status;
 
    Select_Columns_SQL : constant String :=
      "SELECT ""id"", ""subject"", ""kind"", ""code_hash"", ""created_at"", " &
@@ -20,6 +16,44 @@ is
       Status : out PG_Data.Types.Data_Status)
      with Pre  => PG_Data.Values.Is_Valid_Params (Params),
           Post => PG_Data.Values.Is_Valid_Params (Params);
+
+   procedure Unix_Seconds_To_PG_Micros
+     (Seconds : Timestamp_Seconds;
+      Micros  : out Interfaces.Integer_64;
+      Status  : out OTP_Status)
+   is
+   begin
+      if Seconds > Max_PG_Unix_Seconds then
+         Micros := 0;
+         Status := Status_Timestamp_Overflow;
+      else
+         Micros := (Seconds - PG_Epoch_Offset_Seconds) * Micros_Per_Second;
+         Status := Status_OK;
+      end if;
+   end Unix_Seconds_To_PG_Micros;
+
+   procedure PG_Micros_To_Unix_Seconds
+     (Micros  : Interfaces.Integer_64;
+      Seconds : out Timestamp_Seconds;
+      Status  : out OTP_Status)
+   is
+      Since_Unix_Micros : Interfaces.Integer_64;
+   begin
+      Seconds := 0;
+      Status  := Status_Timestamp_Overflow;
+
+      if Micros < Min_PG_Micros or else Micros > Max_PG_Micros then
+         return;
+      end if;
+
+      Since_Unix_Micros := Micros + PG_Epoch_Offset_Micros;
+      if Since_Unix_Micros mod Micros_Per_Second /= 0 then
+         return;
+      end if;
+
+      Seconds := Since_Unix_Micros / Micros_Per_Second;
+      Status  := Status_OK;
+   end PG_Micros_To_Unix_Seconds;
 
    function Make_Challenge_Table_Metadata
      (Schema_Name : PG_Data.Types.Bounded_Ident;
@@ -50,23 +84,23 @@ is
       Created_Us  : Interfaces.Integer_64;
       Expires_Us  : Interfaces.Integer_64;
       Consumed_Us : Interfaces.Integer_64;
-      T_Stat      : App_Session_Management.Types.Session_Status;
+      T_Stat      : OTP_Status;
    begin
       if not Challenge_Invariant (Entity) then
          Status := PG_Data.Types.Data_Invalid_Metadata;
          return;
       end if;
 
-      App_Session_Management.Store.Unix_Seconds_To_PG_Micros
+      Unix_Seconds_To_PG_Micros
         (Entity.Created_At, Created_Us, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
 
-      App_Session_Management.Store.Unix_Seconds_To_PG_Micros
+      Unix_Seconds_To_PG_Micros
         (Entity.Expires_At, Expires_Us, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
@@ -116,9 +150,9 @@ is
       end if;
 
       if Entity.Consumed then
-         App_Session_Management.Store.Unix_Seconds_To_PG_Micros
+         Unix_Seconds_To_PG_Micros
            (Entity.Consumed_At, Consumed_Us, T_Stat);
-         if T_Stat /= App_Session_Management.Types.Status_OK then
+         if T_Stat /= Status_OK then
             Status := PG_Data.Types.Data_Type_Decode_Error;
             return;
          end if;
@@ -159,7 +193,7 @@ is
    is
       Tmp        : Challenge_Record := Empty_Challenge;
       Subj_Buf   : PG_Wire.Types.Octet_Array
-        (1 .. App_Session_Management.Types.Max_Subject_Length);
+        (1 .. Max_Subject_Length);
       Subj_Len   : Natural;
       Kind_Raw   : Interfaces.Integer_16;
       Kind_OK    : Boolean;
@@ -168,7 +202,7 @@ is
       Attempt_I  : Interfaces.Integer_32;
       Max_Att_I  : Interfaces.Integer_32;
       Is_Null    : Boolean;
-      T_Stat     : App_Session_Management.Types.Session_Status;
+      T_Stat     : OTP_Status;
    begin
       Entity := Empty_Challenge;
 
@@ -234,9 +268,9 @@ is
          Status := PG_Data.Types.Data_Unexpected_Null;
          return;
       end if;
-      App_Session_Management.Store.PG_Micros_To_Unix_Seconds
+      PG_Micros_To_Unix_Seconds
         (Ts_Us, Tmp.Created_At, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
@@ -250,9 +284,9 @@ is
          Status := PG_Data.Types.Data_Unexpected_Null;
          return;
       end if;
-      App_Session_Management.Store.PG_Micros_To_Unix_Seconds
+      PG_Micros_To_Unix_Seconds
         (Ts_Us, Tmp.Expires_At, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
@@ -312,9 +346,9 @@ is
             Status := PG_Data.Types.Data_Type_Decode_Error;
             return;
          end if;
-         App_Session_Management.Store.PG_Micros_To_Unix_Seconds
+         PG_Micros_To_Unix_Seconds
            (Ts_Us, Tmp.Consumed_At, T_Stat);
-         if T_Stat /= App_Session_Management.Types.Status_OK then
+         if T_Stat /= Status_OK then
             Status := PG_Data.Types.Data_Type_Decode_Error;
             return;
          end if;
@@ -350,12 +384,12 @@ is
         "ORDER BY ""created_at"" DESC LIMIT 1";
       Params : PG_Data.Values.Param_List;
       Now_Us : Interfaces.Integer_64;
-      T_Stat : App_Session_Management.Types.Session_Status;
+      T_Stat : OTP_Status;
    begin
       Last := 0;
-      App_Session_Management.Store.Unix_Seconds_To_PG_Micros
+      Unix_Seconds_To_PG_Micros
         (Now, Now_Us, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
@@ -416,12 +450,12 @@ is
         "WHERE ""expires_at"" <= $1 OR ""consumed"" = TRUE";
       Params : PG_Data.Values.Param_List;
       Now_Us : Interfaces.Integer_64;
-      T_Stat : App_Session_Management.Types.Session_Status;
+      T_Stat : OTP_Status;
    begin
       Last := 0;
-      App_Session_Management.Store.Unix_Seconds_To_PG_Micros
+      Unix_Seconds_To_PG_Micros
         (Now, Now_Us, T_Stat);
-      if T_Stat /= App_Session_Management.Types.Status_OK then
+      if T_Stat /= Status_OK then
          Status := PG_Data.Types.Data_Type_Decode_Error;
          return;
       end if;
@@ -460,4 +494,4 @@ is
       end case;
    end Map_PG_Outcome;
 
-end One_Time_Code.Store;
+end One_Time_Code_PG.Store;

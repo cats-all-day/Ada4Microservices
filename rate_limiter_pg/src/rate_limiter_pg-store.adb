@@ -1,6 +1,6 @@
---  Implementation of Rate_Limiter.Postgres_Store.
+--  Implementation of Rate_Limiter_PG.Store.
 
-package body Rate_Limiter.Postgres_Store
+package body Rate_Limiter_PG.Store
   with SPARK_Mode => On
 is
    use PG_Data.CRUD_SQL;
@@ -684,4 +684,4 @@ is
          Consumed => Consumed);
    end Decode_TTL_Cleanup_Response;
 
-end Rate_Limiter.Postgres_Store;
+end Rate_Limiter_PG.Store;

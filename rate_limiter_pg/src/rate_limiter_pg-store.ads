@@ -12,7 +12,7 @@ with PG_Data.Query;
 with PG_Data.Postgres;
 with Rate_Limiter.Types; use Rate_Limiter.Types;
 
-package Rate_Limiter.Postgres_Store
+package Rate_Limiter_PG.Store
   with SPARK_Mode => On
 is
    use type Interfaces.Unsigned_8;
@@ -425,4 +425,4 @@ is
          Result.Has_Ready
        and then Consumed <= Buffer'Length;
 
-end Rate_Limiter.Postgres_Store;
+end Rate_Limiter_PG.Store;

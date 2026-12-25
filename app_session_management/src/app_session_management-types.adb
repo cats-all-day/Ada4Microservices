@@ -26,11 +26,11 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Token;
@@ -41,11 +41,11 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Subject;
@@ -56,11 +56,11 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Metadata;
@@ -71,11 +71,11 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Cookie_Name;
@@ -86,11 +86,11 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Cookie_Path;
@@ -101,17 +101,17 @@ is
       Res.Length := S'Length;
       for I in 1 .. S'Length loop
          Res.Data (I) :=
-           PG_Wire.Types.Octet (Character'Pos (S (S'First + (I - 1))));
+           Crypto.Types.Octet (Character'Pos (S (S'First + (I - 1))));
          pragma Loop_Invariant
            (for all K in 1 .. I =>
               Res.Data (K) =
-                PG_Wire.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
+                Crypto.Types.Octet (Character'Pos (S (S'First + (K - 1)))));
       end loop;
       return Res;
    end Make_Cookie_Domain;
 
-   procedure Copy_PG_To_HTTP2
-     (Src : PG_Wire.Types.Octet_Array;
+   procedure Copy_Crypto_To_HTTP2
+     (Src : Crypto.Types.Octet_Array;
       Dst : out HTTP2.Types.Octet_Array;
       Len : Natural)
    is
@@ -123,11 +123,11 @@ is
            (for all K in 0 .. I =>
               Dst (Dst'First + K) = Src (Src'First + K));
       end loop;
-   end Copy_PG_To_HTTP2;
+   end Copy_Crypto_To_HTTP2;
 
-   procedure Copy_HTTP2_To_PG
+   procedure Copy_HTTP2_To_Crypto
      (Src : HTTP2.Types.Octet_Array;
-      Dst : out PG_Wire.Types.Octet_Array;
+      Dst : out Crypto.Types.Octet_Array;
       Len : Natural)
    is
    begin
@@ -138,6 +138,6 @@ is
            (for all K in 0 .. I =>
               Dst (Dst'First + K) = Src (Src'First + K));
       end loop;
-   end Copy_HTTP2_To_PG;
+   end Copy_HTTP2_To_Crypto;
 
 end App_Session_Management.Types;

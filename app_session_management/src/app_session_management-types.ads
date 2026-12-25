@@ -3,8 +3,7 @@
 --  App_Session_Management.
 
 with Interfaces;
-with PG_Wire.Types;
-with PG_Wire.Crypto;
+with Crypto.Types;
 with HTTP2.Types;
 
 package App_Session_Management.Types
@@ -72,23 +71,23 @@ is
 
    --  Printable ASCII check excluding CTLs and DEL.
    function Is_Printable_ASCII_No_CTL
-     (B : PG_Wire.Types.Octet) return Boolean
+     (B : Crypto.Types.Octet) return Boolean
    is (B >= 16#20# and then B <= 16#7E#);
 
    function Is_Visible_ASCII_No_Space
-     (B : PG_Wire.Types.Octet) return Boolean
+     (B : Crypto.Types.Octet) return Boolean
    is (B >= 16#21# and then B <= 16#7E#);
 
    --  Opaque token hash (raw SHA-256 digest; never stores raw token).
-   subtype Token_Hash is PG_Wire.Crypto.SHA256_Digest;
+   subtype Token_Hash is Crypto.Types.SHA256_Digest;
    Zero_Hash : constant Token_Hash := [others => 0];
    subtype Token_Hash_Hex is
-     PG_Wire.Types.Octet_Array (1 .. Hash_Hex_Length);
+     Crypto.Types.Octet_Array (1 .. Hash_Hex_Length);
 
    --  Bounded opaque token buffer.
    subtype Token_Length_Type is Natural range 0 .. Max_Token_Length;
    subtype Token_Index_Type is Positive range 1 .. Max_Token_Length;
-   subtype Token_Buffer is PG_Wire.Types.Octet_Array (Token_Index_Type);
+   subtype Token_Buffer is Crypto.Types.Octet_Array (Token_Index_Type);
 
    type Bounded_Token is record
       Data   : Token_Buffer      := [others => 0];
@@ -104,13 +103,13 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Token'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded subject/user identifier.
    subtype Subject_Length_Type is Natural range 0 .. Max_Subject_Length;
    subtype Subject_Index_Type is Positive range 1 .. Max_Subject_Length;
-   subtype Subject_Buffer is PG_Wire.Types.Octet_Array (Subject_Index_Type);
+   subtype Subject_Buffer is Crypto.Types.Octet_Array (Subject_Index_Type);
 
    type Bounded_Subject is record
       Data   : Subject_Buffer      := [others => 0];
@@ -132,13 +131,13 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Subject'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded optional session metadata.
    subtype Metadata_Length_Type is Natural range 0 .. Max_Metadata_Length;
    subtype Metadata_Index_Type is Positive range 1 .. Max_Metadata_Length;
-   subtype Metadata_Buffer is PG_Wire.Types.Octet_Array (Metadata_Index_Type);
+   subtype Metadata_Buffer is Crypto.Types.Octet_Array (Metadata_Index_Type);
 
    type Bounded_Metadata is record
       Data   : Metadata_Buffer      := [others => 0];
@@ -165,7 +164,7 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Metadata'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded cookie name.
@@ -174,7 +173,7 @@ is
    subtype Cookie_Name_Index_Type is
      Positive range 1 .. Max_Cookie_Name_Length;
    subtype Cookie_Name_Buffer is
-     PG_Wire.Types.Octet_Array (Cookie_Name_Index_Type);
+     Crypto.Types.Octet_Array (Cookie_Name_Index_Type);
 
    type Bounded_Cookie_Name is record
       Data   : Cookie_Name_Buffer      := [others => 0];
@@ -190,7 +189,7 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Cookie_Name'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded cookie Path attribute.
@@ -199,7 +198,7 @@ is
    subtype Cookie_Path_Index_Type is
      Positive range 1 .. Max_Cookie_Path_Length;
    subtype Cookie_Path_Buffer is
-     PG_Wire.Types.Octet_Array (Cookie_Path_Index_Type);
+     Crypto.Types.Octet_Array (Cookie_Path_Index_Type);
 
    type Bounded_Cookie_Path is record
       Data   : Cookie_Path_Buffer      := [others => 0];
@@ -215,7 +214,7 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Cookie_Path'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded cookie Domain attribute.
@@ -224,7 +223,7 @@ is
    subtype Cookie_Domain_Index_Type is
      Positive range 1 .. Max_Cookie_Domain_Length;
    subtype Cookie_Domain_Buffer is
-     PG_Wire.Types.Octet_Array (Cookie_Domain_Index_Type);
+     Crypto.Types.Octet_Array (Cookie_Domain_Index_Type);
 
    type Bounded_Cookie_Domain is record
       Data   : Cookie_Domain_Buffer      := [others => 0];
@@ -240,7 +239,7 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Cookie_Domain'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    --  Bounded formatted Set-Cookie header value.
@@ -249,7 +248,7 @@ is
    subtype Set_Cookie_Index_Type is
      Positive range 1 .. Max_Set_Cookie_Length;
    subtype Set_Cookie_Buffer is
-     PG_Wire.Types.Octet_Array (Set_Cookie_Index_Type);
+     Crypto.Types.Octet_Array (Set_Cookie_Index_Type);
 
    type Bounded_Set_Cookie is record
       Data   : Set_Cookie_Buffer      := [others => 0];
@@ -259,9 +258,9 @@ is
    Empty_Set_Cookie : constant Bounded_Set_Cookie :=
      (Data => [others => 0], Length => 0);
 
-   --  Zero-allocation octet-array bridges between pg_wire and http2.
-   procedure Copy_PG_To_HTTP2
-     (Src : PG_Wire.Types.Octet_Array;
+   --  Zero-allocation octet-array bridges between crypto and http2.
+   procedure Copy_Crypto_To_HTTP2
+     (Src : Crypto.Types.Octet_Array;
       Dst : out HTTP2.Types.Octet_Array;
       Len : Natural)
      with Pre  => Len <= Src'Length and then Len <= Dst'Length,
@@ -269,9 +268,9 @@ is
             (for all I in 0 .. Len - 1 =>
                Dst (Dst'First + I) = Src (Src'First + I));
 
-   procedure Copy_HTTP2_To_PG
+   procedure Copy_HTTP2_To_Crypto
      (Src : HTTP2.Types.Octet_Array;
-      Dst : out PG_Wire.Types.Octet_Array;
+      Dst : out Crypto.Types.Octet_Array;
       Len : Natural)
      with Pre  => Len <= Src'Length and then Len <= Dst'Length,
           Post =>

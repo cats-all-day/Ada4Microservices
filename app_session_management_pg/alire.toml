@@ -1,0 +1,31 @@
+name = "app_session_management_pg"
+description = "Pure SPARK Gold Sans-I/O PostgreSQL adapter for app_session_management"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["session", "postgresql", "sans-io", "spark", "verification"]
+
+project-files = ["app_session_management_pg.gpr"]
+
+[[depends-on]]
+app_session_management = "*"
+pg_data = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+app_session_management = { path = "../app_session_management" }
+pg_data = { path = "../postgres_data_access" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/app_session_management_pg_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_app_session_management_pg"]

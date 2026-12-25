@@ -35,7 +35,7 @@ is
       Challenge  := Empty_Challenge;
       Raw_Secret := Empty_Secret;
 
-      if not App_Session_Management.Types.Is_Valid_Subject (Subject) then
+      if not Is_Valid_Subject (Subject) then
          Status := Status_Invalid_Subject;
          return;
       end if;

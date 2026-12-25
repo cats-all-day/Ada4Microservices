@@ -11,15 +11,11 @@ tags = ["otp", "auth", "sans-io", "spark", "verification"]
 project-files = ["one_time_code.gpr"]
 
 [[depends-on]]
-pg_wire = "*"
-pg_data = "*"
-app_session_management = "*"
+crypto = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
-pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
-pg_data = { path = "../postgres_data_access" }
-app_session_management = { path = "../app_session_management" }
+crypto = { path = "../crypto" }
 
 [[actions]]
 type = "test"

@@ -1,0 +1,31 @@
+name = "one_time_code_pg"
+description = "Pure SPARK Gold Sans-I/O PostgreSQL adapter for one_time_code"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["otp", "postgresql", "sans-io", "spark", "verification"]
+
+project-files = ["one_time_code_pg.gpr"]
+
+[[depends-on]]
+one_time_code = "*"
+pg_data = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+one_time_code = { path = "../one_time_code" }
+pg_data = { path = "../postgres_data_access" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/one_time_code_pg_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_one_time_code_pg"]

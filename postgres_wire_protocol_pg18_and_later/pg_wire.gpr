@@ -1,3 +1,5 @@
+with "crypto.gpr";
+
 library project Pg_Wire is
 
    for Library_Name use "Pg_Wire";
