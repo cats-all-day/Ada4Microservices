@@ -1,7 +1,6 @@
 with "pg_wire.gpr";
 with "pg_data.gpr";
 with "http2.gpr";
-with "http2_router.gpr";
 
 library project App_Session_Management is
 

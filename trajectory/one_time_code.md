@@ -147,3 +147,12 @@ is recorded here before modifying code.
   - 0 heap allocations (`new` appears only in one doc comment and the two generic instantiations `PG_OTP_Repository` and `PG_OTP_Single_Query`).
   - 0 OS/socket/clock/RNG/C bindings (`Ada.Containers`, `Unbounded_String`, `Interfaces.C`, `Ada.Calendar`, `Ada.Text_IO`, `GNAT.Sockets`, `Import`, `urandom`).
 - **Upstream Cleanliness (`git status --short`):** Zero modifications to existing crates (only `one_time_code/` and `trajectory/one_time_code.md` added).
+
+
+---
+
+## Dependency Graph Simplification Milestone
+- **Change:** Tightened `one_time_code/alire.toml` from 7 internal deps (`pg_wire`, `pg_data`, `app_session_management`, `http2`, `http2_router`, `json_binder`, `json_parser`) to 3 direct deps (`pg_wire`, `pg_data`, `app_session_management`), and dropped transitive `http2_router` / `app_auth` from the closure via `app_session_management`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **3,076 / 3,076 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`.
+- **Test (`alr -n test`):** PASS.

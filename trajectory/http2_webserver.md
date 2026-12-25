@@ -431,3 +431,58 @@ fix cycle is recorded here before modifying code.
 - **GNATprove (main project, `--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**10,647/10,647 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`).
 - **GNATprove (generic harness `spark_webserver_verify.ads`, combining `Bookends.Lifecycle` + `HTTP2_Router.Pipeline.Runner` + `App_Auth.Principal.Session_Provider`):** PASS (**9,634/9,634 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`).
 - **Test (`alr -n test`):** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `Test_Rate_Limit_Helpers`, `Test_Logger`, `Test_Outer_Bookends_And_Pipeline` — `ALL TESTS PASSED`).
+
+
+---
+
+## Library Conversion & Dependency Tightening Refactor
+
+### Iteration 1 — `http2_webserver/alire.toml` (manifest load)
+- **Gate:** `build`
+- **Check / Message:** `ERROR: Loading release from manifest: alire.toml: description: Description string is too long (must be no more than 72)`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Updated crate description exceeded Alire's 72-character manifest limit.
+- **Fix / Diff Summary:** Shortened `description` in `http2_webserver/alire.toml` (and `meta_e2e_testing/e2e_app/alire.toml`) to <= 72 characters.
+- **Outcome:** Re-running `http2_webserver` and `e2e_app` gates.
+
+### Iteration 2 — `HTTP2_Webserver.Server` & `HTTP2_Webserver.PG_Driver`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-server.adb:8/10/14/16/19: warning: redundant with clause in body [-gnatwr]`
+  - `http2_webserver-server.adb:1093/1106: error: "Liveness_Route" / "Readiness_Route" not declared in "Dispatch"`
+  - `http2_webserver-pg_driver.adb:3:06: warning: redundant with clause in body [-gnatwr]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Moving callback types into `.ads` made body `with` clauses redundant under `-gnatwae`, and `Liveness_Route`/`Readiness_Route` live in `HTTP2_Router.Health` rather than `HTTP2_Router.Dispatch`.
+- **Fix / Diff Summary:** Removed redundant `with` clauses in `http2_webserver-server.adb` and `http2_webserver-pg_driver.adb`, and qualified `HTTP2_Router.Health.Liveness_Route` / `Readiness_Route`.
+- **Outcome:** Re-running `http2_webserver` and `e2e_app` gates.
+
+### Iteration 3 — `Test_HTTP2_Webserver`
+- **Gate:** `test`
+- **Check / Message:**
+  - `test_http2_webserver.adb:72:43: error: operator for type "Interfaces.Unsigned_8" is not directly visible`
+  - `test_http2_webserver.adb:462:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Removed `use type Interfaces.Unsigned_8;` while stripping old PG wire test helpers, and one comment line reached 80 columns.
+- **Fix / Diff Summary:** Restored `use type Interfaces.Unsigned_8;` and wrapped the comment line under 79 columns.
+- **Outcome:** Re-running `http2_webserver` tests and `e2e_app` build/prove.
+
+### Iteration 4 — `Test_HTTP2_Webserver.Test_Session_Integration`
+- **Gate:** `test`
+- **Check / Message:** `FAIL: submit /static/app.js response`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Reused `Hdrs` (which held the client request pseudo-headers) instead of calling `Build_Basic_Response_Headers` before `Submit_Buffered_Response`.
+- **Fix / Diff Summary:** Called `Build_Basic_Response_Headers (Status_200_OK, Content_Type_JSON, 2, Hdrs)` before `Submit_Buffered_Response` for `/static/app.js`.
+- **Outcome:** Re-running `http2_webserver` tests and `e2e_app` build/prove.
+
+### Final Milestone Summary — Linkable Library Crate & Simplified Dependencies
+- **Change:**
+  - Converted `http2_webserver.gpr` into a static library project (`Library_Kind => "static"`) and removed `src/http2_webserver-main.adb` and `executables` from `alire.toml`.
+  - Removed all built-in demo routes (`/`, `OPTIONS *`, `/api/echo`, `/api/db/ping`, `/api/db/echo`) and demo constants (`Max_Echo_Body_Bytes`, `Max_Echo_Message_Len`, `DB_Query_Kind`), retaining only `/healthz` and `/readyz` probes with zero endpoint restrictions.
+  - Added application-supplied `Routes`, `App_Handlers` (`Request_Dispatch_Hook` + `DB_Reply_Hook`), and `Outer_Bookends` to `HTTP2_Webserver.Server.Run`, and replaced `PG_Driver.DB_Query_Kind` with opaque `Query_Tag : Interfaces.Unsigned_32`.
+  - Tightened `http2_webserver.gpr` and `alire.toml` to 5 direct deps (`http2`, `http2_router`, `pg_wire`, `pg_pooler`, `rate_limiter`), dropping `app_auth`, `json_binder`, `json_parser`, and `pg_data`.
+  - Updated `tests/http2_webserver_tests.gpr` to link `../http2_webserver.gpr` as a library consumer.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):**
+  - Library: **2,688 / 2,688 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
+  - Verification harness (`spark_webserver_verify.ads`): **2,769 / 2,769 checks proved** (0 unproved, 0 justified).
+- **Test (`alr -n test`):** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `Test_Rate_Limit_Helpers`, `Test_Logger`, `Test_Outer_Bookends_And_Pipeline` — `ALL TESTS PASSED`).

@@ -22,7 +22,8 @@ is
    Max_Config_Text         : constant Positive := 256;
    Max_Unix_Socket_Path    : constant Positive := 107;
    Max_Timeout_Ms          : constant Positive := 600_000;
-   Max_Echo_Body_Bytes     : constant Positive := 4_096;
+   Max_DB_Query_Bytes      : constant Positive := 2_048;
+   Max_DB_Resp_Bytes       : constant Positive := 16_384;
    Max_Rate_Limit_Requests : constant Positive := 1_000_000;
    Max_Rate_Limit_Window_S : constant Positive := 86_400;
    Max_Rate_Limit_Entries  : constant Positive := 256;

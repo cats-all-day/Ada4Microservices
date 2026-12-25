@@ -1,5 +1,5 @@
 name = "http2_webserver"
-description = "Thin serverless SPARK/Ada outer runtime for Ada4Microservices"
+description = "Linkable SPARK/Ada serverless HTTP/2 outer runtime library"
 version = "0.2.0-dev"
 
 authors = ["SPARK Developer"]
@@ -9,29 +9,20 @@ licenses = "Unlicense"
 tags = ["http2", "h2c", "serverless", "postgres", "spark", "verification"]
 
 project-files = ["http2_webserver.gpr"]
-executables = ["http2_webserver"]
 
 [[depends-on]]
-app_auth = "*"
 http2 = "*"
 http2_router = "*"
-json_binder = "*"
-json_parser = "*"
 pg_wire = "*"
 pg_pooler = "*"
-pg_data = "*"
 rate_limiter = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
-app_auth = { path = "../app_auth" }
 http2 = { path = "../http2" }
 http2_router = { path = "../http2_router" }
-json_binder = { path = "../json_binder" }
-json_parser = { path = "../json_parser" }
 pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
 pg_pooler = { path = "../postgres_connection_pooler" }
-pg_data = { path = "../postgres_data_access" }
 rate_limiter = { path = "../rate_limiter" }
 
 [[actions]]

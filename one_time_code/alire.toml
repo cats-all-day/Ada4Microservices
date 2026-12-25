@@ -14,20 +14,12 @@ project-files = ["one_time_code.gpr"]
 pg_wire = "*"
 pg_data = "*"
 app_session_management = "*"
-http2 = "*"
-http2_router = "*"
-json_binder = "*"
-json_parser = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
 pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
 pg_data = { path = "../postgres_data_access" }
 app_session_management = { path = "../app_session_management" }
-http2 = { path = "../http2" }
-http2_router = { path = "../http2_router" }
-json_binder = { path = "../json_binder" }
-json_parser = { path = "../json_parser" }
 
 [[actions]]
 type = "test"

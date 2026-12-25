@@ -39,11 +39,10 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - ../http2_webserver/bin:/opt/http2_webserver/bin:ro
+      - ./e2e_app/bin:/opt/e2e_app/bin:ro
     environment:
       HOST: 0.0.0.0
       PORT: "8080"
-      STATIC_ROOT: /app/public
       SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
       HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-10000}"
       PGHOST: postgres
@@ -67,12 +66,11 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - ../http2_webserver/bin:/opt/http2_webserver/bin:ro
+      - ./e2e_app/bin:/opt/e2e_app/bin:ro
       - pg_socket:/run/postgresql
     environment:
       HOST: 0.0.0.0
       PORT: "8080"
-      STATIC_ROOT: /app/public
       SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
       HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-10000}"
       PG_SOCKET_PATH: /run/postgresql

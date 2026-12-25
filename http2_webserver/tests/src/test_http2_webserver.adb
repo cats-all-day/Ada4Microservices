@@ -1,4 +1,5 @@
---  Unit and wire-level integration tests for the reworked http2_webserver.
+--  Unit and wire-level integration tests for the linkable http2_webserver
+--  library crate.
 
 with Ada.Text_IO;
 with Interfaces;
@@ -14,11 +15,8 @@ with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
 with HTTP2_Router.Session;
 with PG_Wire.Types;
-with PG_Wire.Codec;
 with PG_Pooler.Types;
 with PG_Pooler.Pool;
-with PG_Pooler.Wire;
-with PG_Data.Types;
 with JSON_Parser.Types;
 with JSON_Parser.Document;
 with Rate_Limiter.Types;
@@ -31,42 +29,18 @@ with Spark_Webserver_Verify;
 with Test_Bookend_Hooks;
 
 procedure Test_HTTP2_Webserver is
-   use type Interfaces.Integer_16;
-   use type Interfaces.Integer_32;
    use type Interfaces.Unsigned_8;
+   use type Interfaces.Unsigned_32;
    use type Interfaces.Unsigned_64;
    use type HTTP2.Types.Stream_ID;
-   use type PG_Data.Types.Data_Status;
    use type PG_Pooler.Types.Pool_Error;
-   use type PG_Pooler.Types.Client_Action_Kind;
-   use type PG_Pooler.Wire.Frontend_Message_Kind;
+   use type HTTP2_Webserver.Server.Handler_Action;
 
    procedure Check (Cond : Boolean; Msg : String);
    function Body_Contains
      (Buf    : HTTP2.Types.Octet_Array;
       Len    : Natural;
       Needle : String) return Boolean;
-   procedure Append_PG_Frame
-     (Buf     : in out PG_Wire.Types.Octet_Array;
-      Pos     : in out PG_Wire.Types.Byte_Count;
-      Tag     : PG_Wire.Types.Octet;
-      Payload : PG_Wire.Types.Octet_Array);
-   procedure Append_Row_Desc_Two_Cols
-     (Buf   : in out PG_Wire.Types.Octet_Array;
-      Pos   : in out PG_Wire.Types.Byte_Count;
-      Name1 : String;
-      OID1  : PG_Wire.Types.OID;
-      Name2 : String;
-      OID2  : PG_Wire.Types.OID);
-   procedure Append_Row_Desc_One_Col
-     (Buf  : in out PG_Wire.Types.Octet_Array;
-      Pos  : in out PG_Wire.Types.Byte_Count;
-      Name : String;
-      OID  : PG_Wire.Types.OID);
-   procedure Append_Cmd_Complete
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tag : String);
    procedure Test_Config;
    procedure Test_App_Unit;
    procedure Test_Session_Integration;
@@ -110,114 +84,6 @@ procedure Test_HTTP2_Webserver is
       end loop;
       return False;
    end Body_Contains;
-
-   procedure Append_PG_Frame
-     (Buf     : in out PG_Wire.Types.Octet_Array;
-      Pos     : in out PG_Wire.Types.Byte_Count;
-      Tag     : PG_Wire.Types.Octet;
-      Payload : PG_Wire.Types.Octet_Array)
-   is
-      Off : constant PG_Wire.Types.Byte_Index := Buf'First + Pos;
-   begin
-      PG_Wire.Codec.Write_Typed_Header (Buf, Off, Tag, Payload'Length);
-      if Payload'Length > 0 then
-         Buf (Off + 5 .. Off + 4 + Payload'Length) := Payload;
-      end if;
-      Pos := Pos + 5 + Payload'Length;
-   end Append_PG_Frame;
-
-   procedure Append_Row_Desc_Two_Cols
-     (Buf   : in out PG_Wire.Types.Octet_Array;
-      Pos   : in out PG_Wire.Types.Byte_Count;
-      Name1 : String;
-      OID1  : PG_Wire.Types.OID;
-      Name2 : String;
-      OID2  : PG_Wire.Types.OID)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 256) := [others => 0];
-      P   : PG_Wire.Types.Cursor_Index := 3;
-      Nxt : PG_Wire.Types.Cursor_Index;
-      W   : PG_Wire.Types.Wire_Status;
-   begin
-      PG_Wire.Codec.Encode_Int16 (Pay, 1, 2);
-
-      PG_Wire.Codec.Encode_CString
-        (PG_Wire.Types.From_String (Name1), Pay, P, Nxt, W);
-      Check (PG_Wire.Types.Is_OK (W), "col1 name");
-      P := Nxt;
-      PG_Wire.Codec.Encode_UInt32 (Pay, P, 0);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 4, 1);
-      PG_Wire.Codec.Encode_UInt32 (Pay, P + 6, OID1);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 10, 4);
-      PG_Wire.Codec.Encode_Int32 (Pay, P + 12, -1);
-      PG_Wire.Codec.Encode_Int16
-        (Pay, P + 16, PG_Wire.Types.To_Wire (PG_Wire.Types.Format_Binary));
-      P := P + 18;
-
-      PG_Wire.Codec.Encode_CString
-        (PG_Wire.Types.From_String (Name2), Pay, P, Nxt, W);
-      Check (PG_Wire.Types.Is_OK (W), "col2 name");
-      P := Nxt;
-      PG_Wire.Codec.Encode_UInt32 (Pay, P, 0);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 4, 2);
-      PG_Wire.Codec.Encode_UInt32 (Pay, P + 6, OID2);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 10, -1);
-      PG_Wire.Codec.Encode_Int32 (Pay, P + 12, -1);
-      PG_Wire.Codec.Encode_Int16
-        (Pay, P + 16, PG_Wire.Types.To_Wire (PG_Wire.Types.Format_Binary));
-      P := P + 18;
-
-      Append_PG_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Row_Description,
-         Pay (1 .. P - 1));
-   end Append_Row_Desc_Two_Cols;
-
-   procedure Append_Row_Desc_One_Col
-     (Buf  : in out PG_Wire.Types.Octet_Array;
-      Pos  : in out PG_Wire.Types.Byte_Count;
-      Name : String;
-      OID  : PG_Wire.Types.OID)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 128) := [others => 0];
-      P   : PG_Wire.Types.Cursor_Index := 3;
-      Nxt : PG_Wire.Types.Cursor_Index;
-      W   : PG_Wire.Types.Wire_Status;
-   begin
-      PG_Wire.Codec.Encode_Int16 (Pay, 1, 1);
-      PG_Wire.Codec.Encode_CString
-        (PG_Wire.Types.From_String (Name), Pay, P, Nxt, W);
-      Check (PG_Wire.Types.Is_OK (W), "col1 name");
-      P := Nxt;
-      PG_Wire.Codec.Encode_UInt32 (Pay, P, 0);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 4, 1);
-      PG_Wire.Codec.Encode_UInt32 (Pay, P + 6, OID);
-      PG_Wire.Codec.Encode_Int16 (Pay, P + 10, -1);
-      PG_Wire.Codec.Encode_Int32 (Pay, P + 12, -1);
-      PG_Wire.Codec.Encode_Int16
-        (Pay, P + 16, PG_Wire.Types.To_Wire (PG_Wire.Types.Format_Binary));
-      P := P + 18;
-
-      Append_PG_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Row_Description,
-         Pay (1 .. P - 1));
-   end Append_Row_Desc_One_Col;
-
-   procedure Append_Cmd_Complete
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tag : String)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 64) := [others => 0];
-      Nxt : PG_Wire.Types.Cursor_Index;
-      W   : PG_Wire.Types.Wire_Status;
-   begin
-      PG_Wire.Codec.Encode_CString
-        (PG_Wire.Types.From_String (Tag), Pay, 1, Nxt, W);
-      Check (PG_Wire.Types.Is_OK (W), "cmd complete tag");
-      Append_PG_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Command_Complete,
-         Pay (1 .. Nxt - 1));
-   end Append_Cmd_Complete;
 
    procedure Test_Config is
       Port  : Port_Number;
@@ -322,47 +188,62 @@ procedure Test_HTTP2_Webserver is
       Resp_Buf : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes);
       Resp_Len : Natural;
       Code     : HTTP_Status_Code;
-      Head     : Request_Head;
-      PG_Req   : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes) :=
-        [others => 0];
-      PG_Last  : PG_Wire.Types.Byte_Count;
-      D_Stat   : PG_Data.Types.Data_Status;
-      Ready_DB : Boolean;
       S_Id     : PG_Pooler.Types.Server_Id;
-      C_Id     : PG_Pooler.Types.Client_Id;
       Wake     : PG_Pooler.Types.Wakeup_Result;
       P_Err    : PG_Pooler.Types.Pool_Error;
-      PG_Resp  : PG_Wire.Types.Octet_Array (1 .. 1024) := [others => 0];
-      R_Pos    : PG_Wire.Types.Byte_Count;
+      OK       : Boolean;
    begin
-      Build_Route_Table (Table);
+      --  Probe-only route table contains ONLY /healthz and /readyz.
+      Build_Probe_Route_Table (Table);
+      Check (Table.Count = 2, "probe route table has exactly 2 routes");
+
       Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
       Check (M.Outcome = Match_OK and then M.Target = Target_Health_Live,
              "route /healthz");
       Match_Route (Table, Method_GET, Make_Path ("/readyz"), False, M);
       Check (M.Outcome = Match_OK and then M.Target = Target_Health_Ready,
              "route /readyz");
+
+      --  No built-in demo routes exist in the library crate.
       Match_Route (Table, Method_GET, Make_Path ("/"), False, M);
-      Check (M.Outcome = Match_OK and then M.Handler = Handler_Root,
-             "route /");
-      Match_Route (Table, Method_DELETE, Make_Path ("/"), False, M);
-      Check (M.Outcome = Match_Method_Not_Allowed, "405 DELETE /");
-      Match_Route (Table, Method_GET, Make_Path ("/missing"), False, M);
-      Check (M.Outcome = Match_Not_Found, "404 /missing");
+      Check (M.Outcome = Match_Not_Found, "no built-in / route");
+      Match_Route (Table, Method_OPTIONS, Make_Path ("*"), False, M);
+      Check (M.Outcome = Match_Not_Found, "no built-in OPTIONS * route");
       Match_Route (Table, Method_POST, Make_Path ("/api/echo"), False, M);
-      Check (M.Outcome = Match_OK and then M.Handler = Handler_Echo,
-             "route /api/echo");
+      Check (M.Outcome = Match_Not_Found, "no built-in /api/echo route");
       Match_Route (Table, Method_GET, Make_Path ("/api/db/ping"), False, M);
-      Check (M.Outcome = Match_OK and then M.Handler = Handler_DB_Ping,
-             "route /api/db/ping");
+      Check (M.Outcome = Match_Not_Found, "no built-in /api/db/ping route");
       Match_Route (Table, Method_POST, Make_Path ("/api/db/echo"), False, M);
-      Check (M.Outcome = Match_OK and then M.Handler = Handler_DB_Echo,
-             "route /api/db/echo");
-      Match_Route
-        (Table, Method_GET, Make_Path ("/static/app.js"), False, M);
-      Check (M.Outcome = Match_Not_Found
-               and then M.HTTP_Status = Status_404_Not_Found,
-             "404 on removed /static/app.js");
+      Check (M.Outcome = Match_Not_Found, "no built-in /api/db/echo route");
+
+      --  Applications can freely register any route (including / and /static/)
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => 10,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "app can register /");
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/static/app.js",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => 11,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "app can register /static/app.js without restriction");
+
+      Match_Route (Table, Method_GET, Make_Path ("/"), False, M);
+      Check (M.Outcome = Match_OK and then M.Handler = 10,
+             "app route / matched");
+      Match_Route (Table, Method_GET, Make_Path ("/static/app.js"), False, M);
+      Check (M.Outcome = Match_OK and then M.Handler = 11,
+             "app route /static/app.js matched");
 
       --  Readiness states
       PG_Pooler.Pool.Initialize (Pool, P_Cfg);
@@ -389,153 +270,47 @@ procedure Test_HTTP2_Webserver is
       R := Compute_Readiness (True, True, Pool, 1, 32);
       Check (not Is_Ready (R), "not ready during shutdown with backend");
 
-      --  Handle_Root GET & HEAD
-      Handle_Root (False, Hdrs, Resp_Buf, Resp_Len, Code);
-      Check (Code = Status_200_OK
+      --  Service error builder GET & HEAD
+      Build_Service_Error_Response
+        (Status_503_Service_Unavailable, "db_unavailable", False,
+         Hdrs, Resp_Buf, Resp_Len);
+      Check (Hdrs.Count = 4
                and then Body_Contains
-                          (Resp_Buf, Resp_Len, "ada4microservices"),
-             "Handle_Root GET");
-      Handle_Root (True, Hdrs, Resp_Buf, Resp_Len, Code);
-      Check (Code = Status_200_OK and then Resp_Len = 0,
-             "Handle_Root HEAD");
+                          (Resp_Buf, Resp_Len, """error"":""db_unavailable"""),
+             "Build_Service_Error_Response GET");
+      Build_Service_Error_Response
+        (Status_503_Service_Unavailable, "db_unavailable", True,
+         Hdrs, Resp_Buf, Resp_Len);
+      Check (Hdrs.Count = 4 and then Resp_Len = 0,
+             "Build_Service_Error_Response HEAD");
 
-      --  Handle_Options
-      Handle_Options (Hdrs, Resp_Len);
-      Check (Hdrs.Count = 4 and then Resp_Len = 0, "Handle_Options 204");
-
-      --  Handle_Echo valid / invalid / missing content-type / overflow
-      Head := Empty_Request_Head;
-      Head.Method           := Method_POST;
-      Head.Path             := Make_Path ("/api/echo");
-      Head.Has_Content_Type := True;
-      Head.Content_Type     := Make_Header_Text ("application/json");
+      --  Default library handlers return clean 404 / 500 responses
       declare
-         Good_JSON : constant String := "{""message"":""hello""}";
-         Good_Buf  : HTTP2.Types.Octet_Array (1 .. Good_JSON'Length);
-         Bad_JSON  : constant String := "{bad";
-         Bad_Buf   : HTTP2.Types.Octet_Array (1 .. Bad_JSON'Length);
+         Head   : Request_Head := Empty_Request_Head;
+         EmptyB : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+         PG_Buf : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes) :=
+           [others => 0];
+         PG_Len : PG_Wire.Types.Byte_Count;
+         Q_Tag  : Interfaces.Unsigned_32;
+         Act    : HTTP2_Webserver.Server.Handler_Action;
+         PG_In  : constant PG_Wire.Types.Octet_Array (1 .. 0) := [others => 0];
       begin
-         Copy_String_To_HTTP2 (Good_JSON, Good_Buf);
-         Handle_Echo (Head, Good_Buf, False, Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Code = Status_200_OK
-                  and then Body_Contains (Resp_Buf, Resp_Len, "hello"),
-                "Handle_Echo valid 200");
+         Head.Method := Method_GET;
+         Head.Path   := Make_Path ("/unhandled");
+         HTTP2_Webserver.Server.Default_Handlers.On_Request
+           (M, Head, EmptyB, False, Act, Hdrs, Resp_Buf, Resp_Len, Code,
+            PG_Buf, PG_Len, Q_Tag);
+         Check (Act = HTTP2_Webserver.Server.Action_Respond
+                  and then Code = Status_404_Not_Found
+                  and then PG_Len = 0
+                  and then Q_Tag = 0,
+                "Default_On_Request returns 404");
 
-         Copy_String_To_HTTP2 (Bad_JSON, Bad_Buf);
-         Handle_Echo (Head, Bad_Buf, False, Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Code = Status_400_Bad_Request, "Handle_Echo malformed 400");
-
-         Handle_Echo (Head, Good_Buf, True, Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Code = Status_413_Payload_Too_Large,
-                "Handle_Echo overflow 413");
-
-         Head.Has_Content_Type := False;
-         Handle_Echo (Head, Good_Buf, False, Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Code = Status_415_Unsupported_Media_Type,
-                "Handle_Echo missing content-type 415");
-
-         --  Prepare_DB_Echo_Query
-         Head.Has_Content_Type := True;
-         Prepare_DB_Echo_Query
-           (Head, Good_Buf, False, PG_Req, PG_Last, Ready_DB,
-            Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Ready_DB and then PG_Last >= 41,
-                "Prepare_DB_Echo_Query ready");
-
-         Prepare_DB_Echo_Query
-           (Head, Bad_Buf, False, PG_Req, PG_Last, Ready_DB,
-            Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (not Ready_DB and then Code = Status_400_Bad_Request,
-                "Prepare_DB_Echo_Query 400");
+         HTTP2_Webserver.Server.Default_Handlers.On_DB_Reply
+           (0, PG_In, False, Hdrs, Resp_Buf, Resp_Len, Code);
+         Check (Code = Status_500_Internal_Server_Error,
+                "Default_On_DB_Reply returns 500");
       end;
-
-      --  Encode_DB_Ping_Query accepted by PG_Pooler.Pool
-      Encode_DB_Ping_Query (PG_Req, PG_Last, D_Stat);
-      Check (D_Stat = PG_Data.Types.Data_OK and then PG_Last >= 41,
-             "Encode_DB_Ping_Query ok");
-
-      PG_Pooler.Pool.Register_Client
-        (Pool, PG_Wire.Types.Protocol_Version_3_0,
-         (Backend_PID => 9, Key_Length => 4,
-          Key_Bytes => [1 => 9, 2 => 8, 3 => 7, 4 => 6, others => 0]),
-         C_Id, P_Err);
-      Check (P_Err = PG_Pooler.Types.Pool_OK, "register client");
-
-      declare
-         Kind : PG_Pooler.Wire.Frontend_Message_Kind;
-         Hdr  : PG_Wire.Codec.Message_Header;
-         WS   : PG_Wire.Types.Wire_Status;
-         Res  : PG_Pooler.Types.Client_Step_Result;
-      begin
-         PG_Pooler.Wire.Inspect_Frontend_Frame
-           (PG_Req (1 .. PG_Last), Kind, Hdr, WS);
-         Check (PG_Wire.Types.Is_OK (WS)
-                  and then Kind = PG_Pooler.Wire.FMsg_Parse,
-                "inspect Parse frame");
-         PG_Pooler.Pool.On_Client_Frame
-           (Pool, C_Id, PG_Req (1 .. Hdr.Total_Size), Res);
-         Check (Res.Action = PG_Pooler.Types.Client_Act_Forward_To_Server,
-                "pooler forwards DB ping Parse");
-      end;
-
-      --  Decode_DB_Ping_Response
-      R_Pos := 0;
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Row_Desc_Two_Cols
-        (PG_Resp, R_Pos, "ok", PG_Wire.Types.OID_Int4,
-         "db", PG_Wire.Types.OID_Text);
-      declare
-         DR : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
-      begin
-         PG_Wire.Codec.Encode_Int16 (DR, 1, 2);
-         PG_Wire.Codec.Encode_Int32 (DR, 3, 4);
-         PG_Wire.Codec.Encode_Int32 (DR, 7, 1);
-         PG_Wire.Codec.Encode_Int32 (DR, 11, 6);
-         DR (15 .. 20) := PG_Wire.Types.From_String ("testdb");
-         Append_PG_Frame
-           (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Data_Row, DR (1 .. 20));
-      end;
-      Append_Cmd_Complete (PG_Resp, R_Pos, "SELECT 1");
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Ready_For_Query,
-         [1 => PG_Wire.Types.To_Wire (PG_Wire.Types.Tx_Idle)]);
-
-      Decode_DB_Ping_Response
-        (PG_Resp (1 .. R_Pos), False, Hdrs, Resp_Buf, Resp_Len, Code);
-      Check (Code = Status_200_OK
-               and then Body_Contains (Resp_Buf, Resp_Len, "testdb")
-               and then Body_Contains (Resp_Buf, Resp_Len, """ok"":1"),
-             "Decode_DB_Ping_Response 200");
-
-      --  Decode_DB_Echo_Response
-      R_Pos := 0;
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Row_Desc_One_Col (PG_Resp, R_Pos, "echo", PG_Wire.Types.OID_Text);
-      declare
-         DR : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
-      begin
-         PG_Wire.Codec.Encode_Int16 (DR, 1, 1);
-         PG_Wire.Codec.Encode_Int32 (DR, 3, 8);
-         DR (7 .. 14) := PG_Wire.Types.From_String ("hello pg");
-         Append_PG_Frame
-           (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Data_Row, DR (1 .. 14));
-      end;
-      Append_Cmd_Complete (PG_Resp, R_Pos, "SELECT 1");
-      Append_PG_Frame
-        (PG_Resp, R_Pos, PG_Wire.Types.Backend_Tag_Ready_For_Query,
-         [1 => PG_Wire.Types.To_Wire (PG_Wire.Types.Tx_Idle)]);
-
-      Decode_DB_Echo_Response
-        (PG_Resp (1 .. R_Pos), False, Hdrs, Resp_Buf, Resp_Len, Code);
-      Check (Code = Status_200_OK
-               and then Body_Contains (Resp_Buf, Resp_Len, "hello pg"),
-             "Decode_DB_Echo_Response 200");
 
       Ada.Text_IO.Put_Line ("PASS: Test_App_Unit");
    end Test_App_Unit;
@@ -549,6 +324,9 @@ procedure Test_HTTP2_Webserver is
          Srv  : Routed_Session;
       end record;
       type Box_Access is access State_Box;
+
+      Handler_App_Custom : constant Handler_ID := 1;
+      Handler_App_Static : constant Handler_ID := 2;
 
       B        : constant Box_Access := new State_Box;
       Table    : Route_Table;
@@ -571,7 +349,6 @@ procedure Test_HTTP2_Webserver is
       Ovf      : Boolean;
       Resp_B   : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes);
       Resp_L   : Natural;
-      Code     : HTTP_Status_Code;
       OK       : Boolean;
       Saw_200  : Boolean := False;
       Saw_503  : Boolean := False;
@@ -615,7 +392,28 @@ procedure Test_HTTP2_Webserver is
          end loop;
       end Pump_Srv_To_Cli;
    begin
-      Build_Route_Table (Table);
+      Build_Probe_Route_Table (Table);
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/custom",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_App_Custom,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "add /custom");
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/static/app.js",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_App_Static,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "add /static/app.js");
+
       Initialize (B.Cli, HTTP2.Types.Client);
       Initialize_Session (B.Srv);
 
@@ -642,27 +440,27 @@ procedure Test_HTTP2_Webserver is
       Pump_Srv_To_Cli ("503", Saw_503);
       Check (Saw_503, "GET /readyz returned 503 on shutdown");
 
-      --  GET / dispatched through Take_Pending_Request -> Handle_Root
+      --  GET /custom dispatched to app handler
       Hdrs := HTTP2.HPACK.Empty_Field_List;
       Append_Header (Hdrs, ":method", "GET");
       Append_Header (Hdrs, ":scheme", "http");
       Append_Header (Hdrs, ":authority", "localhost");
-      Append_Header (Hdrs, ":path", "/");
+      Append_Header (Hdrs, ":path", "/custom");
       Queue_Request_Headers (B.Cli, 5, Hdrs, True, True, Stat);
-      Check (HTTP2.Types.Is_OK (Stat), "cli GET /");
+      Check (HTTP2.Types.Is_OK (Stat), "cli GET /custom");
       Pump_Cli_To_Srv (Ready_OK);
       Take_Pending_Request (B.Srv, Found, SID, M, Head, Req_B, Req_L, Ovf);
-      Check (Found and then SID = 5 and then M.Handler = Handler_Root,
-             "pending GET /");
-      Handle_Root
-        (Head.Method = Method_HEAD, Hdrs, Resp_B, Resp_L, Code);
-      Check (Code = Status_200_OK, "Handle_Root 200");
+      Check (Found and then SID = 5 and then M.Handler = Handler_App_Custom,
+             "pending GET /custom");
+      Build_Basic_Response_Headers (Status_200_OK, Content_Type_JSON, 2, Hdrs);
+      Copy_String_To_HTTP2 ("{}", Resp_B);
+      Resp_L := 2;
       Submit_Buffered_Response (B.Srv, SID, Hdrs, Resp_B, Resp_L, OK);
-      Check (OK, "submit root response");
+      Check (OK, "submit custom response");
       Pump_Srv_To_Cli ("200", Saw_200);
-      Check (Saw_200, "GET / returned 200");
+      Check (Saw_200, "GET /custom returned 200");
 
-      --  GET /static/app.js -> 404 Not Found
+      --  GET /static/app.js dispatched to app handler (no restriction)
       Hdrs := HTTP2.HPACK.Empty_Field_List;
       Append_Header (Hdrs, ":method", "GET");
       Append_Header (Hdrs, ":scheme", "http");
@@ -671,8 +469,26 @@ procedure Test_HTTP2_Webserver is
       Queue_Request_Headers (B.Cli, 7, Hdrs, True, True, Stat);
       Check (HTTP2.Types.Is_OK (Stat), "cli GET /static/app.js");
       Pump_Cli_To_Srv (Ready_OK);
+      Take_Pending_Request (B.Srv, Found, SID, M, Head, Req_B, Req_L, Ovf);
+      Check (Found and then SID = 7 and then M.Handler = Handler_App_Static,
+             "pending GET /static/app.js");
+      Build_Basic_Response_Headers (Status_200_OK, Content_Type_JSON, 2, Hdrs);
+      Submit_Buffered_Response (B.Srv, SID, Hdrs, Resp_B, Resp_L, OK);
+      Check (OK, "submit /static/app.js response");
+      Pump_Srv_To_Cli ("200", Saw_200);
+      Check (Saw_200, "GET /static/app.js returned 200");
+
+      --  GET /unmatched -> 404 Not Found
+      Hdrs := HTTP2.HPACK.Empty_Field_List;
+      Append_Header (Hdrs, ":method", "GET");
+      Append_Header (Hdrs, ":scheme", "http");
+      Append_Header (Hdrs, ":authority", "localhost");
+      Append_Header (Hdrs, ":path", "/unmatched");
+      Queue_Request_Headers (B.Cli, 9, Hdrs, True, True, Stat);
+      Check (HTTP2.Types.Is_OK (Stat), "cli GET /unmatched");
+      Pump_Cli_To_Srv (Ready_OK);
       Pump_Srv_To_Cli ("404", OK);
-      Check (OK, "GET /static/app.js returned 404");
+      Check (OK, "GET /unmatched returned 404");
 
       Ada.Text_IO.Put_Line ("PASS: Test_Session_Integration");
    end Test_Session_Integration;
@@ -685,10 +501,11 @@ procedure Test_HTTP2_Webserver is
       M        : Match_Result;
       Resp_Buf : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes);
       Resp_Len : Natural;
+      OK       : Boolean;
    begin
       Hdrs := HTTP2.HPACK.Empty_Field_List;
       Append_Header (Hdrs, ":method", "GET");
-      Append_Header (Hdrs, ":path", "/api/echo?x=1");
+      Append_Header (Hdrs, ":path", "/api/items?x=1");
       Append_Header (Hdrs, "x-forwarded-for", "  203.0.113.10 , 10.0.0.1 ");
       Append_Header (Hdrs, "x-request-id", "req-abc-123");
       Append_Header (Hdrs, "x-cloud-trace-context", "trace1/span2;o=1");
@@ -732,13 +549,23 @@ procedure Test_HTTP2_Webserver is
              "Resolve_Client_Key falls back to unknown");
 
       --  Exemption rules.
-      Build_Route_Table (Table);
+      Build_Probe_Route_Table (Table);
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/api/items",
+            Methods     => Single_Method (Method_GET),
+            Target      => Target_Handler,
+            Handler     => 1,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "add /api/items");
       Match_Route (Table, Method_GET, Make_Path ("/healthz"), False, M);
       Check (Is_Rate_Limit_Exempt (M), "/healthz exempt");
       Match_Route (Table, Method_GET, Make_Path ("/readyz"), False, M);
       Check (Is_Rate_Limit_Exempt (M), "/readyz exempt");
-      Match_Route (Table, Method_GET, Make_Path ("/"), False, M);
-      Check (not Is_Rate_Limit_Exempt (M), "/ not exempt");
+      Match_Route (Table, Method_GET, Make_Path ("/api/items"), False, M);
+      Check (not Is_Rate_Limit_Exempt (M), "/api/items not exempt");
       Match_Route (Table, Method_GET, Make_Path ("/missing"), False, M);
       Check (not Is_Rate_Limit_Exempt (M), "404 not exempt");
 
@@ -770,10 +597,10 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Logger is
       use HTTP2_Webserver.Logger;
 
-      TS     : String (1 .. 24);
-      TS_Len : Natural;
-      Buf    : Log_Buffer;
-      Len    : Natural;
+      TS         : String (1 .. 24);
+      TS_Len     : Natural;
+      Buf        : Log_Buffer;
+      Len        : Natural;
       Entry_Item : Access_Log_Entry;
 
       procedure Assert_Valid_Single_Line_JSON (S : String; Label : String);

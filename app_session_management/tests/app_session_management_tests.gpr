@@ -2,7 +2,6 @@ with "../app_session_management.gpr";
 with "pg_wire.gpr";
 with "pg_data.gpr";
 with "http2.gpr";
-with "http2_router.gpr";
 
 project App_Session_Management_Tests is
 
