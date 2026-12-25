@@ -262,3 +262,33 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (2501/2501 checks proved across all library units, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`ALL TESTS PASSED` — `Test_Types`, `Test_Codec`, `Test_Frontend`, `Test_Backend`, `Test_Crypto`, `Test_Auth`, `Test_Replication`, and `Test_Session` covering full TLS + SCRAM + PG 18 ParameterStatus + v3.2 32B BackendKeyData + Simple Query + out-of-band v3.2 CancelRequest + Extended Query pipelining with `Pending_Syncs` and mid-pipeline error recovery + COPY IN / COPY OUT / COPY BOTH half-close in both orders + FunctionCall + NegotiateProtocolVersion downgrade to 3.0 + CVE-2021-23222 / CVE-2024-10977 protections + Terminate)
+
+
+### Iteration 22 — `PG_Wire.Crypto` (Delegation to standalone `crypto` crate)
+- **Gate:** `build`
+- **Check / Message:** `pg_wire-crypto.ads:14:35: error: "TYPES" not declared in "PG_Wire.Crypto"` / `use fully qualified name starting with Standard to make "Crypto" visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Inside `package PG_Wire.Crypto`, the simple name `Crypto` resolves to `PG_Wire.Crypto` itself rather than the root `Crypto` library package.
+- **Fix / Diff Summary:** Qualified references to the standalone `Crypto` crate as `Standard.Crypto.*` in `pg_wire-crypto.ads` and `pg_wire-crypto.adb`.
+- **Outcome:** Pending re-run.
+
+### Iteration 23 — `PG_Wire.Auth` / `PG_Wire.Crypto` (`--no-subprojects`)
+- **Gate:** `gnatprove`
+- **Check / Message:** `warning: no Always_Terminates aspect available for "MD5_Init" / "MD5_Update" / "MD5_Final" [assumed-always-terminates]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Cross-project procedure calls under `--no-subprojects` require explicit `Always_Terminates` on the called `Crypto` procedures.
+- **Fix / Diff Summary:** Added `Always_Terminates` to all public procedures in `Crypto.SHA256`, `Crypto.MD5`, `Crypto.Encoding`, and `PG_Wire.Crypto`.
+- **Outcome:** Pending re-run.
+
+### Iteration 24 — `PG_Wire.Types` (`Octet_Array` operator visibility)
+- **Gate:** `test` (after `build` PASS and `gnatprove` PASS with 2,891/2,891 checks proved)
+- **Check / Message:** `test_pg_wire.adb:491:09: error: operator for type "Octet_Array" defined at crypto-types.ads:23 is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Changing `PG_Wire.Types.Octet_Array` from a `type` to a `subtype` of `Crypto.Types.Octet_Array` meant `use PG_Wire.Types;` no longer brought predefined `"="` and `"&"` operators into direct visibility for callers (`test_pg_wire`, `pg_pooler`, `pg_data`).
+- **Fix / Diff Summary:** Added predefined operator renames (`"="` and `"&"` overloads) for `Octet_Array` in `PG_Wire.Types` (`pg_wire-types.ads`).
+- **Outcome:** Pending re-run.
+
+### Milestone 6 — Delegate `PG_Wire.Crypto` & `PG_Wire.Types` byte types to `crypto` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (2,891/2,891 checks proved, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`ALL TESTS PASSED`; downstream `pg_pooler` and `pg_data` also build cleanly without modification)
