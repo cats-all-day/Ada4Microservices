@@ -122,3 +122,24 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
   - Verified `podman ps -a --filter name=ada4m_pg19_e2e` and `podman volume ls --filter name=ada4m_pg19_e2e` are empty.
   - Zero modifications to any of the 9 pure Sans-I/O library crates.
   - Real bug discovered & fixed in `http2_webserver/src/http2_webserver-posix.adb` (`Resolve_IPv4` catching `Host_Error`; `build` 9.13s, `gnatprove` 5,946/5,946 proved, `alr test` PASS — see `trajectory/http2_webserver.md` Iteration 22).
+
+
+---
+
+## E2E Runner Linking `http2_webserver` Library Crate
+
+### Iteration 1 — `E2E_Handlers` & `E2E_Callbacks`
+- **Gate:** `build`
+- **Check / Message:**
+  - `e2e_callbacks.adb:12:04: warning: use clause for type "Handler_ID" has no effect [-gnatwu]`
+  - `e2e_handlers.adb`: API name mismatches (`Decode_Single` -> `Decode_Response`, `Precheck_JSON_Request` -> `Check_JSON_Request_Preconditions`, `Append_Text` -> `Bind_String`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Drafted `e2e_handlers.adb` used approximated helper names instead of the exact `PG_Data.Query.Single_Query` / `HTTP2_Router.JSON_Glue` signatures.
+- **Fix / Diff Summary:** Removed redundant `use type Handler_ID` in `e2e_callbacks.adb` and updated `e2e_handlers.adb` to use exact `Decode_Response`, `Check_JSON_Request_Preconditions`, `Map_Bind_Error_To_HTTP`, and `PG_Data.Values.Bind_String`.
+- **Outcome:** Re-running `e2e_app` build and `gnatprove`.
+
+### Final Milestone Summary — `e2e_app` Linking `http2_webserver` Library Crate
+- **Change:** Added minimal `meta_e2e_testing/e2e_app/` executable crate linking `http2_webserver` and registering `/api/db/ping` and `/api/db/echo` in pure SPARK Gold (`E2E_Handlers`); removed leftover `STATIC_ROOT` / `public/index.txt` from `compose.yaml` and `Containerfile`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **2,752 / 2,752 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
+- **Live PostgreSQL 19 E2E (`python3 meta_e2e_testing/test_pg19_e2e.py`):** PASS (`ALL PG 19 E2E CHECKS PASSED` — Phase 1 readiness 503->200 over TCP & Unix, Phase 2 SCRAM-SHA-256 Extended Queries, Phase 3 `PG_POOL_SIZE=1` concurrency & multiplexed stream contention, Phase 4 two-phase `GOAWAY` `SIGTERM` drain, Phase 5 teardown).

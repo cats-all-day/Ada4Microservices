@@ -149,3 +149,12 @@ is recorded here before modifying code.
   - 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`.
   - 0 heap allocations (`new` appears only in two doc comments and the generic package instantiation `package PG_Session_Repository is new PG_Data.Repository`).
   - 0 OS/socket/clock/RNG/C bindings (`Ada.Containers`, `Unbounded_String`, `Interfaces.C`, `Ada.Calendar`, `Ada.Text_IO`, `GNAT.Sockets`, `Import`).
+
+
+---
+
+## Dependency Graph Simplification Milestone
+- **Change:** Replaced the single `HTTP2_Router.Types.Append_Header_Octets` call in `app_session_management-cookies.adb` with direct `HTTP2.HPACK.Make_Field_Line` insertion, removing `http2_router` from `app_session_management.gpr` and `tests/app_session_management_tests.gpr` and tightening `alire.toml` from 6 internal deps (`pg_wire`, `pg_data`, `http2`, `http2_router`, `json_binder`, `json_parser`) to 3 direct deps (`pg_wire`, `pg_data`, `http2`).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **2,548 / 2,548 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`.
+- **Test (`alr -n test`):** PASS.

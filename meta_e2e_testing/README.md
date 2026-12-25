@@ -25,7 +25,7 @@ python3 meta_e2e_testing/test_pg19_e2e.py
 - `--engine {podman,docker}` — Force container engine (auto-detected by default).
 - `--project NAME` — Compose project name (default: `ada4m_pg19_e2e`).
 - `--tcp-port PORT` / `--unix-port PORT` — Host loopback ports (defaults: `18080` / `18081`).
-- `--rebuild-binary` — Rebuild `http2_webserver/bin/http2_webserver` via `localhost/spark-ada-env:latest` before running.
+- `--rebuild-binary` — Rebuild `meta_e2e_testing/e2e_app/bin/e2e_app` (linking `http2_webserver`) via `localhost/spark-ada-env:latest` before running.
 - `--keep-up` — Skip `compose down -v --remove-orphans` after the run for debugging.
 
 ### Manual Compose Usage

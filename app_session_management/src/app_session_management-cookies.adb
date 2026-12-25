@@ -1,7 +1,6 @@
 --  Implementation of App_Session_Management.Cookies.
 
 with HTTP2.Types;
-with HTTP2_Router.Types;
 
 package body App_Session_Management.Cookies
   with SPARK_Mode => On
@@ -654,11 +653,18 @@ is
      (Fields : in out HTTP2.HPACK.Field_List;
       Header : Bounded_Set_Cookie)
    is
-      H2_Val : HTTP2.Types.Octet_Array (1 .. Header.Length);
+      Name_Str : constant String := "set-cookie";
+      H2_Name  : HTTP2.Types.Octet_Array (1 .. Name_Str'Length);
+      H2_Val   : HTTP2.Types.Octet_Array (1 .. Header.Length);
    begin
+      for I in Name_Str'Range loop
+         H2_Name (I) := HTTP2.Types.Octet (Character'Pos (Name_Str (I)));
+      end loop;
       Copy_PG_To_HTTP2 (Header.Data (1 .. Header.Length), H2_Val,
                         Header.Length);
-      HTTP2_Router.Types.Append_Header_Octets (Fields, "set-cookie", H2_Val);
+      Fields.Count := Fields.Count + 1;
+      Fields.Items (Fields.Count) :=
+        HTTP2.HPACK.Make_Field_Line (H2_Name, H2_Val);
    end Append_Set_Cookie_Header;
 
 end App_Session_Management.Cookies;

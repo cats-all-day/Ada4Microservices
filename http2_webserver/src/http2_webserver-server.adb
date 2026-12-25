@@ -5,21 +5,14 @@
 --  preserving exact HTTP2_Router semantics and two-phase GOAWAY SIGTERM drain.
 
 with Ada.Real_Time;
-with Interfaces;
 with Interfaces.C;
-with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.Settings;
 with HTTP2.Streams;
-with HTTP2.HPACK;
 with HTTP2.Connection;
-with HTTP2_Router.Types;
 with HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline;
-with HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;
-with PG_Wire.Types;
-with PG_Data.Types;
 with Rate_Limiter.Types;
 with HTTP2_Webserver.App;
 with HTTP2_Webserver.Logger;
@@ -41,8 +34,6 @@ is
    use type HTTP2_Router.Types.HTTP_Method;
    use type HTTP2_Router.Dispatch.Match_Outcome;
    use type HTTP2_Router.Dispatch.Route_Target_Kind;
-   use type PG_Data.Types.Data_Status;
-   use type PG_Driver.DB_Query_Kind;
    use type POSIX.FD_Type;
 
    Tx_Buf_Cap          : constant := 65_536;
@@ -150,6 +141,7 @@ is
    type Server_State is record
       Cfg           : Runtime_Config;
       Bookends      : Outer_Bookends := Default_Bookends;
+      Handlers      : App_Handlers   := Default_Handlers;
       Table         : HTTP2_Router.Dispatch.Route_Table;
       Limiter       : App.Client_Rate_Table.Rate_Table;
       Listen_FD     : POSIX.FD_Type := POSIX.Invalid_FD;
@@ -161,9 +153,9 @@ is
       Deadline      : Time := Time_Last;
       Scratch_Body  : HTTP2.Types.Octet_Array
         (1 .. HTTP2_Router.Types.Max_Request_Body_Size) := [others => 0];
-      Scratch_Resp  : HTTP2.Types.Octet_Array (1 .. App.Max_JSON_Resp_Bytes) :=
-        [others => 0];
-      Scratch_PG    : PG_Wire.Types.Octet_Array (1 .. App.Max_DB_Query_Bytes)
+      Scratch_Resp  : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Router.Types.Max_Response_Body_Size) := [others => 0];
+      Scratch_PG    : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes)
         := [others => 0];
    end record;
 
@@ -1030,6 +1022,86 @@ is
       Srv.Bookends.On_Response_Emit (Resp);
    end Notify_Response_Emit;
 
+   procedure Default_On_Request
+     (Match           : HTTP2_Router.Dispatch.Match_Result;
+      Head            : HTTP2_Router.Types.Request_Head;
+      Request_Body    : HTTP2.Types.Octet_Array;
+      Body_Overflowed : Boolean;
+      Action          : out Handler_Action;
+      Resp_Headers    : out HTTP2.HPACK.Field_List;
+      Resp_Body       : out HTTP2.Types.Octet_Array;
+      Resp_Body_Len   : out Natural;
+      HTTP_Status     : out HTTP2_Router.Types.HTTP_Status_Code;
+      PG_Query        : in out PG_Wire.Types.Octet_Array;
+      PG_Query_Len    : out PG_Wire.Types.Byte_Count;
+      Query_Tag       : out Interfaces.Unsigned_32)
+   is
+      pragma Unreferenced (Match, Request_Body, Body_Overflowed, PG_Query);
+      Head_Only : constant Boolean :=
+        (Head.Method = HTTP2_Router.Types.Method_HEAD);
+   begin
+      Action       := Action_Respond;
+      PG_Query_Len := 0;
+      Query_Tag    := 0;
+      HTTP_Status  := HTTP2_Router.Types.Status_404_Not_Found;
+      App.Build_Service_Error_Response
+        (HTTP_Status, "not_found", Head_Only,
+         Resp_Headers, Resp_Body, Resp_Body_Len);
+   end Default_On_Request;
+
+   procedure Default_On_DB_Reply
+     (Query_Tag     : Interfaces.Unsigned_32;
+      PG_Bytes      : PG_Wire.Types.Octet_Array;
+      Head_Only     : Boolean;
+      Resp_Headers  : out HTTP2.HPACK.Field_List;
+      Resp_Body     : out HTTP2.Types.Octet_Array;
+      Resp_Body_Len : out Natural;
+      HTTP_Status   : out HTTP2_Router.Types.HTTP_Status_Code)
+   is
+      pragma Unreferenced (Query_Tag, PG_Bytes);
+   begin
+      HTTP_Status := HTTP2_Router.Types.Status_500_Internal_Server_Error;
+      App.Build_Service_Error_Response
+        (HTTP_Status, "db_handler_unconfigured", Head_Only,
+         Resp_Headers, Resp_Body, Resp_Body_Len);
+   end Default_On_DB_Reply;
+
+   procedure Ensure_Probe_Routes
+     (Table : in out HTTP2_Router.Dispatch.Route_Table);
+
+   procedure Ensure_Probe_Routes
+     (Table : in out HTTP2_Router.Dispatch.Route_Table)
+   is
+      M  : HTTP2_Router.Dispatch.Match_Result;
+      OK : Boolean;
+   begin
+      HTTP2_Router.Dispatch.Match_Route
+        (Table,
+         HTTP2_Router.Types.Method_GET,
+         HTTP2_Router.Types.Make_Path ("/healthz"),
+         False,
+         M);
+      if M.Outcome /= HTTP2_Router.Dispatch.Match_OK
+        or else M.Target /= HTTP2_Router.Dispatch.Target_Health_Live
+      then
+         HTTP2_Router.Dispatch.Add_Route
+           (Table, HTTP2_Router.Health.Liveness_Route, OK);
+      end if;
+
+      HTTP2_Router.Dispatch.Match_Route
+        (Table,
+         HTTP2_Router.Types.Method_GET,
+         HTTP2_Router.Types.Make_Path ("/readyz"),
+         False,
+         M);
+      if M.Outcome /= HTTP2_Router.Dispatch.Match_OK
+        or else M.Target /= HTTP2_Router.Dispatch.Target_Health_Ready
+      then
+         HTTP2_Router.Dispatch.Add_Route
+           (Table, HTTP2_Router.Health.Readiness_Route, OK);
+      end if;
+   end Ensure_Probe_Routes;
+
    procedure Dispatch_Matched_Request
      (Srv        : Server_Access;
       Conn_Idx   : Positive;
@@ -1044,12 +1116,12 @@ is
       C         : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
       Head_Only : constant Boolean :=
         (Head.Method = HTTP2_Router.Types.Method_HEAD);
+      Action    : Handler_Action;
       Hdrs      : HTTP2.HPACK.Field_List;
       Resp_Len  : Natural;
       Code      : HTTP2_Router.Types.HTTP_Status_Code;
       PG_Last   : PG_Wire.Types.Byte_Count;
-      D_Stat    : PG_Data.Types.Data_Status;
-      Ready_DB  : Boolean;
+      Q_Tag     : Interfaces.Unsigned_32;
       Accepted  : Boolean;
       Disp_Buf  : HTTP2.Types.Octet_Array
         (1 .. HTTP2_Router.Dispatch.Max_Dispatch_Error_Body_Size);
@@ -1064,121 +1136,53 @@ is
          Notify_Response_Emit
            (Srv, SID, Head.Method, Head.Path, Match.HTTP_Status,
             Unsigned_64 (Resp_Len));
-      elsif Match.Handler = App.Handler_Root then
-         App.Handle_Root
-           (Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
+         return;
+      end if;
+
+      Srv.Handlers.On_Request
+        (Match           => Match,
+         Head            => Head,
+         Request_Body    => Srv.Scratch_Body (1 .. Body_Len),
+         Body_Overflowed => Overflow,
+         Action          => Action,
+         Resp_Headers    => Hdrs,
+         Resp_Body       => Srv.Scratch_Resp,
+         Resp_Body_Len   => Resp_Len,
+         HTTP_Status     => Code,
+         PG_Query        => Srv.Scratch_PG,
+         PG_Query_Len    => PG_Last,
+         Query_Tag       => Q_Tag);
+
+      if Action = Action_Respond then
          Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
          Emit_Access_Log
            (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
          Notify_Response_Emit
            (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
-      elsif Match.Handler = App.Handler_Options then
-         App.Handle_Options (Hdrs, Resp_Len);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-         Emit_Access_Log
-           (Meta, Started_At, 204, Unsigned_64 (Resp_Len));
-         Notify_Response_Emit
-           (Srv, SID, Head.Method, Head.Path,
-            HTTP2_Router.Types.Status_204_No_Content, Unsigned_64 (Resp_Len));
-      elsif Match.Handler = App.Handler_Echo then
-         App.Handle_Echo
-           (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-            Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-         Emit_Access_Log
-           (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-         Notify_Response_Emit
-           (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
-      elsif Match.Handler = App.Handler_DB_Ping then
-         App.Encode_DB_Ping_Query (Srv.Scratch_PG, PG_Last, D_Stat);
-         if D_Stat /= PG_Data.Types.Data_OK then
+      else
+         PG_Driver.Submit_Query
+           (Srv.PG, Conn_Idx, SID, Q_Tag, Head_Only,
+            Srv.Scratch_PG, PG_Last, Accepted);
+         if Accepted then
+            C.Pending_DB := C.Pending_DB + 1;
+            Record_DB_Log
+              (Srv, Conn_Idx, SID, Head.Method, Head.Path, Meta, Started_At);
+         else
             Logger.Log_Event
               (Logger.Severity_ERROR, "db_error",
-               "Failed to encode DB ping query");
+               "Database unavailable for query");
             App.Build_Service_Error_Response
-              (HTTP2_Router.Types.Status_500_Internal_Server_Error,
-               "db_encode_failed", Head_Only,
+              (HTTP2_Router.Types.Status_503_Service_Unavailable,
+               "db_unavailable", Head_Only,
                Hdrs, Srv.Scratch_Resp, Resp_Len);
             Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
             Emit_Access_Log
-              (Meta, Started_At, 500, Unsigned_64 (Resp_Len));
+              (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
             Notify_Response_Emit
               (Srv, SID, Head.Method, Head.Path,
-               HTTP2_Router.Types.Status_500_Internal_Server_Error,
+               HTTP2_Router.Types.Status_503_Service_Unavailable,
                Unsigned_64 (Resp_Len));
-         else
-            PG_Driver.Submit_Query
-              (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Ping, Head_Only,
-               Srv.Scratch_PG, PG_Last, Accepted);
-            if Accepted then
-               C.Pending_DB := C.Pending_DB + 1;
-               Record_DB_Log
-                 (Srv, Conn_Idx, SID, Head.Method, Head.Path,
-                  Meta, Started_At);
-            else
-               Logger.Log_Event
-                 (Logger.Severity_ERROR, "db_error",
-                  "Database unavailable for ping query");
-               App.Build_Service_Error_Response
-                 (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                  "db_unavailable", Head_Only,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-               Notify_Response_Emit
-                 (Srv, SID, Head.Method, Head.Path,
-                  HTTP2_Router.Types.Status_503_Service_Unavailable,
-                  Unsigned_64 (Resp_Len));
-            end if;
          end if;
-      elsif Match.Handler = App.Handler_DB_Echo then
-         App.Prepare_DB_Echo_Query
-           (Head, Srv.Scratch_Body (1 .. Body_Len), Overflow,
-            Srv.Scratch_PG, PG_Last, Ready_DB,
-            Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-         if not Ready_DB then
-            Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-            Emit_Access_Log
-              (Meta, Started_At, Natural (Code), Unsigned_64 (Resp_Len));
-            Notify_Response_Emit
-              (Srv, SID, Head.Method, Head.Path, Code, Unsigned_64 (Resp_Len));
-         else
-            PG_Driver.Submit_Query
-              (Srv.PG, Conn_Idx, SID, PG_Driver.Query_Echo, Head_Only,
-               Srv.Scratch_PG, PG_Last, Accepted);
-            if Accepted then
-               C.Pending_DB := C.Pending_DB + 1;
-               Record_DB_Log
-                 (Srv, Conn_Idx, SID, Head.Method, Head.Path,
-                  Meta, Started_At);
-            else
-               Logger.Log_Event
-                 (Logger.Severity_ERROR, "db_error",
-                  "Database unavailable for echo query");
-               App.Build_Service_Error_Response
-                 (HTTP2_Router.Types.Status_503_Service_Unavailable,
-                  "db_unavailable", Head_Only,
-                  Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-               Emit_Access_Log
-                 (Meta, Started_At, 503, Unsigned_64 (Resp_Len));
-               Notify_Response_Emit
-                 (Srv, SID, Head.Method, Head.Path,
-                  HTTP2_Router.Types.Status_503_Service_Unavailable,
-                  Unsigned_64 (Resp_Len));
-            end if;
-         end if;
-      else
-         App.Build_Service_Error_Response
-           (HTTP2_Router.Types.Status_404_Not_Found,
-            "not_found", Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len);
-         Send_Buffered (C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
-         Emit_Access_Log
-           (Meta, Started_At, 404, Unsigned_64 (Resp_Len));
-         Notify_Response_Emit
-           (Srv, SID, Head.Method, Head.Path,
-            HTTP2_Router.Types.Status_404_Not_Found, Unsigned_64 (Resp_Len));
       end if;
    end Dispatch_Matched_Request;
 
@@ -1367,15 +1371,14 @@ is
                Send_Buffered
                  (C, Reply.Stream_ID, Hdrs, Srv.Scratch_Resp, Resp_Len);
             else
-               if Reply.Kind = PG_Driver.Query_Ping then
-                  App.Decode_DB_Ping_Response
-                    (Reply.Resp_Buf (1 .. Reply.Resp_Len),
-                     Reply.Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               else
-                  App.Decode_DB_Echo_Response
-                    (Reply.Resp_Buf (1 .. Reply.Resp_Len),
-                     Reply.Head_Only, Hdrs, Srv.Scratch_Resp, Resp_Len, Code);
-               end if;
+               Srv.Handlers.On_DB_Reply
+                 (Query_Tag     => Reply.Query_Tag,
+                  PG_Bytes      => Reply.Resp_Buf (1 .. Reply.Resp_Len),
+                  Head_Only     => Reply.Head_Only,
+                  Resp_Headers  => Hdrs,
+                  Resp_Body     => Srv.Scratch_Resp,
+                  Resp_Body_Len => Resp_Len,
+                  HTTP_Status   => Code);
                Send_Buffered
                  (C, Reply.Stream_ID, Hdrs, Srv.Scratch_Resp, Resp_Len);
             end if;
@@ -1601,6 +1604,8 @@ is
 
    procedure Run
      (Cfg      : Runtime_Config;
+      Routes   : HTTP2_Router.Dispatch.Route_Table;
+      Handlers : App_Handlers   := Default_Handlers;
       OK       : out Boolean;
       Bookends : Outer_Bookends := Default_Bookends)
    is
@@ -1632,7 +1637,9 @@ is
       OK := False;
       Srv.Cfg      := Cfg;
       Srv.Bookends := Bookends;
-      App.Build_Route_Table (Srv.Table);
+      Srv.Handlers := Handlers;
+      Srv.Table    := Routes;
+      Ensure_Probe_Routes (Srv.Table);
       App.Client_Rate_Table.Initialize (Srv.Limiter);
 
       POSIX.Setup_Shutdown_Signal_FD (Srv.Sig_FD, Sig_OK);

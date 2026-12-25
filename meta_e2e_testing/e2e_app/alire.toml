@@ -1,0 +1,31 @@
+name = "e2e_app"
+description = "Minimal E2E runner linking http2_webserver for PostgreSQL 19 tests"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["http2", "e2e", "postgres", "spark"]
+
+project-files = ["e2e_app.gpr"]
+executables = ["e2e_app"]
+
+[[depends-on]]
+http2 = "*"
+http2_router = "*"
+http2_webserver = "*"
+json_binder = "*"
+json_parser = "*"
+pg_wire = "*"
+pg_data = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+http2 = { path = "../../http2" }
+http2_router = { path = "../../http2_router" }
+http2_webserver = { path = "../../http2_webserver" }
+json_binder = { path = "../../json_binder" }
+json_parser = { path = "../../json_parser" }
+pg_wire = { path = "../../postgres_wire_protocol_pg18_and_later" }
+pg_data = { path = "../../postgres_data_access" }

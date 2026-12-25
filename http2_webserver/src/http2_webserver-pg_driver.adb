@@ -1,12 +1,12 @@
 --  Implementation of HTTP2_Webserver.PG_Driver (SPARK_Mode => Off).
 
-with Interfaces;
 with Interfaces.C;
 with PG_Wire.Codec;
 with PG_Wire.Crypto;
 with PG_Wire.Backend;
 with PG_Wire.Frontend;
 with PG_Pooler.Wire;
+with HTTP2_Webserver.App;
 with HTTP2_Webserver.Logger;
 
 package body HTTP2_Webserver.PG_Driver
@@ -33,7 +33,7 @@ is
      (Drv       : Driver_Access;
       HTTP_Conn : Positive;
       Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
-      Kind      : DB_Query_Kind;
+      Query_Tag : Query_Tag_Type;
       Head_Only : Boolean;
       Status    : HTTP2_Router.Types.HTTP_Status_Code;
       Code      : String);
@@ -105,7 +105,7 @@ is
      (Drv       : Driver_Access;
       HTTP_Conn : Positive;
       Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
-      Kind      : DB_Query_Kind;
+      Query_Tag : Query_Tag_Type;
       Head_Only : Boolean;
       Status    : HTTP2_Router.Types.HTTP_Status_Code;
       Code      : String)
@@ -119,7 +119,7 @@ is
 
       R.HTTP_Conn     := HTTP_Conn;
       R.Stream_ID     := Stream_ID;
-      R.Kind          := Kind;
+      R.Query_Tag     := Query_Tag;
       R.Head_Only     := Head_Only;
       R.Service_Error := True;
       R.HTTP_Status   := Status;
@@ -148,7 +148,7 @@ is
 
       if Q.Resp_Overflow then
          Enqueue_Error_Reply
-           (Drv, Q.HTTP_Conn, Q.Stream_ID, Q.Kind, Q.Head_Only,
+           (Drv, Q.HTTP_Conn, Q.Stream_ID, Q.Query_Tag, Q.Head_Only,
             HTTP2_Router.Types.Status_500_Internal_Server_Error,
             "db_response_too_large");
          return;
@@ -156,7 +156,7 @@ is
 
       Drv.Replies (Drv.Reply_Tail).HTTP_Conn     := Q.HTTP_Conn;
       Drv.Replies (Drv.Reply_Tail).Stream_ID     := Q.Stream_ID;
-      Drv.Replies (Drv.Reply_Tail).Kind          := Q.Kind;
+      Drv.Replies (Drv.Reply_Tail).Query_Tag     := Q.Query_Tag;
       Drv.Replies (Drv.Reply_Tail).Head_Only     := Q.Head_Only;
       Drv.Replies (Drv.Reply_Tail).Service_Error := False;
       Drv.Replies (Drv.Reply_Tail).HTTP_Status   :=
@@ -339,7 +339,7 @@ is
                     (Drv,
                      Drv.Queries (Q_Idx).HTTP_Conn,
                      Drv.Queries (Q_Idx).Stream_ID,
-                     Drv.Queries (Q_Idx).Kind,
+                     Drv.Queries (Q_Idx).Query_Tag,
                      Drv.Queries (Q_Idx).Head_Only,
                      HTTP2_Router.Types.Status_503_Service_Unavailable,
                      "db_backend_disconnected");
@@ -472,7 +472,7 @@ is
             then
                if not Q.Orphaned then
                   Enqueue_Error_Reply
-                    (Drv, Q.HTTP_Conn, Q.Stream_ID, Q.Kind, Q.Head_Only,
+                    (Drv, Q.HTTP_Conn, Q.Stream_ID, Q.Query_Tag, Q.Head_Only,
                      HTTP2_Router.Types.Status_500_Internal_Server_Error,
                      "db_frame_invalid");
                end if;
@@ -496,7 +496,7 @@ is
                         if not Q.Orphaned then
                            Enqueue_Error_Reply
                              (Drv, Q.HTTP_Conn, Q.Stream_ID,
-                              Q.Kind, Q.Head_Only,
+                              Q.Query_Tag, Q.Head_Only,
                               HTTP2_Router.Types
                                 .Status_503_Service_Unavailable,
                               "db_backend_missing");
@@ -525,7 +525,7 @@ is
                      if not Q.Orphaned then
                         Enqueue_Error_Reply
                           (Drv, Q.HTTP_Conn, Q.Stream_ID,
-                           Q.Kind, Q.Head_Only,
+                           Q.Query_Tag, Q.Head_Only,
                            HTTP2_Router.Types.Status_503_Service_Unavailable,
                            "db_pool_busy");
                      end if;
@@ -541,7 +541,7 @@ is
                      if not Q.Orphaned then
                         Enqueue_Error_Reply
                           (Drv, Q.HTTP_Conn, Q.Stream_ID,
-                           Q.Kind, Q.Head_Only,
+                           Q.Query_Tag, Q.Head_Only,
                            HTTP2_Router.Types.Status_503_Service_Unavailable,
                            "db_pool_error");
                      end if;
@@ -811,7 +811,7 @@ is
                      declare
                         Q : Query_Slot renames Drv.Queries (Q_Idx);
                      begin
-                        if Frame_Len <= App.Max_DB_Resp_Bytes - Q.Resp_Len then
+                        if Frame_Len <= Max_DB_Resp_Bytes - Q.Resp_Len then
                            Q.Resp_Buf
                              (Q.Resp_Len + 1 .. Q.Resp_Len + Frame_Len) :=
                              B.Rx_Buf (1 .. Frame_Len);
@@ -855,7 +855,7 @@ is
                                 (Drv,
                                  Drv.Queries (Q_Idx).HTTP_Conn,
                                  Drv.Queries (Q_Idx).Stream_ID,
-                                 Drv.Queries (Q_Idx).Kind,
+                                 Drv.Queries (Q_Idx).Query_Tag,
                                  Drv.Queries (Q_Idx).Head_Only,
                                  HTTP2_Router.Types
                                    .Status_503_Service_Unavailable,
@@ -935,7 +935,7 @@ is
      (Drv       : Driver_Access;
       HTTP_Conn : Positive;
       Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
-      Kind      : DB_Query_Kind;
+      Query_Tag : Query_Tag_Type;
       Head_Only : Boolean;
       Wire_Req  : PG_Wire.Types.Octet_Array;
       Req_Len   : Natural;
@@ -950,7 +950,7 @@ is
       if not Drv.Enabled
         or else PG_Pooler.Pool.Active_Server_Count (Drv.Pool) = 0
         or else Req_Len = 0
-        or else Req_Len > App.Max_DB_Query_Bytes
+        or else Req_Len > Max_DB_Query_Bytes
       then
          return;
       end if;
@@ -982,7 +982,7 @@ is
       Drv.Queries (Q_Idx).PG_Client     := C_Id;
       Drv.Queries (Q_Idx).HTTP_Conn     := HTTP_Conn;
       Drv.Queries (Q_Idx).Stream_ID     := Stream_ID;
-      Drv.Queries (Q_Idx).Kind          := Kind;
+      Drv.Queries (Q_Idx).Query_Tag     := Query_Tag;
       Drv.Queries (Q_Idx).Head_Only     := Head_Only;
       Drv.Queries (Q_Idx).Req_Buf (1 .. Req_Len) :=
         Wire_Req (Wire_Req'First .. Wire_Req'First + Req_Len - 1);

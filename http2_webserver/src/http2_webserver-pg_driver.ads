@@ -3,6 +3,7 @@
 --  Strictly isolated at the I/O boundary (SPARK_Mode => Off).
 
 with Ada.Real_Time;
+with Interfaces;
 with HTTP2.Types;
 with HTTP2_Router.Types;
 with HTTP2_Router.Health;
@@ -11,28 +12,27 @@ with PG_Wire.Auth;
 with PG_Wire.Session;
 with PG_Pooler.Types;
 with PG_Pooler.Pool;
-with HTTP2_Webserver.App;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.POSIX;
 
 package HTTP2_Webserver.PG_Driver
   with SPARK_Mode => Off
 is
-   type DB_Query_Kind is (Query_Ping, Query_Echo);
+   subtype Query_Tag_Type is Interfaces.Unsigned_32;
 
    type Completed_Reply is record
-      HTTP_Conn     : Positive                           := 1;
-      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID     := 1;
-      Kind          : DB_Query_Kind                      := Query_Ping;
-      Head_Only     : Boolean                            := False;
-      Service_Error : Boolean                            := False;
+      HTTP_Conn     : Positive                            := 1;
+      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID      := 1;
+      Query_Tag     : Query_Tag_Type                      := 0;
+      Head_Only     : Boolean                             := False;
+      Service_Error : Boolean                             := False;
       HTTP_Status   : HTTP2_Router.Types.HTTP_Status_Code :=
         HTTP2_Router.Types.Status_503_Service_Unavailable;
-      Error_Code    : String (1 .. 32)                   := [others => ' '];
-      Error_Len     : Natural                            := 0;
-      Resp_Buf      : PG_Wire.Types.Octet_Array (1 .. App.Max_DB_Resp_Bytes) :=
-        [others => 0];
-      Resp_Len      : Natural                            := 0;
+      Error_Code    : String (1 .. 32)                    := [others => ' '];
+      Error_Len     : Natural                             := 0;
+      Resp_Buf      : PG_Wire.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_DB_Resp_Bytes)   := [others => 0];
+      Resp_Len      : Natural                             := 0;
    end record;
 
    type Driver_State is limited private;
@@ -56,7 +56,7 @@ is
      (Drv       : Driver_Access;
       HTTP_Conn : Positive;
       Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
-      Kind      : DB_Query_Kind;
+      Query_Tag : Query_Tag_Type;
       Head_Only : Boolean;
       Wire_Req  : PG_Wire.Types.Octet_Array;
       Req_Len   : Natural;
@@ -133,14 +133,14 @@ private
       PG_Client     : PG_Pooler.Types.Client_Id      := 1;
       HTTP_Conn     : Positive                       := 1;
       Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID := 1;
-      Kind          : DB_Query_Kind                  := Query_Ping;
+      Query_Tag     : Query_Tag_Type                 := 0;
       Head_Only     : Boolean                        := False;
-      Req_Buf       : PG_Wire.Types.Octet_Array (1 .. App.Max_DB_Query_Bytes)
-        := [others => 0];
+      Req_Buf       : PG_Wire.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_DB_Query_Bytes) := [others => 0];
       Req_Len       : Natural                        := 0;
       Req_Offset    : Natural                        := 0;
-      Resp_Buf      : PG_Wire.Types.Octet_Array (1 .. App.Max_DB_Resp_Bytes)
-        := [others => 0];
+      Resp_Buf      : PG_Wire.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_DB_Resp_Bytes)  := [others => 0];
       Resp_Len      : Natural                        := 0;
       Resp_Overflow : Boolean                        := False;
    end record;

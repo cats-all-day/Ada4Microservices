@@ -28,7 +28,7 @@ from typing import Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 COMPOSE_FILE = SCRIPT_DIR / "compose.yaml"
-SERVER_BIN = REPO_ROOT / "http2_webserver" / "bin" / "http2_webserver"
+SERVER_BIN = SCRIPT_DIR / "e2e_app" / "bin" / "e2e_app"
 DEFAULT_PROJECT = "ada4m_pg19_e2e"
 
 # HTTP/2 constants (RFC 9113)
@@ -713,13 +713,29 @@ def detect_engine(preferred: Optional[str]) -> str:
 def ensure_binary(engine: str, rebuild: bool, env: dict[str, str]) -> None:
     if SERVER_BIN.exists() and not rebuild:
         return
-    print(f"[build] Building http2_webserver via localhost/spark-ada-env:latest ...")
+    print(f"[build] Building e2e_app (linking http2_webserver) via localhost/spark-ada-env:latest ...")
     cmd = [
         engine, "run", "--rm",
         "-v", f"{REPO_ROOT}:/workspace",
         "localhost/spark-ada-env:latest",
         "bash", "-c",
-        "cd /workspace/http2_webserver && alr -n build -- -gnatwae -gnatyg -gnat2022",
+        (
+            "set -e; mkdir -p /tmp/ws/meta_e2e_testing; "
+            "for d in app_auth http2 http2_router http2_webserver json_binder json_parser "
+            "postgres_connection_pooler postgres_data_access "
+            "postgres_wire_protocol_pg18_and_later rate_limiter; do "
+            "mkdir -p /tmp/ws/$d; "
+            "cp -a /workspace/$d/src /workspace/$d/*.gpr /workspace/$d/alire.toml /tmp/ws/$d/; "
+            "done; "
+            "mkdir -p /tmp/ws/meta_e2e_testing/e2e_app; "
+            "cp -a /workspace/meta_e2e_testing/e2e_app/src "
+            "/workspace/meta_e2e_testing/e2e_app/e2e_app.gpr "
+            "/workspace/meta_e2e_testing/e2e_app/alire.toml /tmp/ws/meta_e2e_testing/e2e_app/; "
+            "cd /tmp/ws/meta_e2e_testing/e2e_app && "
+            "alr -n build -- -gnatwae -gnatyg -gnat2022 && "
+            "mkdir -p /workspace/meta_e2e_testing/e2e_app/bin && "
+            "cp -f bin/e2e_app /workspace/meta_e2e_testing/e2e_app/bin/e2e_app"
+        ),
     ]
     subprocess.run(cmd, env=env, check=True)
     if not SERVER_BIN.exists():
