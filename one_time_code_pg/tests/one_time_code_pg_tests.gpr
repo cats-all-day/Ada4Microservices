@@ -1,0 +1,25 @@
+with "../one_time_code_pg.gpr";
+with "one_time_code.gpr";
+with "pg_wire.gpr";
+with "pg_data.gpr";
+
+project One_Time_Code_PG_Tests is
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("test_one_time_code_pg.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("-j0");
+   end Prove;
+
+end One_Time_Code_PG_Tests;

@@ -1,8 +1,5 @@
 with "../one_time_code.gpr";
-with "pg_wire.gpr";
-with "pg_data.gpr";
-with "app_session_management.gpr";
-with "http2.gpr";
+with "crypto.gpr";
 
 project One_Time_Code_Tests is
 

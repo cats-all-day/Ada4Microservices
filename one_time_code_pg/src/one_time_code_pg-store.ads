@@ -8,14 +8,58 @@ with PG_Data.Values;
 with PG_Data.CRUD_SQL;
 with PG_Data.Query;
 with PG_Data.Repository;
-with App_Session_Management.Types;
+with Interfaces;
 with One_Time_Code.Types;      use One_Time_Code.Types;
 with One_Time_Code.Challenges; use One_Time_Code.Challenges;
 
-package One_Time_Code.Store
+package One_Time_Code_PG.Store
   with SPARK_Mode => On
 is
+   use type Interfaces.Integer_64;
    use type PG_Data.Types.Data_Status;
+
+   --  Seconds between Unix epoch (1970-01-01) and PG epoch (2000-01-01).
+   PG_Epoch_Offset_Seconds : constant Interfaces.Integer_64 := 946_684_800;
+   PG_Epoch_Offset_Micros  : constant Interfaces.Integer_64 :=
+     946_684_800_000_000;
+   Micros_Per_Second       : constant Interfaces.Integer_64 := 1_000_000;
+
+   --  9999-12-31T23:59:59Z; guarantees safe microsecond multiplication.
+   Max_PG_Unix_Seconds : constant Timestamp_Seconds := 253_402_300_799;
+
+   Max_PG_Micros : constant Interfaces.Integer_64 :=
+     (Max_PG_Unix_Seconds - PG_Epoch_Offset_Seconds) * Micros_Per_Second;
+   Min_PG_Micros : constant Interfaces.Integer_64 :=
+     -PG_Epoch_Offset_Micros;
+
+   procedure Unix_Seconds_To_PG_Micros
+     (Seconds : Timestamp_Seconds;
+      Micros  : out Interfaces.Integer_64;
+      Status  : out OTP_Status)
+     with Contract_Cases =>
+       (Seconds <= Max_PG_Unix_Seconds =>
+          Status = Status_OK
+          and then Micros =
+            (Seconds - PG_Epoch_Offset_Seconds) * Micros_Per_Second
+          and then Micros >= Min_PG_Micros
+          and then Micros <= Max_PG_Micros,
+        Seconds > Max_PG_Unix_Seconds =>
+          Status = Status_Timestamp_Overflow
+          and then Micros = 0);
+
+   procedure PG_Micros_To_Unix_Seconds
+     (Micros  : Interfaces.Integer_64;
+      Seconds : out Timestamp_Seconds;
+      Status  : out OTP_Status)
+     with Post =>
+       (if Status = Status_OK then
+          Micros >= Min_PG_Micros
+          and then Micros <= Max_PG_Micros
+          and then Seconds <= Max_PG_Unix_Seconds
+          and then
+            (Seconds - PG_Epoch_Offset_Seconds) * Micros_Per_Second = Micros
+        else
+          Seconds = 0);
 
    Default_Schema_Name : constant PG_Data.Types.Bounded_Ident :=
      (Length => 6,
@@ -236,7 +280,7 @@ is
       Output  : in out PG_Wire.Types.Octet_Array;
       Last    : out PG_Wire.Types.Byte_Count;
       Status  : out PG_Data.Types.Data_Status)
-     with Pre  => App_Session_Management.Types.Is_Valid_Subject (Subject),
+     with Pre  => Is_Valid_Subject (Subject),
           Post =>
             (if Status = PG_Data.Types.Data_OK then
                Last >= 41 and then Last <= Output'Length
@@ -272,4 +316,4 @@ is
    function Map_PG_Outcome
      (Outcome : PG_Data.Types.Operation_Outcome) return OTP_Status;
 
-end One_Time_Code.Store;
+end One_Time_Code_PG.Store;

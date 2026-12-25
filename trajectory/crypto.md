@@ -32,3 +32,8 @@
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (481/481 checks proved, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (25 passed, 0 failed — FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA-256, PBKDF2-HMAC-SHA-256, RFC 1321 MD5, strict RFC 4648 Base64, strict unpadded RFC 4648 §5 Base64URL, hex encoding, constant-time equality)
+
+### Milestone 2 — Strengthen `Base64URL_Encode_Unpadded` Postcondition (PASS)
+- **Change:** Added biconditional `Is_OK (Status) = (Input'Length <= Max_Base64_Input_Length and then Output'Length >= Base64URL_Encoded_Length (Input'Length))` to `Crypto.Encoding.Base64URL_Encode_Unpadded` so callers (e.g., `One_Time_Code.Codes.Derive_Magic_Token`) can prove unconditional success for valid fixed-size buffers.
+- **Build & Test:** PASS (25/25 passed)
+- **GNATprove (`crypto-encoding.adb`):** PASS (**336/336 checks proved**, 0 unproved, 0 warnings)

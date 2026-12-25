@@ -1,6 +1,4 @@
-with "pg_wire.gpr";
-with "pg_data.gpr";
-with "app_session_management.gpr";
+with "crypto.gpr";
 
 library project One_Time_Code is
 

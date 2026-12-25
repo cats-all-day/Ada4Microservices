@@ -1,12 +1,10 @@
 --  Implementation of One_Time_Code.Codes.
 
-with App_Session_Management.Types;
-with App_Session_Management.Tokens;
+with Crypto.Encoding;
 
 package body One_Time_Code.Codes
   with SPARK_Mode => On
 is
-   use type App_Session_Management.Types.Session_Status;
 
    function Read_U32_BE
      (Entropy    : Secret_Entropy_Bytes;
@@ -98,12 +96,12 @@ is
 
          Digit := Val mod 10;
          Tmp_Code.Data (Pos) :=
-           PG_Wire.Types.Octet (Character'Pos ('0') + Natural (Digit));
+           Crypto.Types.Octet (Character'Pos ('0') + Natural (Digit));
          Val := Val / 10;
       end loop;
 
       Code   := Tmp_Code;
-      Hash   := PG_Wire.Crypto.SHA256 (Code.Data (1 .. Code.Length));
+      Hash   := Crypto.SHA256.Digest (Code.Data (1 .. Code.Length));
       Status := Status_OK;
    end Derive_Numeric_OTP;
 
@@ -113,41 +111,35 @@ is
       Hash    : out Code_Hash;
       Status  : out OTP_Status)
    is
-      Tmp_Tok  : App_Session_Management.Types.Bounded_Token;
-      Tmp_Hash : App_Session_Management.Types.Token_Hash;
-      S_Stat   : App_Session_Management.Types.Session_Status;
-      Tmp_Out  : Bounded_Secret := Empty_Secret;
+      Tmp_Out : Bounded_Secret := Empty_Secret;
+      Last    : Crypto.Types.Byte_Count;
+      C_Stat  : Crypto.Types.Crypto_Status;
    begin
       Token := Empty_Secret;
       Hash  := Zero_Hash;
 
-      App_Session_Management.Tokens.Derive_Token
-        (Entropy => Entropy,
-         Token   => Tmp_Tok,
-         Hash    => Tmp_Hash,
-         Status  => S_Stat);
+      if Is_All_Zero_Secret_Entropy (Entropy) then
+         Status := Status_Invalid_Argument;
+         return;
+      end if;
 
-      if S_Stat /= App_Session_Management.Types.Status_OK then
+      Crypto.Encoding.Base64URL_Encode_Unpadded
+        (Input  => Entropy,
+         Output => Tmp_Out.Data,
+         Last   => Last,
+         Status => C_Stat);
+
+      if not Crypto.Types.Is_OK (C_Stat)
+        or else Last /= Magic_Token_Length
+      then
          Status := Status_Invalid_Argument;
          return;
       end if;
 
       Tmp_Out.Length := Magic_Token_Length;
-      for I in 1 .. Magic_Token_Length loop
-         Tmp_Out.Data (I) := Tmp_Tok.Data (I);
-         pragma Loop_Invariant
-           (for all K in 1 .. I =>
-              Tmp_Out.Data (K) = Tmp_Tok.Data (K)
-              and then Is_Base64URL_Byte (Tmp_Out.Data (K)));
-      end loop;
-
-      pragma Assert
-        (Tmp_Out.Data (1 .. Magic_Token_Length) =
-           Tmp_Tok.Data (1 .. Magic_Token_Length));
-
-      Token  := Tmp_Out;
-      Hash   := Tmp_Hash;
-      Status := Status_OK;
+      Token          := Tmp_Out;
+      Hash           := Crypto.SHA256.Digest (Token.Data (1 .. Token.Length));
+      Status         := Status_OK;
    end Derive_Magic_Token;
 
    procedure Derive_Secret
@@ -180,7 +172,7 @@ is
       end if;
 
       Hash   :=
-        PG_Wire.Crypto.SHA256 (Raw_Secret.Data (1 .. Raw_Secret.Length));
+        Crypto.SHA256.Digest (Raw_Secret.Data (1 .. Raw_Secret.Length));
       Status := Status_OK;
    end Hash_Secret;
 
@@ -196,20 +188,21 @@ is
       end if;
 
       Candidate :=
-        PG_Wire.Crypto.SHA256 (Raw_Secret.Data (1 .. Raw_Secret.Length));
-      return PG_Wire.Crypto.Constant_Time_Equal (Candidate, Expected_Hash);
+        Crypto.SHA256.Digest (Raw_Secret.Data (1 .. Raw_Secret.Length));
+      return Crypto.Constant_Time.Constant_Time_Equal
+        (Candidate, Expected_Hash);
    end Verify_Secret_Hash;
 
    procedure Hash_To_Hex
      (Hash : Code_Hash;
       Hex  : out Code_Hash_Hex)
    is
-      Last   : PG_Wire.Types.Byte_Count;
-      W_Stat : PG_Wire.Types.Wire_Status;
+      Last   : Crypto.Types.Byte_Count;
+      C_Stat : Crypto.Types.Crypto_Status;
    begin
       Hex := [others => 0];
-      PG_Wire.Crypto.To_Hex_Lower (Hash, Hex, Last, W_Stat);
-      if not PG_Wire.Types.Is_OK (W_Stat)
+      Crypto.Encoding.To_Hex_Lower (Hash, Hex, Last, C_Stat);
+      if not Crypto.Types.Is_OK (C_Stat)
         or else Last /= Hash_Hex_Length
       then
          Hex := [others => 0];

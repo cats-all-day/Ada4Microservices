@@ -83,15 +83,17 @@ is
       Status : out Crypto_Status)
      with Always_Terminates,
           Post =>
-       (if Is_OK (Status) then
-          Input'Length <= Max_Base64_Input_Length
-          and then Last = Base64URL_Encoded_Length (Input'Length)
-          and then Output'Length >= Last
-          and then
-            (for all I in 0 .. Last - 1 =>
-               Is_Base64URL_Byte (Output (Output'First + I)))
-        else
-          Last = 0);
+       Is_OK (Status) =
+         (Input'Length <= Max_Base64_Input_Length
+          and then Output'Length >= Base64URL_Encoded_Length (Input'Length))
+       and then
+         (if Is_OK (Status) then
+            Last = Base64URL_Encoded_Length (Input'Length)
+            and then
+              (for all I in 0 .. Last - 1 =>
+                 Is_Base64URL_Byte (Output (Output'First + I)))
+          else
+            Last = 0);
 
    procedure Base64URL_Decode_Unpadded
      (Input  : Octet_Array;

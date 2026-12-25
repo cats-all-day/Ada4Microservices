@@ -1,11 +1,12 @@
 --  Challenge ID generation (RFC 9562 UUIDv4), unbiased 6-digit numeric OTP
 --  derivation via rejection sampling, magic-link token derivation via
---  App_Session_Management.Tokens, SHA-256 hashing, constant-time equality,
+--  Crypto.Encoding Base64URL, SHA-256 hashing, constant-time equality,
 --  lowercase hex formatting, and explicit zeroization.
 
 with Interfaces;
-with PG_Wire.Types;
-with PG_Wire.Crypto;
+with Crypto.Types;
+with Crypto.SHA256;
+with Crypto.Constant_Time;
 with One_Time_Code.Types; use One_Time_Code.Types;
 
 package One_Time_Code.Codes
@@ -13,7 +14,7 @@ package One_Time_Code.Codes
 is
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_32;
-   use type PG_Wire.Types.Octet_Array;
+   use type Crypto.Types.Octet_Array;
 
    --  Rejection sampling parameters for zero modulo bias over 0 .. 999_999.
    --  4_294 * 1_000_000 = 4_294_000_000 <= 2**32 - 1.
@@ -72,11 +73,11 @@ is
           Status = Status_OK
           and then Is_Valid_Numeric_OTP (Code)
           and then
-            Hash = PG_Wire.Crypto.SHA256 (Code.Data (1 .. Code.Length)));
+            Hash = Crypto.SHA256.Digest (Code.Data (1 .. Code.Length)));
 
-   --  Derives a 43-character URL-safe opaque magic-link token by reusing
-   --  App_Session_Management.Tokens.Derive_Token and computes its SHA-256
-   --  digest. Rejects all-zero entropy.
+   --  Derives a 43-character URL-safe opaque magic-link token via unpadded
+   --  Base64URL (Crypto.Encoding) and computes its SHA-256 digest. Rejects
+   --  all-zero entropy.
    procedure Derive_Magic_Token
      (Entropy : Secret_Entropy_Bytes;
       Token   : out Bounded_Secret;
@@ -88,7 +89,7 @@ is
          (if Status = Status_OK then
             Is_Valid_Magic_Token (Token)
             and then
-              Hash = PG_Wire.Crypto.SHA256 (Token.Data (1 .. Token.Length))
+              Hash = Crypto.SHA256.Digest (Token.Data (1 .. Token.Length))
           else
             Status = Status_Invalid_Argument
             and then Token = Empty_Secret
@@ -116,7 +117,7 @@ is
           Status = Status_OK
           and then Is_Valid_Secret (Kind, Secret)
           and then
-            Hash = PG_Wire.Crypto.SHA256 (Secret.Data (1 .. Secret.Length)));
+            Hash = Crypto.SHA256.Digest (Secret.Data (1 .. Secret.Length)));
 
    --  Validates secret syntax for Kind and computes its SHA-256 digest.
    procedure Hash_Secret
@@ -129,15 +130,15 @@ is
        and then
          (if Status = Status_OK then
             Hash =
-              PG_Wire.Crypto.SHA256 (Raw_Secret.Data (1 .. Raw_Secret.Length))
+              Crypto.SHA256.Digest (Raw_Secret.Data (1 .. Raw_Secret.Length))
           else
             Hash = Zero_Hash);
 
-   --  Constant-time digest comparison delegating to PG_Wire.Crypto.
+   --  Constant-time digest comparison delegating to Crypto.Constant_Time.
    function Hashes_Equal
      (Left  : Code_Hash;
       Right : Code_Hash) return Boolean
-   is (PG_Wire.Crypto.Constant_Time_Equal (Left, Right))
+   is (Crypto.Constant_Time.Constant_Time_Equal (Left, Right))
      with Post => Hashes_Equal'Result = (Left = Right);
 
    --  Validates Raw_Secret syntax and checks SHA256(Raw_Secret) matches
@@ -150,7 +151,7 @@ is
        Verify_Secret_Hash'Result =
          (Is_Valid_Secret (Kind, Raw_Secret)
           and then
-            PG_Wire.Crypto.SHA256
+            Crypto.SHA256.Digest
               (Raw_Secret.Data (1 .. Raw_Secret.Length)) = Expected_Hash);
 
    --  Formats a 32-byte SHA-256 hash as 64 lowercase hex ASCII bytes.

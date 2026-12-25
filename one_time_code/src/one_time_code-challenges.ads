@@ -3,8 +3,7 @@
 --  with lockout enforcement, single-use consumption, and optional zeroization.
 
 with Interfaces;
-with PG_Wire.Types;
-with App_Session_Management.Types;
+with Crypto.Types;
 with One_Time_Code.Types; use One_Time_Code.Types;
 with One_Time_Code.Codes; use One_Time_Code.Codes;
 
@@ -12,8 +11,7 @@ package One_Time_Code.Challenges
   with Pure, SPARK_Mode => On
 is
    use type Interfaces.Integer_64;
-   use type PG_Wire.Types.Octet_Array;
-   use type App_Session_Management.Types.Bounded_Subject;
+   use type Crypto.Types.Octet_Array;
 
    type Challenge_Policy is record
       TTL_Seconds  : Positive_Duration_Seconds := 600;
@@ -55,7 +53,7 @@ is
 
    function Challenge_Invariant (C : Challenge_Record) return Boolean is
      (Is_Non_Zero_Id (C.Id)
-      and then App_Session_Management.Types.Is_Valid_Subject (C.Subject)
+      and then Is_Valid_Subject (C.Subject)
       and then C.Expires_At > C.Created_At
       and then C.Attempt_Count <= C.Max_Attempts
       and then
@@ -209,7 +207,6 @@ is
       Status           : out OTP_Status)
      with Post =>
        Presented_Secret = Empty_Secret
-       and then Status /= Status_Session_Error
        and then
          (if Status = Status_OK then
             Needs_Persist

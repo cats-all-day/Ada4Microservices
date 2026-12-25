@@ -156,3 +156,18 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **3,076 / 3,076 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`.
 - **Test (`alr -n test`):** PASS.
+
+
+### Iteration (Decouple & split) — `Test_One_Time_Code`
+- **Gate:** `test` (after library `build` PASS with 0 warnings, 0 errors)
+- **Check / Message:** `test_one_time_code.adb:34:01: (style) multiple blank lines [-gnatyu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Extra blank line after `Check` procedure when splitting out PG wire helpers and `Test_Store`/`Test_Handoff`.
+- **Fix / Diff Summary:** Removed duplicate blank line in `one_time_code/tests/src/test_one_time_code.adb`.
+- **Outcome:** Pending re-run.
+
+### Milestone (Decoupled & Split) — `one_time_code` -> `crypto` only (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**173/173 checks proved**, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`ALL ONE_TIME_CODE TESTS PASSED` — `Test_Types`, `Test_Codes`, `Test_Challenges`)
+- **Decoupling:** Removed `One_Time_Code.Handoff` and all dependencies on `app_session_management`, `http2`, `pg_wire`, and `pg_data`; depends solely on `crypto`.

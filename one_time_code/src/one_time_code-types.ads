@@ -2,10 +2,8 @@
 --  and secret predicates for One_Time_Code.
 
 with Interfaces;
-with PG_Wire.Types;
-with PG_Wire.Crypto;
-with PG_Data.Types;
-with App_Session_Management.Types;
+with Crypto.Types;
+with Crypto.Encoding;
 
 package One_Time_Code.Types
   with Pure, SPARK_Mode => On
@@ -16,9 +14,9 @@ is
 
    --  Static bounds guaranteeing zero heap allocation and overflow-free proof.
    OTP_Code_Length       : constant := 6;
-   Magic_Token_Length    : constant :=
-     App_Session_Management.Types.Token_Text_Length;
+   Magic_Token_Length    : constant := 43;
    Max_Secret_Length     : constant := 64;
+   Max_Subject_Length    : constant := 128;
    Id_Entropy_Length     : constant := 16;
    Secret_Entropy_Length : constant := 32;
    Hash_Digest_Bytes     : constant := 32;
@@ -28,27 +26,58 @@ is
    subtype Attempt_Count_Type is Natural range 0 .. Max_Allowed_Attempts;
    subtype Max_Attempts_Type is Positive range 1 .. Max_Allowed_Attempts;
 
+   --  Unix epoch seconds (non-negative, overflow-checked).
    subtype Timestamp_Seconds is
-     App_Session_Management.Types.Timestamp_Seconds;
+     Interfaces.Integer_64 range 0 .. Interfaces.Integer_64'Last;
    subtype Duration_Seconds is
-     App_Session_Management.Types.Duration_Seconds;
+     Interfaces.Integer_64 range 0 .. Interfaces.Integer_64'Last;
    subtype Positive_Duration_Seconds is
-     App_Session_Management.Types.Positive_Duration_Seconds;
-   subtype Bounded_Subject is App_Session_Management.Types.Bounded_Subject;
-   subtype Bounded_Metadata is App_Session_Management.Types.Bounded_Metadata;
+     Interfaces.Integer_64 range 1 .. Interfaces.Integer_64'Last;
 
-   subtype Challenge_Id is PG_Data.Types.UUID_Bytes;
+   function Is_Visible_ASCII_No_Space
+     (B : Crypto.Types.Octet) return Boolean
+   is (B >= 16#21# and then B <= 16#7E#);
+
+   --  Bounded subject/user identifier.
+   subtype Subject_Length_Type is Natural range 0 .. Max_Subject_Length;
+   subtype Subject_Index_Type is Positive range 1 .. Max_Subject_Length;
+   subtype Subject_Buffer is Crypto.Types.Octet_Array (Subject_Index_Type);
+
+   type Bounded_Subject is record
+      Data   : Subject_Buffer      := [others => 0];
+      Length : Subject_Length_Type := 0;
+   end record;
+
+   Empty_Subject : constant Bounded_Subject :=
+     (Data => [others => 0], Length => 0);
+
+   function Is_Valid_Subject (Subj : Bounded_Subject) return Boolean is
+     (Subj.Length >= 1
+      and then
+        (for all I in 1 .. Subj.Length =>
+           Is_Visible_ASCII_No_Space (Subj.Data (I))));
+
+   function Make_Subject (S : String) return Bounded_Subject
+     with Pre  => S'Length <= Max_Subject_Length,
+          Post => Make_Subject'Result.Length = S'Length
+                  and then
+                    (for all I in 1 .. S'Length =>
+                       Make_Subject'Result.Data (I) =
+                         Crypto.Types.Octet
+                           (Character'Pos (S (S'First + (I - 1)))));
+
+   subtype Challenge_Id is Crypto.Types.Octet_Array (1 .. Id_Entropy_Length);
    Zero_Challenge_Id : constant Challenge_Id := [others => 0];
 
    subtype Id_Entropy_Bytes is
-     PG_Wire.Types.Octet_Array (1 .. Id_Entropy_Length);
+     Crypto.Types.Octet_Array (1 .. Id_Entropy_Length);
    subtype Secret_Entropy_Bytes is
-     PG_Wire.Types.Octet_Array (1 .. Secret_Entropy_Length);
+     Crypto.Types.Octet_Array (1 .. Secret_Entropy_Length);
 
-   subtype Code_Hash is PG_Wire.Crypto.SHA256_Digest;
+   subtype Code_Hash is Crypto.Types.SHA256_Digest;
    Zero_Hash : constant Code_Hash := [others => 0];
    subtype Code_Hash_Hex is
-     PG_Wire.Types.Octet_Array (1 .. Hash_Hex_Length);
+     Crypto.Types.Octet_Array (1 .. Hash_Hex_Length);
 
    type Challenge_Kind is (Kind_Numeric_OTP, Kind_Magic_Token);
 
@@ -67,15 +96,14 @@ is
       Status_Challenge_Expired,
       Status_Code_Mismatch,
       Status_Challenge_Not_Found,
-      Status_Store_Error,
-      Status_Session_Error);
+      Status_Store_Error);
 
    function Is_OK (S : OTP_Status) return Boolean is (S = Status_OK);
 
    --  Bounded raw OTP code or magic-link token buffer.
    subtype Secret_Length_Type is Natural range 0 .. Max_Secret_Length;
    subtype Secret_Index_Type is Positive range 1 .. Max_Secret_Length;
-   subtype Secret_Buffer is PG_Wire.Types.Octet_Array (Secret_Index_Type);
+   subtype Secret_Buffer is Crypto.Types.Octet_Array (Secret_Index_Type);
 
    type Bounded_Secret is record
       Data   : Secret_Buffer      := [others => 0];
@@ -91,21 +119,17 @@ is
                   and then
                     (for all I in 1 .. S'Length =>
                        Make_Secret'Result.Data (I) =
-                         PG_Wire.Types.Octet
+                         Crypto.Types.Octet
                            (Character'Pos (S (S'First + (I - 1)))));
 
    function Is_Non_Zero_Id (Id : Challenge_Id) return Boolean is
      (for some I in Id'Range => Id (I) /= 0);
 
-   function Is_ASCII_Digit (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_ASCII_Digit (B : Crypto.Types.Octet) return Boolean is
      (B >= Character'Pos ('0') and then B <= Character'Pos ('9'));
 
-   function Is_Base64URL_Byte (B : PG_Wire.Types.Octet) return Boolean is
-     ((B >= Character'Pos ('A') and then B <= Character'Pos ('Z'))
-      or else (B >= Character'Pos ('a') and then B <= Character'Pos ('z'))
-      or else (B >= Character'Pos ('0') and then B <= Character'Pos ('9'))
-      or else B = Character'Pos ('-')
-      or else B = Character'Pos ('_'));
+   function Is_Base64URL_Byte (B : Crypto.Types.Octet) return Boolean
+     renames Crypto.Encoding.Is_Base64URL_Byte;
 
    function Is_Valid_Numeric_OTP (Secret : Bounded_Secret) return Boolean is
      (Secret.Length = OTP_Code_Length
