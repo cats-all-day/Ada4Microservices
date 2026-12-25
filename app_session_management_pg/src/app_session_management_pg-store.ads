@@ -11,7 +11,7 @@ with PG_Data.Repository;
 with App_Session_Management.Types;     use App_Session_Management.Types;
 with App_Session_Management.Lifecycle; use App_Session_Management.Lifecycle;
 
-package App_Session_Management.Store
+package App_Session_Management_PG.Store
   with SPARK_Mode => On
 is
    use type Interfaces.Integer_64;
@@ -280,4 +280,4 @@ is
    function Map_PG_Outcome
      (Outcome : PG_Data.Types.Operation_Outcome) return Session_Status;
 
-end App_Session_Management.Store;
+end App_Session_Management_PG.Store;

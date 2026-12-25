@@ -3,7 +3,7 @@
 --  idempotent revocation, and atomic session rotation.
 
 with Interfaces;
-with PG_Wire.Types;
+with Crypto.Types;
 with App_Session_Management.Types;  use App_Session_Management.Types;
 with App_Session_Management.Tokens; use App_Session_Management.Tokens;
 
@@ -11,7 +11,7 @@ package App_Session_Management.Lifecycle
   with Pure, SPARK_Mode => On
 is
    use type Interfaces.Integer_64;
-   use type PG_Wire.Types.Octet_Array;
+   use type Crypto.Types.Octet_Array;
 
    type Session_Policy is record
       Absolute_TTL_Seconds      : Positive_Duration_Seconds := 86_400;

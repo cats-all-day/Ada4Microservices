@@ -3,20 +3,21 @@
 --  formatting, and explicit zeroization.
 
 with Interfaces;
-with PG_Wire.Types;
-with PG_Wire.Crypto;
+with Crypto.Types;
+with Crypto.SHA256;
+with Crypto.Constant_Time;
 with App_Session_Management.Types; use App_Session_Management.Types;
 
 package App_Session_Management.Tokens
   with Pure, SPARK_Mode => On
 is
    use type Interfaces.Unsigned_8;
-   use type PG_Wire.Types.Octet_Array;
+   use type Crypto.Types.Octet_Array;
 
    subtype Entropy_Bytes is
-     PG_Wire.Types.Octet_Array (1 .. Token_Entropy_Bytes);
+     Crypto.Types.Octet_Array (1 .. Token_Entropy_Bytes);
 
-   function Is_Base64URL_Byte (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_Base64URL_Byte (B : Crypto.Types.Octet) return Boolean is
      ((B >= Character'Pos ('A') and then B <= Character'Pos ('Z'))
       or else (B >= Character'Pos ('a') and then B <= Character'Pos ('z'))
       or else (B >= Character'Pos ('0') and then B <= Character'Pos ('9'))
@@ -46,9 +47,9 @@ is
          (if Status = Status_OK then
             Is_Valid_Token (Token)
             and then
-              PG_Wire.Crypto.Constant_Time_Equal
+              Crypto.Constant_Time.Constant_Time_Equal
                 (Hash,
-                 PG_Wire.Crypto.SHA256 (Token.Data (1 .. Token.Length)))
+                 Crypto.SHA256.Digest (Token.Data (1 .. Token.Length)))
           else
             Token.Length = 0
             and then Hash = Zero_Hash);
@@ -62,18 +63,18 @@ is
        (Status = Status_OK) = Is_Valid_Token (Raw_Token)
        and then
          (if Status = Status_OK then
-            PG_Wire.Crypto.Constant_Time_Equal
+            Crypto.Constant_Time.Constant_Time_Equal
               (Hash,
-               PG_Wire.Crypto.SHA256
+               Crypto.SHA256.Digest
                  (Raw_Token.Data (1 .. Raw_Token.Length)))
           else
             Hash = Zero_Hash);
 
-   --  Constant-time digest comparison delegating to PG_Wire.Crypto.
+   --  Constant-time digest comparison delegating to Crypto.Constant_Time.
    function Hashes_Equal
      (Left  : Token_Hash;
       Right : Token_Hash) return Boolean
-   is (PG_Wire.Crypto.Constant_Time_Equal (Left, Right))
+   is (Crypto.Constant_Time.Constant_Time_Equal (Left, Right))
      with Post => Hashes_Equal'Result = (Left = Right);
 
    --  Validates Raw_Token syntax and verifies SHA256(Raw_Token) matches
@@ -85,7 +86,7 @@ is
        Verify_Token_Hash'Result =
          (Is_Valid_Token (Raw_Token)
           and then
-            PG_Wire.Crypto.SHA256
+            Crypto.SHA256.Digest
               (Raw_Token.Data (1 .. Raw_Token.Length)) = Expected_Hash);
 
    --  Formats a 32-byte SHA-256 token hash as 64 lowercase hex ASCII bytes.

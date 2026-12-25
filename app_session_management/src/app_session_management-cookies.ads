@@ -3,7 +3,7 @@
 --  HTTP/2 Field_List), prefix/SameSite invariants, and header-injection guard.
 
 with Interfaces;
-with PG_Wire.Types;
+with Crypto.Types;
 with HTTP2.HPACK;
 with App_Session_Management.Types; use App_Session_Management.Types;
 
@@ -67,7 +67,7 @@ is
       Same_Site  => SameSite_Strict);
 
    --  RFC 9110 Section 5.6.2 token character (tchar).
-   function Is_Token_Char (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_Token_Char (B : Crypto.Types.Octet) return Boolean is
      ((B >= Character'Pos ('a') and then B <= Character'Pos ('z'))
       or else (B >= Character'Pos ('A') and then B <= Character'Pos ('Z'))
       or else (B >= Character'Pos ('0') and then B <= Character'Pos ('9'))
@@ -81,7 +81,7 @@ is
       or else B = Character'Pos ('~'));
 
    --  RFC 6265 Section 4.1.1 cookie-octet.
-   function Is_Cookie_Octet (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_Cookie_Octet (B : Crypto.Types.Octet) return Boolean is
      (B = 16#21#
       or else (B >= 16#23# and then B <= 16#2B#)
       or else (B >= 16#2D# and then B <= 16#3A#)
@@ -89,12 +89,12 @@ is
       or else (B >= 16#5D# and then B <= 16#7E#));
 
    --  Path attribute char: printable ASCII excluding CTL, ';', and space.
-   function Is_Path_Char (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_Path_Char (B : Crypto.Types.Octet) return Boolean is
      (B >= 16#21# and then B <= 16#7E# and then B /= Character'Pos (';'));
 
    --  Domain attribute char: ASCII hostname characters (letters, digits,
    --  '-', '.').
-   function Is_Domain_Char (B : PG_Wire.Types.Octet) return Boolean is
+   function Is_Domain_Char (B : Crypto.Types.Octet) return Boolean is
      ((B >= Character'Pos ('a') and then B <= Character'Pos ('z'))
       or else (B >= Character'Pos ('A') and then B <= Character'Pos ('Z'))
       or else (B >= Character'Pos ('0') and then B <= Character'Pos ('9'))
@@ -173,7 +173,7 @@ is
    --  target cookie. Scans the entire header (never early-returns on match)
    --  so trailing malformations and duplicates are always rejected.
    procedure Parse_Cookie_Header
-     (Header_Value : PG_Wire.Types.Octet_Array;
+     (Header_Value : Crypto.Types.Octet_Array;
       Target_Name  : Bounded_Cookie_Name;
       Token        : out Bounded_Token;
       Status       : out Session_Status)

@@ -158,3 +158,25 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **2,548 / 2,548 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`.
 - **Test (`alr -n test`):** PASS.
+
+
+### Iteration (Split to storage-agnostic crate) — `Test_App_Session_Management`
+- **Gate:** `test` (after library `build` PASS with 0 warnings, 0 errors)
+- **Check / Message:** `test_app_session_management.adb:56:04: error: declarations mixed with statements` (truncated `Set_Cookie_Equals` body during test split)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Line-range slice while splitting `Test_Store` out into `app_session_management_pg` omitted the closing `return True; end Set_Cookie_Equals;` of `Set_Cookie_Equals`.
+- **Fix / Diff Summary:** Restored `return True; end Set_Cookie_Equals;` in `test_app_session_management.adb` and removed the stray `end Set_Cookie_Equals;` line in `test_app_session_management_pg.adb`.
+- **Outcome:** Pending re-run.
+
+### Iteration (Split to storage-agnostic crate, #2) — `Test_App_Session_Management`
+- **Gate:** `test`
+- **Check / Message:** `test_app_session_management.adb:380:22: error: "From_String" not declared in "Types"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Test_Cookies` previously used `PG_Wire.Types.From_String` to construct byte slices for cookie header tests; `Crypto.Types` does not define `From_String`.
+- **Fix / Diff Summary:** Added a local `From_String (S : String) return Crypto.Types.Octet_Array` helper in `test_app_session_management.adb` and replaced `Crypto.Types.From_String` calls with it.
+- **Outcome:** Pending re-run.
+
+### Milestone (Storage-Agnostic Split) — `app_session_management` -> `crypto`, `http2` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**547/547 checks proved**, 0 unproved, 0 warnings)
+- **Test (`alr -n test`):** PASS (`ALL TESTS PASSED` — `Test_Types`, `Test_Tokens`, `Test_Lifecycle`, `Test_Cookies`, `Test_Flow`)

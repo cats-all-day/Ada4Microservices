@@ -95,7 +95,7 @@ is
    end Prepare_Lookup_From_Headers;
 
    procedure Prepare_Lookup_From_Cookie
-     (Cookie_Header : PG_Wire.Types.Octet_Array;
+     (Cookie_Header : Crypto.Types.Octet_Array;
       Cookie_Cfg    : Cookie_Config;
       Raw_Token     : out Bounded_Token;
       Lookup_Hash   : out Token_Hash;

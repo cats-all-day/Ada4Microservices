@@ -1,5 +1,7 @@
 --  Implementation of App_Session_Management.Tokens.
 
+with Crypto.Encoding;
+
 package body App_Session_Management.Tokens
   with SPARK_Mode => On
 is
@@ -7,7 +9,7 @@ is
 
    subtype B64URL_Index is Interfaces.Unsigned_8 range 0 .. 63;
 
-   B64URL_Alphabet : constant array (B64URL_Index) of PG_Wire.Types.Octet :=
+   B64URL_Alphabet : constant array (B64URL_Index) of Crypto.Types.Octet :=
      [16#41#, 16#42#, 16#43#, 16#44#, 16#45#, 16#46#, 16#47#, 16#48#,
       16#49#, 16#4A#, 16#4B#, 16#4C#, 16#4D#, 16#4E#, 16#4F#, 16#50#,
       16#51#, 16#52#, 16#53#, 16#54#, 16#55#, 16#56#, 16#57#, 16#58#,
@@ -17,10 +19,10 @@ is
       16#77#, 16#78#, 16#79#, 16#7A#, 16#30#, 16#31#, 16#32#, 16#33#,
       16#34#, 16#35#, 16#36#, 16#37#, 16#38#, 16#39#, 16#2D#, 16#5F#];
 
-   function Encode_Sextet (V : B64URL_Index) return PG_Wire.Types.Octet
+   function Encode_Sextet (V : B64URL_Index) return Crypto.Types.Octet
      with Post => Is_Base64URL_Byte (Encode_Sextet'Result);
 
-   function Encode_Sextet (V : B64URL_Index) return PG_Wire.Types.Octet is
+   function Encode_Sextet (V : B64URL_Index) return Crypto.Types.Octet is
    begin
       return B64URL_Alphabet (V);
    end Encode_Sextet;
@@ -89,7 +91,7 @@ is
       Token.Data (43) := Encode_Sextet (S2);
       Token.Length    := Token_Text_Length;
 
-      Hash   := PG_Wire.Crypto.SHA256 (Token.Data (1 .. Token.Length));
+      Hash   := Crypto.SHA256.Digest (Token.Data (1 .. Token.Length));
       Status := Status_OK;
    end Derive_Token;
 
@@ -105,7 +107,7 @@ is
          return;
       end if;
 
-      Hash   := PG_Wire.Crypto.SHA256 (Raw_Token.Data (1 .. Raw_Token.Length));
+      Hash   := Crypto.SHA256.Digest (Raw_Token.Data (1 .. Raw_Token.Length));
       Status := Status_OK;
    end Hash_Token;
 
@@ -120,20 +122,21 @@ is
       end if;
 
       Candidate :=
-        PG_Wire.Crypto.SHA256 (Raw_Token.Data (1 .. Raw_Token.Length));
-      return PG_Wire.Crypto.Constant_Time_Equal (Candidate, Expected_Hash);
+        Crypto.SHA256.Digest (Raw_Token.Data (1 .. Raw_Token.Length));
+      return Crypto.Constant_Time.Constant_Time_Equal
+        (Candidate, Expected_Hash);
    end Verify_Token_Hash;
 
    procedure Hash_To_Hex
      (Hash : Token_Hash;
       Hex  : out Token_Hash_Hex)
    is
-      Last   : PG_Wire.Types.Byte_Count;
-      Status : PG_Wire.Types.Wire_Status;
+      Last   : Crypto.Types.Byte_Count;
+      Status : Crypto.Types.Crypto_Status;
    begin
       Hex := [others => 0];
-      PG_Wire.Crypto.To_Hex_Lower (Hash, Hex, Last, Status);
-      if not PG_Wire.Types.Is_OK (Status)
+      Crypto.Encoding.To_Hex_Lower (Hash, Hex, Last, Status);
+      if not Crypto.Types.Is_OK (Status)
         or else Last /= Hash_Hex_Length
       then
          Hex := [others => 0];

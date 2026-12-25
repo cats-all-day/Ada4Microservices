@@ -1,6 +1,5 @@
 with "../app_session_management.gpr";
-with "pg_wire.gpr";
-with "pg_data.gpr";
+with "crypto.gpr";
 with "http2.gpr";
 
 project App_Session_Management_Tests is

@@ -11,14 +11,12 @@ tags = ["session", "cookies", "http2", "sans-io", "spark", "verification"]
 project-files = ["app_session_management.gpr"]
 
 [[depends-on]]
-pg_wire = "*"
-pg_data = "*"
+crypto = "*"
 http2 = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
-pg_wire = { path = "../postgres_wire_protocol_pg18_and_later" }
-pg_data = { path = "../postgres_data_access" }
+crypto = { path = "../crypto" }
 http2 = { path = "../http2" }
 
 [[actions]]

@@ -2,71 +2,31 @@
 
 with Ada.Text_IO;                     use Ada.Text_IO;
 with Interfaces;
-with PG_Wire.Types;
-with PG_Wire.Crypto;
-with PG_Wire.Codec;
-with PG_Data.Types;
-with PG_Data.Schema;
-with PG_Data.CRUD_SQL;
+with Crypto.Types;
+with Crypto.SHA256;
 with HTTP2.Types;
 with HTTP2.HPACK;
 with App_Session_Management.Types;     use App_Session_Management.Types;
 with App_Session_Management.Tokens;    use App_Session_Management.Tokens;
 with App_Session_Management.Lifecycle; use App_Session_Management.Lifecycle;
 with App_Session_Management.Cookies;   use App_Session_Management.Cookies;
-with App_Session_Management.Store;     use App_Session_Management.Store;
 with App_Session_Management.Flow;      use App_Session_Management.Flow;
 
 procedure Test_App_Session_Management is
-   use type Interfaces.Integer_32;
    use type Interfaces.Integer_64;
    use type Interfaces.Unsigned_8;
-   use type Interfaces.Unsigned_64;
-   use type PG_Wire.Types.Octet_Array;
-   use type PG_Data.Types.Data_Status;
-   use type PG_Data.Types.Operation_Outcome;
-   use type PG_Data.Schema.Schema_Validation_Kind;
+   use type Crypto.Types.Octet_Array;
    use type HTTP2.Types.Octet_Array;
 
    procedure Check (Cond : Boolean; Msg : String);
+   function From_String (S : String) return Crypto.Types.Octet_Array;
    function Set_Cookie_Equals
      (Header   : Bounded_Set_Cookie;
       Expected : String) return Boolean;
-   procedure Append_Frame
-     (Buf     : in out PG_Wire.Types.Octet_Array;
-      Pos     : in out PG_Wire.Types.Byte_Count;
-      Tag     : PG_Wire.Types.Octet;
-      Payload : PG_Wire.Types.Octet_Array);
-   procedure Append_Ready
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tx  : PG_Wire.Types.Transaction_Status);
-   procedure Append_Cmd_Complete
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tag : String);
-   procedure Append_Session_Row_Desc
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count);
-   procedure Append_Session_Data_Row
-     (Buf      : in out PG_Wire.Types.Octet_Array;
-      Pos      : in out PG_Wire.Types.Byte_Count;
-      Hash     : PG_Wire.Types.Octet_Array;
-      Subject  : String;
-      Created  : Interfaces.Integer_64;
-      Seen     : Interfaces.Integer_64;
-      Expires  : Interfaces.Integer_64;
-      Abs_Exp  : Interfaces.Integer_64;
-      Revoked  : Boolean;
-      Rev_Null : Boolean;
-      Rev_At   : Interfaces.Integer_64;
-      Meta_Has : Boolean;
-      Meta_Str : String);
    procedure Test_Types;
    procedure Test_Tokens;
    procedure Test_Lifecycle;
    procedure Test_Cookies;
-   procedure Test_Store;
    procedure Test_Flow;
 
    procedure Check (Cond : Boolean; Msg : String) is
@@ -76,6 +36,16 @@ procedure Test_App_Session_Management is
          raise Program_Error with Msg;
       end if;
    end Check;
+
+   function From_String (S : String) return Crypto.Types.Octet_Array is
+      Res : Crypto.Types.Octet_Array (1 .. S'Length) := [others => 0];
+   begin
+      for I in 0 .. S'Length - 1 loop
+         Res (1 + I) :=
+           Crypto.Types.Octet (Character'Pos (S (S'First + I)));
+      end loop;
+      return Res;
+   end From_String;
 
    function Set_Cookie_Equals
      (Header   : Bounded_Set_Cookie;
@@ -87,7 +57,7 @@ procedure Test_App_Session_Management is
       end if;
       for I in 1 .. Expected'Length loop
          if Header.Data (I) /=
-           PG_Wire.Types.Octet
+           Crypto.Types.Octet
              (Character'Pos (Expected (Expected'First + (I - 1))))
          then
             return False;
@@ -96,187 +66,14 @@ procedure Test_App_Session_Management is
       return True;
    end Set_Cookie_Equals;
 
-   procedure Append_Frame
-     (Buf     : in out PG_Wire.Types.Octet_Array;
-      Pos     : in out PG_Wire.Types.Byte_Count;
-      Tag     : PG_Wire.Types.Octet;
-      Payload : PG_Wire.Types.Octet_Array)
-   is
-      Off : constant PG_Wire.Types.Byte_Index := Buf'First + Pos;
-   begin
-      PG_Wire.Codec.Write_Typed_Header (Buf, Off, Tag, Payload'Length);
-      if Payload'Length > 0 then
-         Buf (Off + 5 .. Off + 4 + Payload'Length) := Payload;
-      end if;
-      Pos := Pos + 5 + Payload'Length;
-   end Append_Frame;
-
-   procedure Append_Ready
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tx  : PG_Wire.Types.Transaction_Status)
-   is
-      Pay : constant PG_Wire.Types.Octet_Array (1 .. 1) :=
-        [1 => PG_Wire.Types.To_Wire (Tx)];
-   begin
-      Append_Frame (Buf, Pos, PG_Wire.Types.Backend_Tag_Ready_For_Query, Pay);
-   end Append_Ready;
-
-   procedure Append_Cmd_Complete
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count;
-      Tag : String)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 128) := [others => 0];
-      Nxt : PG_Wire.Types.Cursor_Index;
-      W   : PG_Wire.Types.Wire_Status;
-   begin
-      PG_Wire.Codec.Encode_CString
-        (PG_Wire.Types.From_String (Tag), Pay, 1, Nxt, W);
-      Check (PG_Wire.Types.Is_OK (W), "cmd complete tag");
-      Append_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Command_Complete,
-         Pay (1 .. Nxt - 1));
-   end Append_Cmd_Complete;
-
-   procedure Append_Session_Row_Desc
-     (Buf : in out PG_Wire.Types.Octet_Array;
-      Pos : in out PG_Wire.Types.Byte_Count)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 1024) := [others => 0];
-      P   : PG_Wire.Types.Cursor_Index := 3;
-      Nxt : PG_Wire.Types.Cursor_Index;
-      W   : PG_Wire.Types.Wire_Status;
-   begin
-      PG_Wire.Codec.Encode_Int16 (Pay, 1, 9);
-      for I in 1 .. 9 loop
-         declare
-            Col : PG_Data.CRUD_SQL.Entity_Metadata renames
-              Session_Table_Metadata;
-            Nm  : PG_Data.Types.Bounded_Ident renames Col.Columns (I).Name;
-         begin
-            PG_Wire.Codec.Encode_CString
-              (Nm.Data (1 .. Nm.Length), Pay, P, Nxt, W);
-            Check (PG_Wire.Types.Is_OK (W), "row desc name");
-            P := Nxt;
-            PG_Wire.Codec.Encode_UInt32 (Pay, P, 0);
-            PG_Wire.Codec.Encode_Int16 (Pay, P + 4, Interfaces.Integer_16 (I));
-            PG_Wire.Codec.Encode_UInt32
-              (Pay, P + 6, Col.Columns (I).Expected_OID);
-            PG_Wire.Codec.Encode_Int16 (Pay, P + 10, 4);
-            PG_Wire.Codec.Encode_Int32 (Pay, P + 12, -1);
-            PG_Wire.Codec.Encode_Int16
-              (Pay, P + 16,
-               PG_Wire.Types.To_Wire (PG_Wire.Types.Format_Binary));
-            P := P + 18;
-         end;
-      end loop;
-      Append_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Row_Description,
-         Pay (1 .. P - 1));
-   end Append_Session_Row_Desc;
-
-   procedure Append_Session_Data_Row
-     (Buf      : in out PG_Wire.Types.Octet_Array;
-      Pos      : in out PG_Wire.Types.Byte_Count;
-      Hash     : PG_Wire.Types.Octet_Array;
-      Subject  : String;
-      Created  : Interfaces.Integer_64;
-      Seen     : Interfaces.Integer_64;
-      Expires  : Interfaces.Integer_64;
-      Abs_Exp  : Interfaces.Integer_64;
-      Revoked  : Boolean;
-      Rev_Null : Boolean;
-      Rev_At   : Interfaces.Integer_64;
-      Meta_Has : Boolean;
-      Meta_Str : String)
-   is
-      Pay : PG_Wire.Types.Octet_Array (1 .. 1024) := [others => 0];
-      P   : PG_Wire.Types.Cursor_Index := 3;
-      Sub : constant PG_Wire.Types.Octet_Array :=
-        PG_Wire.Types.From_String (Subject);
-   begin
-      PG_Wire.Codec.Encode_Int16 (Pay, 1, 9);
-
-      --  1: token_hash
-      PG_Wire.Codec.Encode_Int32 (Pay, P, Interfaces.Integer_32 (Hash'Length));
-      P := P + 4;
-      if Hash'Length > 0 then
-         Pay (P .. P + Hash'Length - 1) := Hash;
-         P := P + Hash'Length;
-      end if;
-
-      --  2: subject
-      PG_Wire.Codec.Encode_Int32 (Pay, P, Interfaces.Integer_32 (Sub'Length));
-      P := P + 4;
-      if Sub'Length > 0 then
-         Pay (P .. P + Sub'Length - 1) := Sub;
-         P := P + Sub'Length;
-      end if;
-
-      --  3..6: timestamps
-      PG_Wire.Codec.Encode_Int32 (Pay, P, 8);
-      PG_Wire.Codec.Encode_Int64 (Pay, P + 4, Created);
-      P := P + 12;
-
-      PG_Wire.Codec.Encode_Int32 (Pay, P, 8);
-      PG_Wire.Codec.Encode_Int64 (Pay, P + 4, Seen);
-      P := P + 12;
-
-      PG_Wire.Codec.Encode_Int32 (Pay, P, 8);
-      PG_Wire.Codec.Encode_Int64 (Pay, P + 4, Expires);
-      P := P + 12;
-
-      PG_Wire.Codec.Encode_Int32 (Pay, P, 8);
-      PG_Wire.Codec.Encode_Int64 (Pay, P + 4, Abs_Exp);
-      P := P + 12;
-
-      --  7: revoked
-      PG_Wire.Codec.Encode_Int32 (Pay, P, 1);
-      Pay (P + 4) := (if Revoked then 1 else 0);
-      P := P + 5;
-
-      --  8: revoked_at
-      if Rev_Null then
-         PG_Wire.Codec.Encode_Int32 (Pay, P, -1);
-         P := P + 4;
-      else
-         PG_Wire.Codec.Encode_Int32 (Pay, P, 8);
-         PG_Wire.Codec.Encode_Int64 (Pay, P + 4, Rev_At);
-         P := P + 12;
-      end if;
-
-      --  9: metadata
-      if not Meta_Has then
-         PG_Wire.Codec.Encode_Int32 (Pay, P, -1);
-         P := P + 4;
-      else
-         declare
-            M : constant PG_Wire.Types.Octet_Array :=
-              PG_Wire.Types.From_String (Meta_Str);
-         begin
-            PG_Wire.Codec.Encode_Int32
-              (Pay, P, Interfaces.Integer_32 (M'Length));
-            P := P + 4;
-            if M'Length > 0 then
-               Pay (P .. P + M'Length - 1) := M;
-               P := P + M'Length;
-            end if;
-         end;
-      end if;
-
-      Append_Frame
-        (Buf, Pos, PG_Wire.Types.Backend_Tag_Data_Row, Pay (1 .. P - 1));
-   end Append_Session_Data_Row;
-
    procedure Test_Types is
       R      : Timestamp_Seconds;
       S      : Session_Status;
       Subj   : Bounded_Subject;
       Meta   : Bounded_Metadata;
-      PG_Buf : constant PG_Wire.Types.Octet_Array (1 .. 4) := [1, 2, 3, 4];
+      PG_Buf : constant Crypto.Types.Octet_Array (1 .. 4) := [1, 2, 3, 4];
       H2_Buf : HTTP2.Types.Octet_Array (1 .. 4);
-      Back   : PG_Wire.Types.Octet_Array (1 .. 4);
+      Back   : Crypto.Types.Octet_Array (1 .. 4);
    begin
       Checked_Add_Seconds (1000, 3600, R, S);
       Check (S = Status_OK and then R = 4600, "Checked_Add_Seconds normal");
@@ -317,9 +114,9 @@ procedure Test_App_Session_Management is
       Meta := Make_Metadata ("bad" & Character'Val (0));
       Check (not Is_Valid_Metadata (True, Meta), "metadata rejects NUL");
 
-      Copy_PG_To_HTTP2 (PG_Buf, H2_Buf, 4);
+      Copy_Crypto_To_HTTP2 (PG_Buf, H2_Buf, 4);
       Check (H2_Buf (1) = 1 and then H2_Buf (4) = 4, "PG->HTTP2 copy");
-      Copy_HTTP2_To_PG (H2_Buf, Back, 4);
+      Copy_HTTP2_To_Crypto (H2_Buf, Back, 4);
       Check (Back = PG_Buf, "HTTP2->PG copy");
 
       Put_Line ("PASS: Test_Types");
@@ -328,7 +125,7 @@ procedure Test_App_Session_Management is
    procedure Test_Tokens is
       Zero_Ent : constant Entropy_Bytes := [others => 0];
       Ent1     : Entropy_Bytes := [for I in 1 .. 32 =>
-        PG_Wire.Types.Octet (I - 1)];
+        Crypto.Types.Octet (I - 1)];
       Ent2     : Entropy_Bytes := Ent1;
       Ent_FF   : constant Entropy_Bytes := [others => 16#FF#];
       Tok1     : Bounded_Token;
@@ -357,7 +154,7 @@ procedure Test_App_Session_Management is
              "derive token 1");
       Check (Tok1 = Make_Token (Exp_Seq),
              "RFC 4648 Base64URL vector 00..1F");
-      Check (H1 = PG_Wire.Crypto.SHA256 (Tok1.Data (1 .. Tok1.Length)),
+      Check (H1 = Crypto.SHA256.Digest (Tok1.Data (1 .. Tok1.Length)),
              "hash matches raw SHA256");
 
       Derive_Token (Ent_FF, Tok_FF, H_FF, S);
@@ -419,9 +216,9 @@ procedure Test_App_Session_Management is
 
    procedure Test_Lifecycle is
       Ent1     : constant Entropy_Bytes := [for I in 1 .. 32 =>
-        PG_Wire.Types.Octet (I)];
+        Crypto.Types.Octet (I)];
       Ent2     : constant Entropy_Bytes := [for I in 1 .. 32 =>
-        PG_Wire.Types.Octet (I + 50)];
+        Crypto.Types.Octet (I + 50)];
       Subj     : constant Bounded_Subject := Make_Subject ("acct-42");
       Meta     : constant Bounded_Metadata := Make_Metadata ("tier=pro");
       Policy   : constant Session_Policy := Default_Sliding_Policy;
@@ -591,21 +388,21 @@ procedure Test_App_Session_Management is
 
       --  Parse valid single and multi-cookie headers.
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("theme=dark; session=" & Raw_Tok &
+        (From_String ("theme=dark; session=" & Raw_Tok &
                                     "; lang=en"),
          Cfg.Name, Tok, S);
       Check (S = Status_OK and then Tok = Make_Token (Raw_Tok),
              "parse multi-cookie header");
 
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("other=1; foo=bar"),
+        (From_String ("other=1; foo=bar"),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Not_Found and then Tok.Length = 0,
              "target cookie absent");
 
       --  Reject empty header.
       declare
-         Empty_Hdr : constant PG_Wire.Types.Octet_Array (1 .. 0) := [];
+         Empty_Hdr : constant Crypto.Types.Octet_Array (1 .. 0) := [];
       begin
          Parse_Cookie_Header (Empty_Hdr, Cfg.Name, Tok, S);
          Check (S = Status_Cookie_Not_Found, "empty header not found");
@@ -613,45 +410,45 @@ procedure Test_App_Session_Management is
 
       --  Reject duplicates in same header.
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session=abc; session=def"),
+        (From_String ("session=abc; session=def"),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Duplicate, "duplicate cookie rejected");
 
       --  Reject trailing malformation even after valid match.
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session=" & Raw_Tok & "; broken"),
+        (From_String ("session=" & Raw_Tok & "; broken"),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "trailing malformation rejected");
 
       --  Reject leading/empty/trailing semicolons and empty target value.
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String (";session=" & Raw_Tok), Cfg.Name, Tok, S);
+        (From_String (";session=" & Raw_Tok), Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "leading ';' rejected");
 
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session=" & Raw_Tok & ";;a=b"),
+        (From_String ("session=" & Raw_Tok & ";;a=b"),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "empty segment ';;' rejected");
 
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session="), Cfg.Name, Tok, S);
+        (From_String ("session="), Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "empty target value rejected");
 
       --  Reject CTL / CRLF / NUL injection.
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session=" & Raw_Tok &
+        (From_String ("session=" & Raw_Tok &
                                     Character'Val (13) & Character'Val (10)),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "CRLF injection rejected");
 
       Parse_Cookie_Header
-        (PG_Wire.Types.From_String ("session=" & Raw_Tok & Character'Val (0)),
+        (From_String ("session=" & Raw_Tok & Character'Val (0)),
          Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Malformed, "NUL injection rejected");
 
       --  Reject oversized header and oversized value.
       declare
-         Big_Hdr : constant PG_Wire.Types.Octet_Array
+         Big_Hdr : constant Crypto.Types.Octet_Array
            (1 .. Max_Cookie_Header_Length + 1) :=
              [others => Character'Pos ('a')];
          Big_Val : constant String (1 .. Max_Token_Length + 1) :=
@@ -661,7 +458,7 @@ procedure Test_App_Session_Management is
          Check (S = Status_Cookie_Too_Long, "oversized header rejected");
 
          Parse_Cookie_Header
-           (PG_Wire.Types.From_String ("session=" & Big_Val),
+           (From_String ("session=" & Big_Val),
             Cfg.Name, Tok, S);
          Check (S = Status_Cookie_Too_Long, "oversized value rejected");
       end;
@@ -707,184 +504,9 @@ procedure Test_App_Session_Management is
       Put_Line ("PASS: Test_Cookies");
    end Test_Cookies;
 
-   procedure Test_Store is
-      Us       : Interfaces.Integer_64;
-      Sec      : Timestamp_Seconds;
-      S        : Session_Status;
-      Ent      : constant Entropy_Bytes := [for I in 1 .. 32 =>
-        PG_Wire.Types.Octet (I + 7)];
-      Subj     : constant Bounded_Subject := Make_Subject ("user-99");
-      Meta     : constant Bounded_Metadata := Make_Metadata ("org=acme");
-      T0       : constant Timestamp_Seconds := 1_700_000_000;
-      Sess     : Session_Record;
-      Tok      : Bounded_Token;
-      Out_Buf  : PG_Wire.Types.Octet_Array (1 .. 2048) := [others => 0];
-      Last     : PG_Wire.Types.Byte_Count;
-      DS       : PG_Data.Types.Data_Status;
-      Resp     : PG_Wire.Types.Octet_Array (1 .. 2048) := [others => 0];
-      R_Pos    : PG_Wire.Types.Byte_Count := 0;
-      Consumed : PG_Wire.Types.Byte_Count;
-      E_Res    : PG_Session_Repository.Entity_Result;
-      D_Res    : PG_Session_Repository.Delete_Result;
-      Sch_Res  : PG_Data.Schema.Schema_Validation_Result;
-      C_Us     : Interfaces.Integer_64;
-      E_Us     : Interfaces.Integer_64;
-      A_Us     : Interfaces.Integer_64;
-   begin
-      --  Timestamp conversion boundaries and round-trip.
-      Unix_Seconds_To_PG_Micros (0, Us, S);
-      Check (S = Status_OK and then Us = Min_PG_Micros, "epoch 0 -> PG");
-      PG_Micros_To_Unix_Seconds (Us, Sec, S);
-      Check (S = Status_OK and then Sec = 0, "epoch 0 round-trip");
-
-      Unix_Seconds_To_PG_Micros (PG_Epoch_Offset_Seconds, Us, S);
-      Check (S = Status_OK and then Us = 0, "PG epoch -> 0");
-      PG_Micros_To_Unix_Seconds (Us, Sec, S);
-      Check (S = Status_OK and then Sec = PG_Epoch_Offset_Seconds,
-             "PG epoch round-trip");
-
-      Unix_Seconds_To_PG_Micros (Max_PG_Unix_Seconds, Us, S);
-      Check (S = Status_OK and then Us = Max_PG_Micros, "max PG -> micros");
-      PG_Micros_To_Unix_Seconds (Us, Sec, S);
-      Check (S = Status_OK and then Sec = Max_PG_Unix_Seconds,
-             "max PG round-trip");
-
-      Unix_Seconds_To_PG_Micros (Max_PG_Unix_Seconds + 1, Us, S);
-      Check (S = Status_Timestamp_Overflow, "post-9999 rejected");
-
-      PG_Micros_To_Unix_Seconds (Min_PG_Micros - 1, Sec, S);
-      Check (S = Status_Timestamp_Overflow, "pre-1970 rejected");
-
-      PG_Micros_To_Unix_Seconds (123, Sec, S);
-      Check (S = Status_Invalid_Argument, "sub-second micros rejected");
-
-      Check (PG_Data.CRUD_SQL.Is_Valid_Entity_Metadata
-               (Session_Table_Metadata),
-             "Session_Table_Metadata valid");
-
-      Create_Session
-        (Ent, Subj, True, Meta, T0, Default_Sliding_Policy, Sess, Tok, S);
-      Check (S = Status_OK, "create session for store");
-
-      --  Encode all repository queries cleanly.
-      PG_Session_Repository.Encode_Validate_Schema (Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 41,
-             "Encode_Validate_Schema");
-      PG_Session_Repository.Encode_Insert (Sess, Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 41,
-             "Encode_Insert");
-      PG_Session_Repository.Encode_Find_By_Id
-        (Sess.Token_Hash, Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 41,
-             "Encode_Find_By_Id");
-      PG_Session_Repository.Encode_Update
-        (Sess.Token_Hash, Sess, Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 41,
-             "Encode_Update");
-      PG_Session_Repository.Encode_Delete (Sess.Token_Hash, Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 34,
-             "Encode_Delete");
-      Encode_Delete_Expired_Query (T0, Out_Buf, Last, DS);
-      Check (DS = PG_Data.Types.Data_OK and then Last >= 34,
-             "Encode_Delete_Expired_Query");
-
-      --  Decode valid session row (non-null metadata, null revoked_at).
-      Unix_Seconds_To_PG_Micros (T0, C_Us, S);
-      Check (S = Status_OK, "C_Us");
-      Unix_Seconds_To_PG_Micros (T0 + 1800, E_Us, S);
-      Check (S = Status_OK, "E_Us");
-      Unix_Seconds_To_PG_Micros (T0 + 86_400, A_Us, S);
-      Check (S = Status_OK, "A_Us");
-
-      R_Pos := 0;
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Session_Row_Desc (Resp, R_Pos);
-      Append_Session_Data_Row
-        (Resp, R_Pos, Sess.Token_Hash, "user-99", C_Us, C_Us, E_Us, A_Us,
-         False, True, 0, True, "org=acme");
-      Append_Cmd_Complete (Resp, R_Pos, "SELECT 1");
-      Append_Ready (Resp, R_Pos, PG_Wire.Types.Tx_Idle);
-
-      PG_Session_Repository.Decode_Find_By_Id_Response
-        (Resp (1 .. R_Pos), E_Res, Consumed);
-      Check (E_Res.Outcome = PG_Data.Types.Outcome_OK
-             and then Session_Invariant (E_Res.Entity)
-             and then E_Res.Entity = Sess,
-             "Decode_Find_By_Id_Response round-trip");
-
-      --  Decode corrupted row: bad hash length (31 bytes).
-      R_Pos := 0;
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Session_Row_Desc (Resp, R_Pos);
-      Append_Session_Data_Row
-        (Resp, R_Pos, Sess.Token_Hash (1 .. 31), "user-99", C_Us, C_Us,
-         E_Us, A_Us, False, True, 0, False, "");
-      Append_Cmd_Complete (Resp, R_Pos, "SELECT 1");
-      Append_Ready (Resp, R_Pos, PG_Wire.Types.Tx_Idle);
-
-      PG_Session_Repository.Decode_Find_By_Id_Response
-        (Resp (1 .. R_Pos), E_Res, Consumed);
-      Check (E_Res.Outcome = PG_Data.Types.Outcome_Decode_Error,
-             "reject 31-byte token_hash from DB");
-
-      --  Decode corrupted row: revoked=False with non-null revoked_at.
-      R_Pos := 0;
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Session_Row_Desc (Resp, R_Pos);
-      Append_Session_Data_Row
-        (Resp, R_Pos, Sess.Token_Hash, "user-99", C_Us, C_Us,
-         E_Us, A_Us, False, False, C_Us, False, "");
-      Append_Cmd_Complete (Resp, R_Pos, "SELECT 1");
-      Append_Ready (Resp, R_Pos, PG_Wire.Types.Tx_Idle);
-
-      PG_Session_Repository.Decode_Find_By_Id_Response
-        (Resp (1 .. R_Pos), E_Res, Consumed);
-      Check (E_Res.Outcome = PG_Data.Types.Outcome_Decode_Error,
-             "reject unrevoked row with revoked_at");
-
-      --  Decode Delete response.
-      R_Pos := 0;
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Cmd_Complete (Resp, R_Pos, "DELETE 1");
-      Append_Ready (Resp, R_Pos, PG_Wire.Types.Tx_Idle);
-      PG_Session_Repository.Decode_Delete_Response
-        (Resp (1 .. R_Pos), D_Res, Consumed);
-      Check (D_Res.Outcome = PG_Data.Types.Outcome_OK
-             and then D_Res.Deleted_Count = 1,
-             "Decode_Delete_Response");
-
-      --  Outcome mapper sanity check (also keep Sch_Res exercised).
-      Check (Map_PG_Outcome (PG_Data.Types.Outcome_OK) = Status_OK,
-             "Map_PG_Outcome OK");
-      Check (Map_PG_Outcome (PG_Data.Types.Outcome_Not_Found) =
-               Status_Cookie_Not_Found,
-             "Map_PG_Outcome Not_Found");
-      Check (Map_PG_Outcome (PG_Data.Types.Outcome_Protocol_Error) =
-               Status_Store_Error,
-             "Map_PG_Outcome Error");
-      --  Decode schema validation response (0 rows -> Schema_Missing_Table).
-      R_Pos := 0;
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Parse_Complete, []);
-      Append_Frame (Resp, R_Pos, PG_Wire.Types.Backend_Tag_Bind_Complete, []);
-      Append_Session_Row_Desc (Resp, R_Pos);
-      Append_Cmd_Complete (Resp, R_Pos, "SELECT 0");
-      Append_Ready (Resp, R_Pos, PG_Wire.Types.Tx_Idle);
-      PG_Session_Repository.Decode_Validate_Schema_Response
-        (Resp (1 .. R_Pos), Sch_Res, Consumed);
-      Check (Sch_Res.Has_Ready
-             and then Sch_Res.Kind = PG_Data.Schema.Schema_Missing_Table,
-             "Decode_Validate_Schema_Response missing table");
-
-      Put_Line ("PASS: Test_Store");
-   end Test_Store;
-
    procedure Test_Flow is
       Ent       : constant Entropy_Bytes := [for I in 1 .. 32 =>
-        PG_Wire.Types.Octet (I * 3)];
+        Crypto.Types.Octet (I * 3)];
       Subj      : constant Bounded_Subject := Make_Subject ("alice");
       Policy    : constant Session_Policy := Default_Sliding_Policy;
       Cfg       : constant Cookie_Config := Strict_Host_Cookie_Config;
@@ -955,7 +577,6 @@ begin
    Test_Tokens;
    Test_Lifecycle;
    Test_Cookies;
-   Test_Store;
    Test_Flow;
    Put_Line ("ALL TESTS PASSED");
 end Test_App_Session_Management;
