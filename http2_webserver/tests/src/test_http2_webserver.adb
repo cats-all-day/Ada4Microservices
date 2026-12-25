@@ -1,13 +1,22 @@
 --  Unit and wire-level integration tests for the linkable http2_webserver
 --  library crate.
 
+with Ada.Exceptions;
 with Ada.Text_IO;
 with Interfaces;
+with Interfaces.C;
+with Interfaces.C.Strings;
 with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.HPACK;
 with HTTP2.Fields;
 with HTTP2.Connection;
+with HTTP_Client.Types;
+with HTTP_Client.Session;
+with HTTP2_Webserver.Workflow;
+with HTTP2_Webserver.POSIX;
+with HTTP2_Webserver.HTTP_Client_Driver;
+with Test_Workflow_Handlers;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
 with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline;     use HTTP2_Router.Pipeline;
@@ -23,7 +32,6 @@ with Rate_Limiter.Types;
 with HTTP2_Webserver.Config;    use HTTP2_Webserver.Config;
 with HTTP2_Webserver.App;       use HTTP2_Webserver.App;
 with HTTP2_Webserver.Bookends;  use HTTP2_Webserver.Bookends;
-with HTTP2_Webserver.Server;
 with HTTP2_Webserver.Logger;
 with Spark_Webserver_Verify;
 with Test_Bookend_Hooks;
@@ -34,7 +42,7 @@ procedure Test_HTTP2_Webserver is
    use type Interfaces.Unsigned_64;
    use type HTTP2.Types.Stream_ID;
    use type PG_Pooler.Types.Pool_Error;
-   use type HTTP2_Webserver.Server.Handler_Action;
+   use type HTTP2_Webserver.Workflow.Action_Kind;
 
    procedure Check (Cond : Boolean; Msg : String);
    function Body_Contains
@@ -47,6 +55,8 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Rate_Limit_Helpers;
    procedure Test_Logger;
    procedure Test_Outer_Bookends_And_Pipeline;
+   procedure Test_Non_Blocking_Outbound_HTTP;
+   procedure Test_Workflow_And_Live_Continuations;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -187,7 +197,6 @@ procedure Test_HTTP2_Webserver is
       Hdrs     : HTTP2.HPACK.Field_List;
       Resp_Buf : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes);
       Resp_Len : Natural;
-      Code     : HTTP_Status_Code;
       S_Id     : PG_Pooler.Types.Server_Id;
       Wake     : PG_Pooler.Types.Wakeup_Result;
       P_Err    : PG_Pooler.Types.Pool_Error;
@@ -287,28 +296,29 @@ procedure Test_HTTP2_Webserver is
       --  Default library handlers return clean 404 / 500 responses
       declare
          Head   : Request_Head := Empty_Request_Head;
-         EmptyB : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
-         PG_Buf : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes) :=
+         EmptyB   : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+         PG_Buf   : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes) :=
            [others => 0];
-         PG_Len : PG_Wire.Types.Byte_Count;
-         Q_Tag  : Interfaces.Unsigned_32;
-         Act    : HTTP2_Webserver.Server.Handler_Action;
-         PG_In  : constant PG_Wire.Types.Octet_Array (1 .. 0) := [others => 0];
+         Out_Buf  : HTTP2.Types.Octet_Array
+           (1 .. Max_Outbound_HTTP_Body_Bytes) := [others => 0];
+         Ctx      : Test_Workflow_Handlers.Workflow_Context :=
+           Test_Workflow_Handlers.Empty_Workflow_Context;
+         Next_Act : HTTP2_Webserver.Workflow.Next_Action;
+         PG_In    : constant PG_Wire.Types.Octet_Array (1 .. 0) :=
+           [others => 0];
+         DB_Out   : HTTP2_Webserver.Workflow.DB_Outcome;
       begin
          Head.Method := Method_GET;
          Head.Path   := Make_Path ("/unhandled");
-         HTTP2_Webserver.Server.Default_Handlers.On_Request
-           (M, Head, EmptyB, False, Act, Hdrs, Resp_Buf, Resp_Len, Code,
-            PG_Buf, PG_Len, Q_Tag);
-         Check (Act = HTTP2_Webserver.Server.Action_Respond
-                  and then Code = Status_404_Not_Found
-                  and then PG_Len = 0
-                  and then Q_Tag = 0,
+         Test_Workflow_Handlers.WF_Server.Default_Handlers.On_Request
+           (M, Head, EmptyB, False, Ctx, Next_Act, Resp_Buf, PG_Buf, Out_Buf);
+         Check (Next_Act.Kind = HTTP2_Webserver.Workflow.Action_Respond
+                  and then Next_Act.HTTP_Status = Status_404_Not_Found,
                 "Default_On_Request returns 404");
 
-         HTTP2_Webserver.Server.Default_Handlers.On_DB_Reply
-           (0, PG_In, False, Hdrs, Resp_Buf, Resp_Len, Code);
-         Check (Code = Status_500_Internal_Server_Error,
+         Test_Workflow_Handlers.WF_Server.Default_Handlers.On_DB_Reply
+           (0, DB_Out, PG_In, False, Ctx, Next_Act, Resp_Buf, PG_Buf, Out_Buf);
+         Check (Next_Act.HTTP_Status = Status_500_Internal_Server_Error,
                 "Default_On_DB_Reply returns 500");
       end;
 
@@ -679,9 +689,9 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Outer_Bookends_And_Pipeline is
       use Spark_Webserver_Verify;
 
-      Def_Hooks : constant HTTP2_Webserver.Server.Outer_Bookends :=
-        HTTP2_Webserver.Server.Default_Bookends;
-      Cus_Hooks : constant HTTP2_Webserver.Server.Outer_Bookends :=
+      Def_Hooks : constant Test_Workflow_Handlers.WF_Server.Outer_Bookends :=
+        Test_Workflow_Handlers.WF_Server.Default_Bookends;
+      Cus_Hooks : constant Test_Workflow_Handlers.WF_Server.Outer_Bookends :=
         (On_Request_Enter => Test_Bookend_Hooks.On_Enter'Access,
          On_Response_Emit => Test_Bookend_Hooks.On_Exit'Access);
       Req       : Bookend_Request_Info := Empty_Bookend_Request;
@@ -792,6 +802,456 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Outer_Bookends_And_Pipeline");
    end Test_Outer_Bookends_And_Pipeline;
 
+   procedure Test_Non_Blocking_Outbound_HTTP is
+      use type Interfaces.C.int;
+      use type HTTP_Client.Types.Client_Status;
+
+      function C_System
+        (Cmd : Interfaces.C.Strings.chars_ptr) return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "system";
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int;
+      function Run_Cmd (Cmd : String) return Interfaces.C.int is
+         S  : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (Cmd);
+         RC : Interfaces.C.int;
+      begin
+         RC := C_System (S);
+         Interfaces.C.Strings.Free (S);
+         return RC;
+      end Run_Cmd;
+
+      PID_Path : constant String := "/tmp/ada4m_ws_out.pid";
+      Drv      : HTTP2_Webserver.HTTP_Client_Driver.Driver_Access;
+      Req_Slow : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Req_Fast : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Empty_B  : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+      St       : HTTP_Client.Types.Client_Status;
+      Acc1     : Boolean;
+      Acc2     : Boolean;
+      FDs      : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 16);
+      Map_Idx  : HTTP2.Types.Octet_Array (1 .. 16);
+      Count    : Natural;
+      First    : Natural;
+      Last     : Natural;
+      Ready    : Integer;
+      Poll_OK  : Boolean;
+      Found    : Boolean;
+      Reply    : HTTP2_Webserver.HTTP_Client_Driver.Completed_HTTP_Reply;
+      First_Tag : Interfaces.Unsigned_32 := 0;
+      Got_Fast : Boolean := False;
+      Got_Slow : Boolean := False;
+      RC       : Interfaces.C.int;
+   begin
+      RC := Run_Cmd
+        ("python3 tests/outbound_test_server.py 18182 >/dev/null 2>&1 & "
+         & "echo $! > " & PID_Path);
+      Check (RC = 0, "started outbound loopback test server");
+      delay 0.25;
+
+      HTTP2_Webserver.HTTP_Client_Driver.Initialize
+        (Drv, DNS_TTL_Seconds => 60);
+
+      HTTP_Client.Types.Make_Host ("localhost", Req_Slow.Host, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make slow host");
+      HTTP_Client.Types.Make_Target ("/slow", Req_Slow.Target, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make slow target");
+      Req_Slow.Port := 18_182;
+
+      HTTP_Client.Types.Make_Host ("localhost", Req_Fast.Host, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make fast host");
+      HTTP_Client.Types.Make_Target ("/fast", Req_Fast.Target, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make fast target");
+      Req_Fast.Port := 18_182;
+
+      HTTP2_Webserver.HTTP_Client_Driver.Submit_Request
+        (Drv, 1, 1, 101, False, Req_Slow, Empty_B, 0,
+         Timeout_Ms => 3_000, Accepted => Acc1);
+      HTTP2_Webserver.HTTP_Client_Driver.Submit_Request
+        (Drv, 1, 3, 202, False, Req_Fast, Empty_B, 0,
+         Timeout_Ms => 3_000, Accepted => Acc2);
+      Check (Acc1 and then Acc2, "both outbound HTTP requests accepted");
+      Check (HTTP2_Webserver.HTTP_Client_Driver.DNS_Cache_Count (Drv) = 1,
+             "DNS TTL cache holds 1 entry for localhost");
+
+      for Tick in 1 .. 100 loop
+         exit when Got_Fast and then Got_Slow;
+         Count := 0;
+         HTTP2_Webserver.HTTP_Client_Driver.Append_Poll_FDs
+           (Drv, FDs, Count, Map_Idx, First, Last);
+         if Count > 0 then
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, Count, 50, Ready, Poll_OK);
+            Check (Poll_OK, "poll outbound HTTP fds");
+            if Ready > 0 and then Last >= First then
+               HTTP2_Webserver.HTTP_Client_Driver.Step
+                 (Drv, FDs, First, Last, Map_Idx);
+            end if;
+         end if;
+         HTTP2_Webserver.HTTP_Client_Driver.Check_Timeouts (Drv);
+
+         loop
+            HTTP2_Webserver.HTTP_Client_Driver.Take_Completed_Reply
+              (Drv, Found, Reply);
+            exit when not Found;
+            if First_Tag = 0 then
+               First_Tag := Reply.Request_Tag;
+            end if;
+            if Reply.Request_Tag = 202 then
+               Got_Fast := Reply.Outcome.Succeeded
+                 and then Reply.Outcome.Resp_Head.Status_Code = 200
+                 and then Reply.Resp_Body_Len = 7;
+            elsif Reply.Request_Tag = 101 then
+               Got_Slow := Reply.Outcome.Succeeded
+                 and then Reply.Outcome.Resp_Head.Status_Code = 200
+                 and then Reply.Resp_Body_Len = 7;
+            end if;
+         end loop;
+      end loop;
+
+      Check (Got_Fast and then Got_Slow,
+             "both non-blocking outbound requests succeeded");
+      Check (First_Tag = 202,
+             "fast request completed before slow request (non-blocking)");
+
+      HTTP2_Webserver.HTTP_Client_Driver.Shutdown_And_Close_All (Drv);
+      RC := Run_Cmd
+        ("if [ -f " & PID_Path & " ]; then kill $(cat " & PID_Path
+         & ") >/dev/null 2>&1 || true; fi; rm -f " & PID_Path);
+      pragma Unreferenced (RC);
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Non_Blocking_Outbound_HTTP");
+   end Test_Non_Blocking_Outbound_HTTP;
+
+   procedure Test_Workflow_And_Live_Continuations is
+      use type Interfaces.C.int;
+      use type Interfaces.Integer_64;
+      use type HTTP_Client.Types.Client_Status;
+
+      function C_System
+        (Cmd : Interfaces.C.Strings.chars_ptr) return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "system";
+
+      function C_Getpid return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "getpid";
+
+      function C_Kill
+        (PID : Interfaces.C.int;
+         Sig : Interfaces.C.int) return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "kill";
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int;
+      function Run_Cmd (Cmd : String) return Interfaces.C.int is
+         S  : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (Cmd);
+         RC : Interfaces.C.int;
+      begin
+         RC := C_System (S);
+         Interfaces.C.Strings.Free (S);
+         return RC;
+      end Run_Cmd;
+
+      procedure Do_H2C_GET
+        (Port        : Positive;
+         Path        : String;
+         Status_Code : out Natural;
+         Body_Str    : out String;
+         Body_Len    : out Natural);
+
+      procedure Do_H2C_GET
+        (Port        : Positive;
+         Path        : String;
+         Status_Code : out Natural;
+         Body_Str    : out String;
+         Body_Len    : out Natural)
+      is
+         Addrs   : HTTP2_Webserver.POSIX.DNS_Address_List;
+         OK      : Boolean;
+         FD      : HTTP2_Webserver.POSIX.FD_Type :=
+           HTTP2_Webserver.POSIX.Invalid_FD;
+         In_Prog : Boolean;
+         Exch    : HTTP_Client.Session.Client_Exchange;
+         Req     : HTTP_Client.Types.Request_Spec :=
+           HTTP_Client.Types.Empty_Request;
+         Empty_B : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+         Out_Buf : HTTP2.Types.Octet_Array
+           (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+         Out_Len : Natural;
+         Rx_Buf  : HTTP2.Types.Octet_Array (1 .. 8_192);
+         B_Buf   : HTTP2.Types.Octet_Array (1 .. 4_096) := [others => 0];
+         B_Len   : Natural := 0;
+         St      : HTTP_Client.Types.Client_Status;
+         FDs     : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 1);
+         Ready   : Integer;
+         Poll_OK : Boolean;
+         Sent    : Natural;
+         Got     : Natural;
+         EOF_F   : Boolean;
+         WBlock  : Boolean;
+         IO_OK   : Boolean;
+      begin
+         Status_Code := 0;
+         Body_Str    := [others => ' '];
+         Body_Len    := 0;
+
+         HTTP2_Webserver.POSIX.Resolve_Host ("127.0.0.1", Addrs, OK);
+         if not OK or else Addrs.Count = 0 then
+            return;
+         end if;
+         HTTP2_Webserver.POSIX.Connect_Endpoint_Non_Blocking
+           (Addrs.Items (1), Port, FD, In_Prog, OK);
+         if not OK then
+            return;
+         end if;
+         if In_Prog then
+            FDs (1) := (FD => FD, Events => HTTP2_Webserver.POSIX.POLLOUT,
+                        Revents => 0);
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, 1, 2_000, Ready, Poll_OK);
+            HTTP2_Webserver.POSIX.Check_Connect_Complete (FD, OK);
+            if not OK then
+               HTTP2_Webserver.POSIX.Close_FD (FD);
+               return;
+            end if;
+         end if;
+
+         HTTP_Client.Types.Make_Host ("127.0.0.1", Req.Host, St);
+         HTTP_Client.Types.Make_Target (Path, Req.Target, St);
+         Req.Port := Port;
+         HTTP_Client.Session.Initialize
+           (Exch, HTTP_Client.Types.Proto_HTTP_2, St);
+         HTTP_Client.Session.Begin_Request
+           (Exch, Req, Empty_B, Out_Buf, Out_Len, St);
+
+         declare
+            Pos : Natural := 0;
+         begin
+            while Pos < Out_Len loop
+               HTTP2_Webserver.POSIX.Write_Non_Blocking
+                 (FD, Out_Buf (Pos + 1 .. Out_Len), Out_Len - Pos,
+                  Sent, WBlock, IO_OK);
+               exit when not IO_OK;
+               Pos := Pos + Sent;
+               if WBlock then
+                  delay 0.005;
+               end if;
+            end loop;
+         end;
+
+         for Step in 1 .. 200 loop
+            FDs (1) := (FD => FD, Events => HTTP2_Webserver.POSIX.POLLIN,
+                        Revents => 0);
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, 1, 50, Ready, Poll_OK);
+            if Poll_OK and then Ready > 0 then
+               HTTP2_Webserver.POSIX.Read_Non_Blocking
+                 (FD, Rx_Buf, Got, EOF_F, WBlock, IO_OK);
+               exit when not IO_OK;
+               if Got > 0 then
+                  HTTP_Client.Session.Feed_Response
+                    (Exch, Rx_Buf (1 .. Got), B_Buf, B_Len,
+                     Out_Buf, Out_Len, St);
+                  if Out_Len > 0 then
+                     HTTP2_Webserver.POSIX.Write_Non_Blocking
+                       (FD, Out_Buf (1 .. Out_Len), Out_Len,
+                        Sent, WBlock, IO_OK);
+                  end if;
+                  if St = HTTP_Client.Types.Status_OK then
+                     Status_Code :=
+                       HTTP_Client.Session.Get_Response_Head
+                         (Exch).Status_Code;
+                     Body_Len := Natural'Min (B_Len, Body_Str'Length);
+                     for I in 1 .. Body_Len loop
+                        Body_Str (Body_Str'First + I - 1) :=
+                          Character'Val (Natural (B_Buf (I)));
+                     end loop;
+                     exit;
+                  elsif St /= HTTP_Client.Types.Status_Need_More_Data then
+                     Ada.Text_IO.Put_Line
+                       ("DEBUG H2C Feed_Response err: "
+                        & HTTP_Client.Types.Client_Status'Image (St));
+                     exit;
+                  end if;
+               end if;
+               exit when EOF_F;
+            end if;
+         end loop;
+
+         HTTP2_Webserver.POSIX.Close_FD (FD);
+      end Do_H2C_GET;
+
+      --  1. Unit-test Max_Steps_Per_Request + monotonic clock + dual-stack
+      Steps   : HTTP2_Webserver.Workflow.Step_Count_Type := 0;
+      Allowed : Boolean;
+      T1, T2  : Interfaces.Integer_64;
+      Addrs   : HTTP2_Webserver.POSIX.DNS_Address_List;
+      Res_OK  : Boolean;
+
+      PG_PID   : constant String := "/tmp/ada4m_ws_mockpg.pid";
+      HTTP_PID : constant String := "/tmp/ada4m_ws_httpup.pid";
+      Cfg      : Runtime_Config := Default_Runtime_Config;
+      Routes   : Route_Table;
+      Route_OK : Boolean;
+      Srv_Port : constant Positive := 18_280;
+      Code     : Natural;
+      B_Str    : String (1 .. 128);
+      B_Len    : Natural;
+      RC       : Interfaces.C.int;
+
+      task type Server_Task
+        with Storage_Size => 8 * 1024 * 1024
+      is
+         entry Start;
+      end Server_Task;
+
+      task body Server_Task is
+         Run_OK : Boolean;
+         H      : constant Test_Workflow_Handlers.WF_Server.App_Handlers :=
+           (On_Request    => Test_Workflow_Handlers.On_Request'Access,
+            On_DB_Reply   => Test_Workflow_Handlers.On_DB_Reply'Access,
+            On_HTTP_Reply => Test_Workflow_Handlers.On_HTTP_Reply'Access);
+      begin
+         accept Start;
+         Test_Workflow_Handlers.WF_Server.Run
+           (Cfg => Cfg, Routes => Routes, Handlers => H, OK => Run_OK);
+         pragma Unreferenced (Run_OK);
+      exception
+         when E : others =>
+            Ada.Text_IO.Put_Line
+              ("SERVER_TASK EXCEPTION: "
+               & Ada.Exceptions.Exception_Information (E));
+      end Server_Task;
+
+      Srv_Runner : Server_Task;
+   begin
+      --  1a. Step guard unit test
+      for I in 1 .. HTTP2_Webserver.Workflow.Max_Steps_Per_Request loop
+         HTTP2_Webserver.Workflow.Advance_Step
+           (Steps, HTTP2_Webserver.Workflow.Action_Query_DB, Allowed);
+         Check (Allowed, "step within Max_Steps_Per_Request allowed");
+      end loop;
+      HTTP2_Webserver.Workflow.Advance_Step
+        (Steps, HTTP2_Webserver.Workflow.Action_Call_HTTP, Allowed);
+      Check (not Allowed, "17th non-terminal step rejected");
+      HTTP2_Webserver.Workflow.Advance_Step
+        (Steps, HTTP2_Webserver.Workflow.Action_Respond, Allowed);
+      Check (Allowed, "Action_Respond always allowed even at max steps");
+
+      --  1b. Monotonic clock & dual-stack resolution
+      T1 := HTTP2_Webserver.POSIX.Current_Monotonic_Seconds;
+      T2 := HTTP2_Webserver.POSIX.Current_Monotonic_Seconds;
+      Check (T1 >= 0 and then T2 >= T1, "monotonic clock non-decreasing");
+      HTTP2_Webserver.POSIX.Resolve_Host ("::1", Addrs, Res_OK);
+      Check (Res_OK and then Addrs.Count >= 1, "dual-stack resolves ::1");
+
+      --  2. Live multi-step continuation E2E (DB->HTTP, HTTP->DB, loop->500)
+      RC := Run_Cmd
+        ("python3 tests/mock_pg_server.py 15432 >/dev/null 2>&1 & "
+         & "echo $! > " & PG_PID);
+      Check (RC = 0, "started mock PG wire server");
+      RC := Run_Cmd
+        ("python3 tests/outbound_test_server.py 18184 >/dev/null 2>&1 & "
+         & "echo $! > " & HTTP_PID);
+      Check (RC = 0, "started HTTP upstream server");
+      delay 0.25;
+
+      Test_Workflow_Handlers.HTTP_Upstream_Port := 18_184;
+      Cfg.Host                := Make_Config_String ("127.0.0.1");
+      Cfg.Port                := Srv_Port;
+      Cfg.PG_Mode             := PG_TCP;
+      Cfg.PG_Host             := Make_Config_String ("127.0.0.1");
+      Cfg.PG_Port             := 15_432;
+      Cfg.PG_Pool_Size        := 2;
+      Cfg.Rate_Limit_Enabled  := False;
+      Cfg.Shutdown_Timeout_Ms := 2_000;
+
+      Build_Probe_Route_Table (Routes);
+      Add_Route
+        (Routes,
+         Make_Route
+           (Pattern     => "/db-then-http",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Test_Workflow_Handlers.Handler_DB_Then_HTTP,
+            Auth_Policy => Public_Route_Policy),
+         Route_OK);
+      Check (Route_OK, "add /db-then-http");
+      Add_Route
+        (Routes,
+         Make_Route
+           (Pattern     => "/http-then-db",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Test_Workflow_Handlers.Handler_HTTP_Then_DB,
+            Auth_Policy => Public_Route_Policy),
+         Route_OK);
+      Check (Route_OK, "add /http-then-db");
+      Add_Route
+        (Routes,
+         Make_Route
+           (Pattern     => "/infinite-loop",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Test_Workflow_Handlers.Handler_Infinite_Loop,
+            Auth_Policy => Public_Route_Policy),
+         Route_OK);
+      Check (Route_OK, "add /infinite-loop");
+
+      --  Block SIGTERM/SIGINT in main thread so C_Kill(getpid, SIGTERM) is
+      --  delivered to Server_Task's signalfd for clean graceful shutdown.
+      declare
+         Mask_FD : HTTP2_Webserver.POSIX.FD_Type;
+         Mask_OK : Boolean;
+      begin
+         HTTP2_Webserver.POSIX.Setup_Shutdown_Signal_FD (Mask_FD, Mask_OK);
+         Check (Mask_OK, "masked SIGTERM in test thread");
+         HTTP2_Webserver.POSIX.Close_FD (Mask_FD);
+      end;
+
+      Srv_Runner.Start;
+      delay 0.35;
+
+      --  2a. DB -> HTTP -> Respond
+      Do_H2C_GET (Srv_Port, "/db-then-http", Code, B_Str, B_Len);
+      Check (Code = 200 and then B_Str (1 .. B_Len) = "db+http-ok",
+             "live DB -> HTTP -> Respond workflow succeeded");
+
+      --  2b. HTTP -> DB -> Respond
+      Do_H2C_GET (Srv_Port, "/http-then-db", Code, B_Str, B_Len);
+      Check (Code = 200 and then B_Str (1 .. B_Len) = "http+db-ok",
+             "live HTTP -> DB -> Respond workflow succeeded");
+
+      --  2c. Repeat /db-then-http to verify Stream_Context was cleanly wiped
+      Do_H2C_GET (Srv_Port, "/db-then-http", Code, B_Str, B_Len);
+      Check (Code = 200 and then B_Str (1 .. B_Len) = "db+http-ok",
+             "Stream_Context cleanly reset between requests");
+
+      --  2d. Infinite loop hits Max_Steps_Per_Request -> 500
+      Do_H2C_GET (Srv_Port, "/infinite-loop", Code, B_Str, B_Len);
+      Check (Code = 500,
+             "Max_Steps_Per_Request enforced with HTTP 500");
+
+      --  Send SIGTERM to our own process (caught by signalfd in Server.Run)
+      declare
+         Kill_RC : constant Interfaces.C.int := C_Kill (C_Getpid, 15);
+         pragma Unreferenced (Kill_RC);
+      begin
+         null;
+      end;
+
+      --  Clean up background mock servers
+      declare
+         Clean_RC : constant Interfaces.C.int := Run_Cmd
+           ("for p in " & PG_PID & " " & HTTP_PID & "; do "
+            & "if [ -f $p ]; then kill $(cat $p) >/dev/null 2>&1 || true; "
+            & "rm -f $p; fi; done");
+         pragma Unreferenced (Clean_RC);
+      begin
+         null;
+      end;
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Workflow_And_Live_Continuations");
+   end Test_Workflow_And_Live_Continuations;
+
 begin
    Test_Config;
    Test_App_Unit;
@@ -799,5 +1259,7 @@ begin
    Test_Rate_Limit_Helpers;
    Test_Logger;
    Test_Outer_Bookends_And_Pipeline;
+   Test_Non_Blocking_Outbound_HTTP;
+   Test_Workflow_And_Live_Continuations;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Webserver;

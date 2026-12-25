@@ -20,7 +20,8 @@ is
       FD          : Valid_Socket_FD;
       Server_Name : String;
       CA_File     : String := "";
-      Status      : out Status_Code)
+      Status      : out Status_Code;
+      ALPN        : ALPN_Preference := ALPN_None)
    is
    begin
       TLS_Client.Shim.Client_Open
@@ -28,7 +29,8 @@ is
          Server_Name => Server_Name,
          CA_File     => CA_File,
          Conn        => S.Conn,
-         Status      => Status);
+         Status      => Status,
+         ALPN        => ALPN);
 
       if Status = Status_OK then
          S.Cur_State := State_Handshaking;
@@ -52,6 +54,15 @@ is
          S.Cur_State := State_Failed;
       end if;
    end Handshake;
+
+   procedure Get_Negotiated_ALPN
+     (S      : Client_Session;
+      Proto  : out Negotiated_ALPN;
+      Status : out Status_Code)
+   is
+   begin
+      TLS_Client.Shim.Get_ALPN (S.Conn, Proto, Status);
+   end Get_Negotiated_ALPN;
 
    procedure Read
      (S          : in out Client_Session;

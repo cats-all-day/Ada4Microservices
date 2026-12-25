@@ -35,6 +35,18 @@ is
       State_Established,
       State_Failed);
 
+   type ALPN_Preference is
+     (ALPN_None,
+      ALPN_HTTP1_1,
+      ALPN_H2_Or_HTTP1_1,
+      ALPN_H2);
+
+   type Negotiated_ALPN is
+     (Negotiated_None,
+      Negotiated_HTTP1_1,
+      Negotiated_H2,
+      Negotiated_Other);
+
    function Is_Retryable (S : Status_Code) return Boolean is
      (S in Status_Want_Read | Status_Want_Write);
 

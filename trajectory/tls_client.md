@@ -100,3 +100,9 @@ is recorded here before modifying code.
 - **Ada Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0.94s, 0 errors, 0 warnings)
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**63/63 checks proved**, 0 unproved, 0 justified, 0 warnings; `SPARK_Mode => Off` strictly confined to the private representation and C-binding body of `TLS_Client.Shim`)
 - **Tests (`alr -n test`):** PASS (**39/39 checks passed**, including input validators, idempotent `Init_Runtime`, missing-CA error handling without handle leaks, closed-peer and non-TLS garbage handshake failure paths, and an end-to-end verified loopback TLS handshake + encrypted `Write` + decrypted `HTTP/1.0 200` `Read` + `Close`)
+
+### Milestone — `tls_client` ALPN Extension PASS
+- **Changes:** Added optional ALPN negotiation (`ALPN_Preference` and `Negotiated_ALPN`) to `c_shim/ada4m_tls.h`, `c_shim/ada4m_tls.c`, `TLS_Client.Types`, `TLS_Client.Shim`, and `TLS_Client.Session` (`Open` defaults `ALPN => ALPN_None` for full backward compatibility; added `Get_Negotiated_ALPN`).
+- **Build:** `alr -n build -- -gnatwae -gnatyg -gnat2022` (including C11 shim `-Wall -Wextra -Werror -Wpedantic`) — PASS.
+- **Prove:** `alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on` — **68 / 68 checks proved**, 0 unproved, 0 justified.
+- **Test:** `alr -n test` — **40 / 40 passed**, 0 failed.

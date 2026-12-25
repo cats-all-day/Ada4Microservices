@@ -29,6 +29,20 @@ typedef enum {
     ADA4M_TLS_ERR_INTERNAL = -7
 } ada4m_tls_status;
 
+typedef enum {
+    ADA4M_TLS_ALPN_NONE       = 0,
+    ADA4M_TLS_ALPN_HTTP1_1    = 1,
+    ADA4M_TLS_ALPN_H2_HTTP1_1 = 2,
+    ADA4M_TLS_ALPN_H2         = 3
+} ada4m_tls_alpn_mode;
+
+typedef enum {
+    ADA4M_TLS_ALPN_NEG_NONE    = 0,
+    ADA4M_TLS_ALPN_NEG_HTTP1_1 = 1,
+    ADA4M_TLS_ALPN_NEG_H2      = 2,
+    ADA4M_TLS_ALPN_NEG_OTHER   = 3
+} ada4m_tls_negotiated_alpn;
+
 typedef struct ada4m_tls_conn ada4m_tls_conn;
 
 /*
@@ -52,6 +66,21 @@ int ada4m_tls_client_open(int fd,
                           const char *server_name,
                           const char *ca_file,
                           ada4m_tls_conn **out_conn);
+
+/*
+ * Open a client-only TLS connection with an explicit ALPN preference mode.
+ */
+int ada4m_tls_client_open_alpn(int fd,
+                               const char *server_name,
+                               const char *ca_file,
+                               int alpn_mode,
+                               ada4m_tls_conn **out_conn);
+
+/*
+ * Query the negotiated ALPN protocol after a completed handshake.
+ * Writes one of ada4m_tls_negotiated_alpn into *out_alpn on ADA4M_TLS_OK.
+ */
+int ada4m_tls_get_alpn(ada4m_tls_conn *conn, int *out_alpn);
 
 /*
  * Perform or resume the client TLS handshake.

@@ -1,0 +1,35 @@
+name = "http_client_sync"
+description = "Standalone synchronous outbound HTTP/1.1 & HTTP/2 client driver"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["http", "client", "tls", "sync", "spark", "verification"]
+
+project-files = ["http_client_sync.gpr"]
+
+[[depends-on]]
+http_client = "*"
+http2 = "*"
+tls_client = "*"
+ttl_cache = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+http_client = { path = "../http_client" }
+http2 = { path = "../http2" }
+tls_client = { path = "../tls_client" }
+ttl_cache = { path = "../ttl_cache" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/http_client_sync_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_http_client_sync"]

@@ -1,6 +1,7 @@
 --  Linux POSIX syscall wrapper implementation (SPARK_Mode => Off).
 
 with GNAT.OS_Lib;
+with Interfaces.C.Strings;
 with System;
 with GNAT.Sockets;
 
@@ -469,6 +470,131 @@ is
       OK        := True;
    end Accept_Client;
 
+   function C_WS_Resolve
+     (Host      : Interfaces.C.Strings.chars_ptr;
+      Families  : System.Address;
+      Addrs_16  : System.Address;
+      Scopes    : System.Address;
+      Max_Addrs : int;
+      Out_Count : access int) return int
+     with Import => True, Convention => C,
+          External_Name => "ada4m_ws_resolve";
+
+   function C_WS_Connect_NB
+     (Family          : Unsigned_8;
+      Addr_16         : System.Address;
+      Scope_ID        : Unsigned_32;
+      Port            : Unsigned_16;
+      Out_FD          : access int;
+      Out_In_Progress : access int) return int
+     with Import => True, Convention => C,
+          External_Name => "ada4m_ws_connect_nb";
+
+   function C_WS_Monotonic_Sec return Integer_64
+     with Import => True, Convention => C,
+          External_Name => "ada4m_ws_monotonic_sec";
+
+   procedure Resolve_Host
+     (Host  : String;
+      Addrs : out DNS_Address_List;
+      OK    : out Boolean)
+   is
+      type Fam_Arr is array (1 .. Max_DNS_Endpoints) of Unsigned_8
+        with Convention => C;
+      type Raw_Addr_Arr is array (1 .. Max_DNS_Endpoints * 16) of Unsigned_8
+        with Convention => C;
+      type Scope_Arr is array (1 .. Max_DNS_Endpoints) of Unsigned_32
+        with Convention => C;
+
+      C_Host    : Interfaces.C.Strings.chars_ptr :=
+        Interfaces.C.Strings.New_String (Host);
+      Fams      : aliased Fam_Arr := [others => 0];
+      Raw_Addrs : aliased Raw_Addr_Arr := [others => 0];
+      Scopes    : aliased Scope_Arr := [others => 0];
+      Out_Cnt   : aliased int := 0;
+      RC        : int;
+   begin
+      Addrs := Empty_DNS_List;
+      OK    := False;
+
+      RC := C_WS_Resolve
+        (Host      => C_Host,
+         Families  => Fams'Address,
+         Addrs_16  => Raw_Addrs'Address,
+         Scopes    => Scopes'Address,
+         Max_Addrs => int (Max_DNS_Endpoints),
+         Out_Count => Out_Cnt'Access);
+      Interfaces.C.Strings.Free (C_Host);
+
+      if RC /= 0 or else Out_Cnt <= 0
+        or else Natural (Out_Cnt) > Max_DNS_Endpoints
+      then
+         return;
+      end if;
+
+      Addrs.Count := DNS_Endpoint_Count (Out_Cnt);
+      for I in 1 .. Addrs.Count loop
+         if Fams (I) = 4 then
+            Addrs.Items (I).Family := Family_IPv4;
+         elsif Fams (I) = 6 then
+            Addrs.Items (I).Family := Family_IPv6;
+         else
+            Addrs.Items (I).Family := Family_None;
+         end if;
+         for B in 1 .. 16 loop
+            Addrs.Items (I).Addr (B) := Raw_Addrs ((I - 1) * 16 + B);
+         end loop;
+         Addrs.Items (I).Scope_ID := Scopes (I);
+      end loop;
+      OK := True;
+   end Resolve_Host;
+
+   procedure Connect_Endpoint_Non_Blocking
+     (Ep          : Resolved_Endpoint;
+      Port        : Positive;
+      FD          : out FD_Type;
+      In_Progress : out Boolean;
+      OK          : out Boolean)
+   is
+      type Raw_16 is array (1 .. 16) of Unsigned_8
+        with Convention => C;
+
+      Fam_Code : Unsigned_8 := 0;
+      Raw      : aliased Raw_16 := [others => 0];
+      Out_FD   : aliased int := -1;
+      Out_Prog : aliased int := 0;
+      RC       : int;
+   begin
+      FD          := Invalid_FD;
+      In_Progress := False;
+      OK          := False;
+
+      if Ep.Family = Family_IPv4 then
+         Fam_Code := 4;
+      elsif Ep.Family = Family_IPv6 then
+         Fam_Code := 6;
+      else
+         return;
+      end if;
+
+      for B in 1 .. 16 loop
+         Raw (B) := Ep.Addr (B);
+      end loop;
+
+      RC := C_WS_Connect_NB
+        (Family          => Fam_Code,
+         Addr_16         => Raw'Address,
+         Scope_ID        => Ep.Scope_ID,
+         Port            => Unsigned_16 (Port),
+         Out_FD          => Out_FD'Access,
+         Out_In_Progress => Out_Prog'Access);
+      if RC = 0 and then Out_FD >= 0 then
+         FD          := Out_FD;
+         In_Progress := (Out_Prog /= 0);
+         OK          := True;
+      end if;
+   end Connect_Endpoint_Non_Blocking;
+
    procedure Connect_TCP_Non_Blocking
      (Host        : String;
       Port        : Positive;
@@ -922,6 +1048,15 @@ is
       end if;
       return Sec;
    end Current_Unix_Seconds;
+
+   function Current_Monotonic_Seconds return Interfaces.Integer_64 is
+      Raw : constant Integer_64 := C_WS_Monotonic_Sec;
+   begin
+      if Raw < 0 then
+         return 0;
+      end if;
+      return Raw;
+   end Current_Monotonic_Seconds;
 
    procedure Write_Stdout
      (Buf : String;

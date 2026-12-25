@@ -1,0 +1,25 @@
+name = "ttl_cache"
+description = "Pure SPARK Gold Sans-I/O bounded TTL cache leaf crate"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["cache", "ttl", "lru", "sans-io", "spark", "verification"]
+
+project-files = ["ttl_cache.gpr"]
+
+[[depends-on]]
+gnatprove = "^16.2.0"
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/ttl_cache_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_ttl_cache"]

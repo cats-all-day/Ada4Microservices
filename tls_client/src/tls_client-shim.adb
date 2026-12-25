@@ -14,13 +14,20 @@ is
      with Import => True, Convention => C,
           External_Name => "ada4m_tls_init";
 
-   function C_Client_Open
+   function C_Client_Open_ALPN
      (FD          : Interfaces.C.int;
       Server_Name : Interfaces.C.Strings.chars_ptr;
       CA_File     : Interfaces.C.Strings.chars_ptr;
+      ALPN_Mode   : Interfaces.C.int;
       Out_Conn    : access System.Address) return Interfaces.C.int
      with Import => True, Convention => C,
-          External_Name => "ada4m_tls_client_open";
+          External_Name => "ada4m_tls_client_open_alpn";
+
+   function C_Get_ALPN
+     (Conn     : System.Address;
+      Out_ALPN : access Interfaces.C.int) return Interfaces.C.int
+     with Import => True, Convention => C,
+          External_Name => "ada4m_tls_get_alpn";
 
    function C_Handshake
      (Conn : System.Address) return Interfaces.C.int
@@ -67,6 +74,31 @@ is
       end case;
    end Map_Status;
 
+   function Map_ALPN_Mode (M : ALPN_Preference) return Interfaces.C.int;
+   function Map_Negotiated_ALPN
+     (Code : Interfaces.C.int) return Negotiated_ALPN;
+
+   function Map_ALPN_Mode (M : ALPN_Preference) return Interfaces.C.int is
+   begin
+      case M is
+         when ALPN_None         => return 0;
+         when ALPN_HTTP1_1      => return 1;
+         when ALPN_H2_Or_HTTP1_1 => return 2;
+         when ALPN_H2           => return 3;
+      end case;
+   end Map_ALPN_Mode;
+
+   function Map_Negotiated_ALPN
+     (Code : Interfaces.C.int) return Negotiated_ALPN is
+   begin
+      case Code is
+         when 0      => return Negotiated_None;
+         when 1      => return Negotiated_HTTP1_1;
+         when 2      => return Negotiated_H2;
+         when others => return Negotiated_Other;
+      end case;
+   end Map_Negotiated_ALPN;
+
    procedure Init (Status : out Status_Code) is
    begin
       Status := Map_Status (C_Init);
@@ -77,7 +109,8 @@ is
       Server_Name : String;
       CA_File     : String;
       Conn        : out Raw_Conn;
-      Status      : out Status_Code)
+      Status      : out Status_Code;
+      ALPN        : ALPN_Preference := ALPN_None)
    is
       C_Name  : Interfaces.C.Strings.chars_ptr :=
         Interfaces.C.Strings.New_String (Server_Name);
@@ -91,10 +124,11 @@ is
    begin
       Conn := (Ptr => System.Null_Address);
 
-      RC := C_Client_Open
+      RC := C_Client_Open_ALPN
         (FD          => Interfaces.C.int (FD),
          Server_Name => C_Name,
          CA_File     => C_CA,
+         ALPN_Mode   => Map_ALPN_Mode (ALPN),
          Out_Conn    => Out_Ptr'Access);
 
       Interfaces.C.Strings.Free (C_Name);
@@ -128,6 +162,22 @@ is
    begin
       Status := Map_Status (C_Handshake (Conn.Ptr));
    end Handshake;
+
+   procedure Get_ALPN
+     (Conn   : Raw_Conn;
+      Proto  : out Negotiated_ALPN;
+      Status : out Status_Code)
+   is
+      Raw_ALPN : aliased Interfaces.C.int := 0;
+      RC       : Interfaces.C.int;
+   begin
+      Proto := Negotiated_None;
+      RC := C_Get_ALPN (Conn.Ptr, Raw_ALPN'Access);
+      Status := Map_Status (RC);
+      if Status = Status_OK then
+         Proto := Map_Negotiated_ALPN (Raw_ALPN);
+      end if;
+   end Get_ALPN;
 
    procedure Read
      (Conn       : in out Raw_Conn;

@@ -486,3 +486,41 @@ fix cycle is recorded here before modifying code.
   - Library: **2,688 / 2,688 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
   - Verification harness (`spark_webserver_verify.ads`): **2,769 / 2,769 checks proved** (0 unproved, 0 justified).
 - **Test (`alr -n test`):** PASS (`Test_Config`, `Test_App_Unit`, `Test_Session_Integration`, `Test_Rate_Limit_Helpers`, `Test_Logger`, `Test_Outer_Bookends_And_Pipeline` — `ALL TESTS PASSED`).
+
+### Iteration (Outbound HTTP Integration) 1 — `HTTP2_Webserver.Server`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-server.adb:1293, 1301: error: "Status_502_Bad_Gateway" not declared in "Types"` (`http2_webserver-http_client_driver.adb` compiled with 0 errors/warnings).
+- **Counterexample (if any):** N/A (compile-time check)
+- **Diagnosis:** `HTTP2_Router.Types` defines `HTTP_Status_Code` as `Natural range 100 .. 599` without a named `Status_502_Bad_Gateway` constant.
+- **Fix / Diff Summary:** Used `HTTP2_Router.Types.HTTP_Status_Code (502)` in `http2_webserver-server.adb`.
+- **Outcome:** Pending re-run.
+
+### Milestone — `http2_webserver` Non-Blocking Outbound HTTP Integration PASS
+- **Changes:** Added `http_client`, `tls_client`, and `ttl_cache` dependencies; exposed `Resolve_IPv4_Net` and `Connect_IPv4_Non_Blocking` in `HTTP2_Webserver.POSIX`; added `HTTP2_Webserver.HTTP_Client_Driver` (`SPARK_Mode => Off`) with `TTL_Cache.Table` DNS caching and non-blocking TCP + `TLS_Client` (ALPN) state machine; wired `Action_Call_HTTP`, `Outbound_HTTP_Hooks`, `Append_Poll_FDs`, `Step`, `Check_Timeouts`, `Deliver_HTTP_Replies`, and graceful shutdown drain into `HTTP2_Webserver.Server` while preserving 100% backward compatibility for existing `App_Handlers` callers.
+- **Build:** `alr -n build -- -gnatwae -gnatyg -gnat2022` — PASS (0 warnings, 0 errors).
+- **Prove:**
+  - `http2_webserver.gpr` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,876 / 5,876 checks proved**, 0 unproved, 0 justified.
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,957 / 5,957 checks proved**, 0 unproved, 0 justified.
+- **Test:** `alr -n test` — **ALL TESTS PASSED** (including `Test_Non_Blocking_Outbound_HTTP` verifying concurrent non-blocking completion ordering and `TTL_Cache` DNS cache hit).
+
+### Iteration (Continuation Engine) 2 — `HTTP2_Webserver.Server` Stack Usage
+- **Gate:** `test`
+- **Check / Message:** `SERVER_TASK EXCEPTION: raised STORAGE_ERROR : s-intman.adb:136 explicit raise` when running `WF_Server.Run` inside an Ada task during live `DB -> HTTP -> Respond` test.
+- **Counterexample (if any):** `Next_Action` embeds two `HTTP2.HPACK.Field_List` records (~560 KB total), so local `Next_Action` variables inside `Execute_Next_Action`, `Dispatch_Matched_Request`, `Deliver_DB_Replies`, and `Deliver_HTTP_Replies` exceeded the default Ada task stack (~1.5 MB).
+- **Diagnosis:** Stack-allocating multiple `Next_Action` copies in the event-loop dispatch path caused unnecessary stack pressure.
+- **Fix / Diff Summary:** Moved `Scratch_Next : Next_Action` onto the once-allocated `Server_State` record so all callbacks write directly into `Srv.Scratch_Next` with zero per-call stack copies; gave `Server_Task` in the test an 8 MB stack matching Linux's main thread.
+- **Outcome:** Pending re-run.
+
+### Milestone — `http2_webserver` Unified Continuation Engine, Generic `Stream_Context`, Dual-Stack & Monotonic Clock PASS
+- **Changes:**
+  - Added pure SPARK Gold `HTTP2_Webserver.Workflow` (`Next_Action`, `DB_Outcome`, `HTTP_Outcome`, `Max_Steps_Per_Request = 16`, `Advance_Step`).
+  - Parameterized `HTTP2_Webserver.Server` as a generic over `(type Stream_Context is private; Empty_Context : Stream_Context;)` with a single unified `App_Handlers` (`On_Request`, `On_DB_Reply`, `On_HTTP_Reply`), per-stream `Stream_Context` stored inside `Stream_Slot` (deterministically wiped on completion/error/disconnect), `Scratch_Next` on `Server_State`, and `Max_Steps_Per_Request -> 500` enforcement.
+  - Added C11 `ada4m_ws_net.c` (`getaddrinfo(3)` dual-stack `AF_UNSPEC` returning up to 4 IPv4/IPv6 endpoints, dual-stack non-blocking `connect(2)`, and `clock_gettime(CLOCK_MONOTONIC)`); upgraded `HTTP2_Webserver.HTTP_Client_Driver` to cache bounded `DNS_Address_List` using monotonic timestamps and fall back across resolved endpoints on connect failure while keeping `CLOCK_REALTIME` for `HTTP2_Webserver.Logger`.
+  - Updated `meta_e2e_testing/e2e_app/` to instantiate the new generic `HTTP2_Webserver.Server` API.
+- **Build:**
+  - `http2_webserver`: `alr -n build -- -gnatwae -gnatyg -gnat2022` (plus C11 `-Wall -Wextra -Werror`) — PASS.
+  - `meta_e2e_testing/e2e_app`: `alr -n build -- -gnatwae -gnatyg -gnat2022` — PASS.
+- **Prove:**
+  - `http2_webserver.gpr` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,907 / 5,907 checks proved**, 0 unproved, 0 justified.
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,988 / 5,988 checks proved**, 0 unproved, 0 justified.
+- **Test:** `alr -n test` — **ALL TESTS PASSED** (including live `DB -> HTTP -> Respond`, `HTTP -> DB -> Respond`, `Stream_Context` persistence and reset, `Max_Steps_Per_Request -> 500`, dual-stack `::1`, monotonic clock, and clean `SIGTERM` graceful drain).

@@ -1,12 +1,11 @@
 --  Minimal E2E application linking the http2_webserver library crate.
 --  Performs startup configuration, builds the application route table,
---  and hands control to HTTP2_Webserver.Server.Run.
+--  and hands control to E2E_Callbacks.E2E_Server.Run.
 
 with Ada.Command_Line;
 with HTTP2_Router.Dispatch;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.Env;
-with HTTP2_Webserver.Server;
 with E2E_Handlers;
 with E2E_Callbacks;
 
@@ -17,9 +16,11 @@ is
 
    Cfg      : HTTP2_Webserver.Config.Runtime_Config;
    Routes   : HTTP2_Router.Dispatch.Route_Table;
-   Handlers : constant HTTP2_Webserver.Server.App_Handlers :=
-     (On_Request  => E2E_Callbacks.On_Request'Access,
-      On_DB_Reply => E2E_Callbacks.On_DB_Reply'Access);
+   Handlers : constant E2E_Callbacks.E2E_Server.App_Handlers :=
+     (On_Request    => E2E_Callbacks.On_Request'Access,
+      On_DB_Reply   => E2E_Callbacks.On_DB_Reply'Access,
+      On_HTTP_Reply =>
+        E2E_Callbacks.E2E_Server.Default_On_HTTP_Reply'Access);
    OK       : Boolean;
 begin
    HTTP2_Webserver.Env.Load_Config (Cfg, OK);
@@ -29,7 +30,7 @@ begin
    end if;
 
    E2E_Handlers.Build_E2E_Routes (Routes);
-   HTTP2_Webserver.Server.Run
+   E2E_Callbacks.E2E_Server.Run
      (Cfg      => Cfg,
       Routes   => Routes,
       Handlers => Handlers,

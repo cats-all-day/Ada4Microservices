@@ -1,11 +1,15 @@
 with "http2.gpr";
 with "http2_router.gpr";
+with "http_client.gpr";
 with "pg_wire.gpr";
 with "pg_pooler.gpr";
 with "rate_limiter.gpr";
+with "tls_client.gpr";
+with "ttl_cache.gpr";
 
 library project Http2_Webserver is
 
+   for Languages use ("Ada", "C");
    for Library_Name use "Http2_Webserver";
    for Library_Kind use "static";
    for Source_Dirs use ("src");
@@ -18,6 +22,12 @@ library project Http2_Webserver is
          "-gnatwae",
          "-gnatyg",
          "-gnata");
+      for Default_Switches ("C") use
+        ("-std=c11",
+         "-O2",
+         "-Wall",
+         "-Wextra",
+         "-Werror");
    end Compiler;
 
    package Prove is

@@ -48,6 +48,44 @@ is
       Would_Block : out Boolean;
       OK          : out Boolean);
 
+   Max_DNS_Endpoints : constant Positive := 4;
+   subtype DNS_Endpoint_Index is Positive range 1 .. Max_DNS_Endpoints;
+   subtype DNS_Endpoint_Count is Natural range 0 .. Max_DNS_Endpoints;
+
+   type Address_Family is (Family_None, Family_IPv4, Family_IPv6);
+   type Addr_Bytes_16 is array (1 .. 16) of Interfaces.Unsigned_8;
+
+   type Resolved_Endpoint is record
+      Family   : Address_Family         := Family_None;
+      Addr     : Addr_Bytes_16          := [others => 0];
+      Scope_ID : Interfaces.Unsigned_32 := 0;
+   end record;
+
+   Empty_Endpoint : constant Resolved_Endpoint :=
+     (Family => Family_None, Addr => [others => 0], Scope_ID => 0);
+
+   type Endpoint_Array is array (DNS_Endpoint_Index) of Resolved_Endpoint;
+
+   type DNS_Address_List is record
+      Items : Endpoint_Array     := [others => Empty_Endpoint];
+      Count : DNS_Endpoint_Count := 0;
+   end record;
+
+   Empty_DNS_List : constant DNS_Address_List :=
+     (Items => [others => Empty_Endpoint], Count => 0);
+
+   procedure Resolve_Host
+     (Host  : String;
+      Addrs : out DNS_Address_List;
+      OK    : out Boolean);
+
+   procedure Connect_Endpoint_Non_Blocking
+     (Ep          : Resolved_Endpoint;
+      Port        : Positive;
+      FD          : out FD_Type;
+      In_Progress : out Boolean;
+      OK          : out Boolean);
+
    procedure Connect_TCP_Non_Blocking
      (Host        : String;
       Port        : Positive;
@@ -124,6 +162,8 @@ is
       Millis       : out Natural);
 
    function Current_Unix_Seconds return Interfaces.Integer_64;
+
+   function Current_Monotonic_Seconds return Interfaces.Integer_64;
 
    procedure Write_Stdout
      (Buf : String;

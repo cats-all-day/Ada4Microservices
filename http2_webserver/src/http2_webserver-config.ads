@@ -24,9 +24,14 @@ is
    Max_Timeout_Ms          : constant Positive := 600_000;
    Max_DB_Query_Bytes      : constant Positive := 2_048;
    Max_DB_Resp_Bytes       : constant Positive := 16_384;
-   Max_Rate_Limit_Requests : constant Positive := 1_000_000;
-   Max_Rate_Limit_Window_S : constant Positive := 86_400;
-   Max_Rate_Limit_Entries  : constant Positive := 256;
+   Max_Rate_Limit_Requests      : constant Positive := 1_000_000;
+   Max_Rate_Limit_Window_S      : constant Positive := 86_400;
+   Max_Rate_Limit_Entries       : constant Positive := 256;
+   Max_Outbound_HTTP_Requests   : constant Positive := 16;
+   Max_Outbound_HTTP_Body_Bytes : constant Positive := 16_384;
+   Max_Outbound_DNS_Entries     : constant Positive := 64;
+   Default_Outbound_DNS_TTL_S   : constant Positive := 60;
+   Default_Outbound_Timeout_Ms  : constant Positive := 5_000;
 
    subtype Port_Number is Positive range 1 .. 65_535;
    subtype PG_Pool_Size_Type is Positive range 1 .. Max_PG_Servers;

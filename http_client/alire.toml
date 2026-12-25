@@ -1,0 +1,29 @@
+name = "http_client"
+description = "Pure SPARK Gold Sans-I/O outbound HTTP/1.1 and HTTP/2 client core"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["http", "http1", "http2", "client", "sans-io", "spark", "verification"]
+
+project-files = ["http_client.gpr"]
+
+[[depends-on]]
+http2 = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+http2 = { path = "../http2" }
+
+[[actions]]
+type = "test"
+command = [
+  "alr", "-n", "exec", "--",
+  "gprbuild", "-P", "tests/http_client_tests.gpr", "-p"
+]
+
+[[actions]]
+type = "test"
+command = ["./tests/bin/test_http_client"]
