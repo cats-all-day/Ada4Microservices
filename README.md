@@ -336,7 +336,17 @@ python3 meta_e2e_testing/test_demo_e2e.py
 
 ### 4. Project Roadmap
 
-TBD
+1. **Compact Header Arena (`HTTP2.HPACK.Field_List`)**
+   - Replace the ~278 KB per-value `Field_List` (`64 × (256 + 4096)`) with a compact single-buffer header arena (e.g., 8–16 KB + offset/length table) to reduce RAM usage across active stream slots on 128 MiB serverless containers.
+
+2. **Outbound HTTP/2 (`h2c` / TLS) Multiplexed Connection Reuse**
+   - Extend `HTTP2_Webserver.HTTP_Client_Driver` with bounded, persistent connection reuse for outbound `h2c` and HTTPS/TLS calls (complementing the existing 8-slot cleartext HTTP/1.1 keep-alive pool) to cut per-request handshake latency and CPU under ≤1 vCPU limits.
+
+3. **Schema & DTO Authoring Ergonomics / Codegen**
+   - Add a lightweight codegen script or helper layer to eliminate verbose hand-written `JSON_Binder` DTO boilerplate and `PG_Data.Schema` `Expected_Table` byte-array constants, while improving GNATprove latency on large handler units.
+
+4. **Core CRUD Primitives**
+   - Add path parameter extraction (e.g., `/api/items/:id`), `key=value` query-parameter parsing on top of `Request_Head.Query`, and built-in multi-statement `BEGIN`/`COMMIT` transaction orchestration inside `HTTP2_Webserver.Server`.
 
 ---
 
