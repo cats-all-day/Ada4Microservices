@@ -188,4 +188,17 @@ is
       end if;
    end Encode_Typed_Response;
 
+   procedure Append_Extra_Headers
+     (Target : in out HTTP2.HPACK.Field_List;
+      Extra  : HTTP2.HPACK.Field_List)
+   is
+   begin
+      for I in 1 .. Extra.Count loop
+         pragma Loop_Invariant
+           (Target.Count = Target'Loop_Entry.Count + I - 1);
+         Target.Count := Target.Count + 1;
+         Target.Items (Target.Count) := Extra.Items (I);
+      end loop;
+   end Append_Extra_Headers;
+
 end HTTP2_Router.JSON_Glue;

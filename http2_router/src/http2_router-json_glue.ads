@@ -155,4 +155,14 @@ is
                   and then Response_Headers.Count = 4
                   and then (if Head_Only then Response_Body_Len = 0);
 
+   --  Appends extra response headers (e.g. Set-Cookie, Cache-Control) to a
+   --  JSON response Field_List built by Encode_Typed_Response or
+   --  Build_JSON_Response_Headers.
+   procedure Append_Extra_Headers
+     (Target : in out HTTP2.HPACK.Field_List;
+      Extra  : HTTP2.HPACK.Field_List)
+     with Always_Terminates,
+          Pre  => Target.Count + Extra.Count <= HTTP2.HPACK.Max_Header_Fields,
+          Post => Target.Count = Target'Old.Count + Extra.Count;
+
 end HTTP2_Router.JSON_Glue;

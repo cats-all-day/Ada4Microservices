@@ -235,7 +235,8 @@ is
    procedure Append_Set_Cookie_Header
      (Fields : in out HTTP2.HPACK.Field_List;
       Header : Bounded_Set_Cookie)
-     with Pre  => Fields.Count < HTTP2.HPACK.Max_Header_Fields
+     with Always_Terminates,
+          Pre  => Fields.Count < HTTP2.HPACK.Max_Header_Fields
                   and then Header.Length in 1 .. Max_Set_Cookie_Length
                   and then Is_Header_Safe_Bytes (Header),
           Post => Fields.Count = Fields'Old.Count + 1;

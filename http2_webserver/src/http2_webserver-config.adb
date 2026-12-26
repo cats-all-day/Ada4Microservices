@@ -36,7 +36,8 @@ is
          PG_Pool_Size        => Default_PG_Pool_Size,
          Rate_Limit_Enabled  => Default_Rate_Limit_Enabled,
          Rate_Limit_Requests => Default_Rate_Limit_Requests,
-         Rate_Limit_Window_S => Default_Rate_Limit_Window_S);
+         Rate_Limit_Window_S => Default_Rate_Limit_Window_S,
+         Outbound_DNS_TTL_S  => Default_Outbound_DNS_TTL_S);
    end Default_Runtime_Config;
 
    procedure Parse_Positive_Bounded

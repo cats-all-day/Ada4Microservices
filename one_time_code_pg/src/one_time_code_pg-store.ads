@@ -287,6 +287,21 @@ is
              else
                Last = 0);
 
+   --  Encodes SELECT ... FROM "public"."otp_challenges" WHERE "subject" = $1
+   --  ORDER BY "created_at" DESC LIMIT 1 (regardless of consumed/locked state,
+   --  allowing Verify_Challenge to distinguish replay vs lockout vs expiry).
+   procedure Encode_Find_Latest_By_Subject
+     (Subject : Bounded_Subject;
+      Output  : in out PG_Wire.Types.Octet_Array;
+      Last    : out PG_Wire.Types.Byte_Count;
+      Status  : out PG_Data.Types.Data_Status)
+     with Pre  => Is_Valid_Subject (Subject),
+          Post =>
+            (if Status = PG_Data.Types.Data_OK then
+               Last >= 41 and then Last <= Output'Length
+             else
+               Last = 0);
+
    --  Encodes SELECT ... FROM "public"."otp_challenges" WHERE "code_hash" = $1
    --  LIMIT 1.
    procedure Encode_Find_By_Code_Hash

@@ -7,6 +7,7 @@
 
 with Interfaces;
 with HTTP2.Types;
+with HTTP2.HPACK;
 with HTTP2_Router.Types;
 with HTTP2_Router.Dispatch;
 with PG_Wire.Types;
@@ -122,6 +123,24 @@ is
      (On_Request    => Default_On_Request'Access,
       On_DB_Reply   => Default_On_DB_Reply'Access,
       On_HTTP_Reply => Default_On_HTTP_Reply'Access);
+
+   --  Returns the decoded HTTP/2 request header fields for the stream
+   --  currently being dispatched inside On_Request (or Empty_Field_List
+   --  when called outside On_Request).
+   function Current_Request_Headers return HTTP2.HPACK.Field_List;
+
+   --  Copies the current request's decoded HTTP/2 headers into Fields
+   --  without returning Field_List by value.
+   procedure Get_Current_Request_Headers
+     (Fields : out HTTP2.HPACK.Field_List);
+
+   --  Zero-copy case-insensitive single-header lookup against the active
+   --  request inside On_Request (avoids copying the full Field_List).
+   procedure Find_Current_Request_Header
+     (Name      : String;
+      Value     : out String;
+      Value_Len : out Natural;
+      Found     : out Boolean);
 
    --  Hands control to the HTTP/2 + PostgreSQL + outbound HTTP event loop
    --  using the caller's configuration, route table, unified continuation

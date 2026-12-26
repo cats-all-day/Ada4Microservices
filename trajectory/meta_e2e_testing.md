@@ -143,3 +143,193 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings).
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **2,752 / 2,752 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
 - **Live PostgreSQL 19 E2E (`python3 meta_e2e_testing/test_pg19_e2e.py`):** PASS (`ALL PG 19 E2E CHECKS PASSED` — Phase 1 readiness 503->200 over TCP & Unix, Phase 2 SCRAM-SHA-256 Extended Queries, Phase 3 `PG_POOL_SIZE=1` concurrency & multiplexed stream contention, Phase 4 two-phase `GOAWAY` `SIGTERM` drain, Phase 5 teardown).
+
+---
+
+## Full-Stack Demo App (`demo_app`: `vault_api` + `vault_enrichment`)
+
+### Iteration 1 — `demo_app` (`Enrichment_Handlers`, `Vault_Handlers`, `Vault_Callbacks`)
+- **Gate:** `build`
+- **Check / Message:**
+  - `enrichment_handlers.adb:134`: `"Decode_Boolean" is undefined` (exact name is `Decode_Bool`).
+  - `vault_handlers.adb:765,771,828,898`: `JSON_Binder.Writer` API mismatches (`Initialize (W, Output)`, `Write_Key`, `Write_Bool_Field`, `W.Written`).
+  - `vault_callbacks.adb:267,525,594,664,769,805`: `PG_Data.Repository` (`Encode_Update` takes `Id`, `Entity_Result`, `Decode_Insert_Response` / `Decode_Update_Response`) and `App_Session_Management.Tokens.Hash_Token` (procedure with `out Hash` and `out Status`).
+  - `vault_callbacks.ads:67`: `cannot call "Empty_Vault_Context" before body seen` in generic instantiation.
+  - Style/warning checks (`-gnatys`, `-gnatwc`, `-gnatwu`, `-gnatyM`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Initial draft used approximate names for `JSON_Binder` boolean/writer helpers and `PG_Data.Repository` result types, and used a function instead of a constant for `Empty_Vault_Context`.
+- **Fix / Diff Summary:** Updated to exact `Decode_Bool`, `Write_Bool_Field`, `Write_Key`, `Writer.Initialize (W, Buf)` / `W.Written`, `PG_Data.Repository.Entity_Result` / `Decode_Insert_Response` / `Decode_Update_Response` / `Encode_Update (Id, Entity, ...)`, `Hash_Token` procedure, `Empty_Vault_Context` constant, forward specs for local subprograms, and line wrapping.
+- **Outcome:** Re-running `demo_app` build and `gnatprove`.
+
+### Iteration 2 — `demo_app` (`Vault_Auth`, `Vault_Schema`)
+- **Gate:** `build`
+- **Check / Message:**
+  - `vault_auth.ads:12`: `with HTTP2_Router.Auth` unused in spec (`-gnatwu`); `vault_auth.adb:63`: missing forward spec (`-gnatys`).
+  - `vault_schema.ads:10`: `with One_Time_Code_PG.Store` unused in spec (`-gnatwu`); `vault_schema.adb:22,37,38,55,158`: missing forward spec (`-gnatys`), `=` operators on `Bounded_Ident` and `OID` not directly visible, and two 80-char lines (`-gnatyM`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Remaining style/visibility issues in `Vault_Auth` and `Vault_Schema` after `Enrichment_*` and `Vault_Handlers`/`Vault_Callbacks` compiled cleanly.
+- **Fix / Diff Summary:** Moved `with HTTP2_Router.Auth` and `with One_Time_Code_PG.Store` to bodies, added forward specs for local helpers, added `use type PG_Data.Types.Bounded_Ident` / `PG_Wire.Types.OID`, and wrapped 80-char lines.
+- **Outcome:** Re-running `demo_app` build and `gnatprove`.
+
+### Iteration 3 — `demo_app` GNATprove (`Vault_Schema`, `Vault_Auth`, `Vault_Handlers`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `vault_schema.adb:20`: `medium: overflow check might fail, cannot prove upper bound for S'First + I`
+  - `vault_schema.adb:110,211`: `warning: unused assignment`
+  - `vault_schema.adb:140`: `medium: "Sub_Str" might not be initialized`
+  - `vault_schema.ads:22`: `medium: postcondition might fail, cannot prove Is_Valid_Expected_Table (S.Tables (T))`
+  - `vault_auth.ads:92`: `warning: "Ctx" is not modified, could be IN`
+  - `vault_handlers.adb:1137,1180`: `warning: no Always_Terminates aspect available for "Append_Set_Cookie_Header"`
+- **Counterexample (if any):** `S'First + I` could overflow if `S'First = Integer'Last`; `Make_Ident` lacked an element-wise postcondition so `Is_Valid_Expected_Table` could not see the column identifiers.
+- **Diagnosis:** Standard SPARK proof obligations on local helper contracts, initialization, and `-j0` memory pressure in the 2 GiB Podman VM.
+- **Fix / Diff Summary:** Changed `S (S'First + I - 1)` to `S (S'First + (I - 1))`, added element-wise postcondition and loop invariant to `Make_Ident`, initialized `Sub_Str`, removed unused assignments, updated `Authenticate_Pipeline_Request` to record `Principal_Subject` in `Ctx`, used `Append_Header_Octets` in `Vault_Handlers` for `set-cookie` (keeping `App_Session_Management.Cookies.Format_Set_Cookie` / `Format_Expired_Set_Cookie` for formatting), and set `-j2` in `demo_app.gpr`.
+- **Outcome:** Pending re-run of `demo_app` build and `gnatprove`.
+
+### Iteration 4 — `meta_e2e_testing/test_demo_e2e.py` (`podman-compose` CLI compatibility)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 1)
+- **Check / Message:**
+  - Pre-PG `/healthz=200` and `/readyz=503` PASSED.
+  - `podman compose -p ada4m_demo_e2e -f compose.demo.yaml ps -q postgres` exited with code `2`.
+- **Counterexample (if any):** `podman-compose` rejects positional service arguments on `ps -q <service>` and `--no-log-prefix` on `logs`.
+- **Diagnosis:** `DemoComposeRunner.container_id` and Phase 8 log inspection assumed `docker-compose` flag syntax instead of engine-native `podman`/`docker` commands (`ps --filter label=com.docker.compose.project=... --filter label=com.docker.compose.service=...` and `logs <cid>`).
+- **Fix / Diff Summary:** Updated `DemoComposeRunner.container_id` to query by Compose labels via `engine_cmd("ps", "-a", "-q", ...)` and updated log fetching to use `engine_cmd("logs", cid)`.
+- **Outcome:** Re-running `test_demo_e2e.py`.
+
+### Iteration 5 — `meta_e2e_testing/compose.demo.yaml` (Mailpit entrypoint vs command)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 2)
+- **Check / Message:**
+  - Phase 1 PASS (`pre-PG /healthz=200 /readyz=503`, `PostgreSQL 19.0`, `/readyz=200`, `PG_Data.Schema` validated all 3 tables, outer bookend `403 bookend_blocked`).
+  - Phase 2 `mailpit_clear(18025)` failed with `ConnectionRefusedError: [WinError 10061]`.
+- **Counterexample (if any):** `docker.io/axllent/mailpit:latest` already sets `Entrypoint: ["/mailpit"]`.
+- **Diagnosis:** Including `/mailpit` in `command:` passed `/mailpit` as an unknown subcommand to `/mailpit`, causing the Mailpit container to exit immediately.
+- **Fix / Diff Summary:** Removed the duplicate `/mailpit` from `mailpit.command` in `compose.demo.yaml` (leaving `--send-api-auth-accept-any` and `--disable-http-compression`).
+- **Outcome:** Re-running `test_demo_e2e.py`.
+
+### Iteration 6 — `meta_e2e_testing/test_demo_e2e.py` (Phase 7 `vault_enrichment` restart)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 7)
+- **Check / Message:**
+  - Phases 1, 2, 3, 4, 5 (`10/10` concurrent + `8/8` multiplexed), 6 (`429` + reset recovery), and Phase 7 `502` & `503` ALL PASSED.
+  - After `compose("start", "vault_enrichment")` + `0.8s` sleep, `POST /api/items` returned `503` instead of `201`.
+- **Counterexample (if any):** `podman-compose stop`/`start` vs `podman stop`/`start` and fixed `0.8s` sleep.
+- **Diagnosis:** Either `podman-compose start` did not restart the service cleanly or `vault_enrichment` needed >0.8s (or got a new IP while `HTTP_Client_Driver`'s 60s DNS cache held the old IP).
+- **Fix / Diff Summary:** Use engine-native `engine_cmd("stop", enr_cid)` / `engine_cmd("start", enr_cid)` (and if the container IP changed across restart, verify with a retry loop; if DNS TTL holds the old IP, use `pause`/`unpause` or inspect IP). First checking engine-native `stop`/`start` with a 5s retry loop and printing container IP before/after.
+- **Outcome:** Rebuilding `demo_app` with Iteration 3 GNATprove fixes and re-running E2E.
+
+### Iteration 7 — `meta_e2e_testing/test_demo_e2e.py` (Phase 7 Podman IP reassignment vs 60s DNS cache)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 7)
+- **Check / Message:** After `podman stop` + `podman start` on `vault_enrichment`, `POST /api/items` still returned `503` throughout the 10s retry loop.
+- **Counterexample (if any):** Podman netavark assigns a new container IP upon `stop`/`start`, while `HTTP2_Webserver.HTTP_Client_Driver` caches resolved DNS endpoints in `TTL_Cache` for `Default_Outbound_DNS_TTL_S = 60` seconds.
+- **Diagnosis:** Because `vault_enrichment` received a new IP on restart, `vault_api` continued dialing the cached old IP until the 60s DNS TTL expired.
+- **Fix / Diff Summary:** Use `engine_cmd("pause", enr_cid)` to simulate temporary upstream unavailability (exercising `HTTP_Client_Driver.Check_Timeouts` -> `503 upstream_unavailable`) and `engine_cmd("unpause", enr_cid)` to preserve the container's IP and verify immediate `201` recovery.
+- **Outcome:** Re-running `test_demo_e2e.py`.
+
+### Iteration 8 — `meta_e2e_testing/test_demo_e2e.py` (Phase 6 rate-limit burst crossing 3s window boundary)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 6)
+- **Check / Message:** `AssertionError: Rate limiter never tripped 429!`
+- **Counterexample (if any):** Opening 20 separate TCP/HTTP2 connections across a 3-second fixed window split the 20 requests across two adjacent windows (<15 each).
+- **Diagnosis:** Reconnecting on every iteration made the 20-request loop slower than the 3-second window boundary.
+- **Fix / Diff Summary:** Send the rate-limit burst over a single persistent `H2CClient` connection (completing all 16+ requests in <100ms inside one fixed window).
+- **Outcome:** Re-running `test_demo_e2e.py`.
+
+### Iteration 9 — `meta_e2e_testing/test_demo_e2e.py` (Phase 8 new-connection rejection through Podman host proxy)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 8)
+- **Check / Message:**
+  - Phases 1–7 ALL PASSED (including Phase 7 `502` error, `503` pause timeout, and `201` recovery).
+  - Phase 8 received Phase-1 `GOAWAY(2147483647, 0)`, then failed `assert_can_refuse_new_conn` because raw `socket.create_connection` succeeded against Windows Podman's `gvproxy` port forwarder before the closed container listener reset the stream.
+- **Counterexample (if any):** `gvproxy` accepts TCP SYN on `127.0.0.1:18090` before forwarding and receiving `ECONNREFUSED` from the container.
+- **Diagnosis:** Checking only `socket.create_connection` tests the host proxy rather than the container's HTTP/2 listener; attempting an `H2CClient` handshake + `/healthz` (matching `test_pg19_e2e.py`) accurately verifies the listener is closed.
+- **Fix / Diff Summary:** Updated `assert_can_refuse_new_conn` in `test_demo_e2e.py` to attempt an `H2CClient` handshake + `/healthz` and assert it raises `ConnectionRefusedError` / `ConnectionResetError` / `EOFError` / `TimeoutError` / `OSError`.
+- **Outcome:** Re-running `test_demo_e2e.py`.
+
+### Iteration 10 — `meta_e2e_testing/test_demo_e2e.py` (PostgreSQL logs on `stderr`)
+- **Gate:** `e2e` (`test_demo_e2e.py`, Phase 8 final log check)
+- **Check / Message:**
+  - Phases 1–8 functional checks (including `SIGTERM` graceful drain with exit code `0`, `vault_api` + `vault_enrichment` JSON access logs & outer bookend logs) ALL PASSED.
+  - Final assertion `assert "method=scram-sha-256" in post_init` failed because `DemoComposeRunner.logs` only read `stdout` while `postgres` writes server logs to `stderr`.
+- **Counterexample (if any):** `podman logs <postgres_cid>` emits PostgreSQL server logs on `stderr`.
+- **Diagnosis:** `DemoComposeRunner.logs` discarded `res.stderr`.
+- **Fix / Diff Summary:** Return `res.stdout + "\n" + res.stderr` from `DemoComposeRunner.logs`.
+- **Outcome:** Rebuilding & SPARK-verifying `demo_app`, then running final full E2E pass.
+
+### Iteration 11 — `demo_app` (`Vault_Schema`, `Vault_Handlers`)
+- **Gate:** `build`
+- **Check / Message:**
+  - `vault_schema.ads:21`: `operator for type "Interfaces.Unsigned_8" is not directly visible`
+  - `vault_handlers.adb:1138,1181`: `expected type "HTTP2.Types.Octet_Array"`, `found type "Crypto.Types.Octet_Array"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Make_Ident` postcondition used `=` on `PG_Wire.Types.Octet` without `use type`, and `Set_Cookie.Data` is `Crypto.Types.Octet_Array`.
+- **Fix / Diff Summary:** Added `use type PG_Wire.Types.Octet;` in `vault_schema.ads` and bridged `Set_Cookie.Data` via `App_Session_Management.Types.Copy_Crypto_To_HTTP2` into `HTTP2.Types.Octet_Array` in `vault_handlers.adb`.
+- **Outcome:** Re-running `demo_app` build and `gnatprove`.
+
+### Iteration 12 — `demo_app` GNATprove (`Vault_Schema`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `vault_schema.ads:28`: `medium: postcondition might fail, cannot prove Is_Valid_Expected_Table (S.Tables (T))` (timeout on pairwise distinctness quantifier over 7 `Make_Ident` calls).
+  - `vault_schema.ads:63,69`: `"Last" might not be initialized in "Encode_Insert_Vault_Item"` (earlier global replacement removed `Last := 0;` before early returns).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Static byte-array `Bounded_Ident` constants allow GNATprove to discharge `Is_Valid_Expected_Table` statically without unrolling `Make_Ident`; `Last := 0;` is needed before early-return `Bind_*` checks.
+- **Fix / Diff Summary:** Defined `Vault_Items_Table` using static `Bounded_Ident` constants (matching `Session_Table_Metadata` / `Challenge_Table_Metadata`) and restored `Last := 0;` in `Encode_Find_Latest_OTP_By_Subject` and `Encode_Insert_Vault_Item`.
+- **Outcome:** Re-running `demo_app` build and `gnatprove`.
+
+### Iteration 13 — `demo_app` GNATprove (`Enrichment_Handlers`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `Vault_Schema`, `Vault_Auth`, and `Vault_Handlers` ALL PROVED with 0 errors and 0 warnings!
+  - `enrichment_handlers.adb:267-270,330`: 5 `warning: unused assignment`
+  - `enrichment_handlers.adb:344`: `medium: assertion might fail` on `pragma Assert (JSON_Binder.Types.Is_OK (Tag_S));`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Redundant initial assignments before `out`-parameter calls, and `Tag_Strings.From_String` status was asserted rather than handled on error.
+- **Fix / Diff Summary:** Removed the 5 unused initial assignments and replaced `pragma Assert (Is_OK (Tag_S))` with a proper `if not Is_OK (Tag_S)` `500` error response in `enrichment_handlers.adb`.
+- **Outcome:** Re-running `demo_app` build and `gnatprove`.
+
+### Iteration 14 — `demo_app` GNATprove (`Enrichment_Handlers`)
+- **Gate:** `gnatprove`
+- **Check / Message:** `enrichment_handlers.adb:264:07: warning: initialization of "Resp" has no effect` (0 unproved checks across all 4 SPARK Gold packages).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Every field of `Resp` is explicitly written before being read, so default-initializing `Resp` at declaration was flagged under `--warnings=error`.
+- **Fix / Diff Summary:** Changed `Resp : Enrich_Response_DTO := Default_Enrich_Response;` to `Resp : Enrich_Response_DTO;`.
+- **Outcome:** Re-running final `demo_app` build and `gnatprove`.
+
+### Iteration 15 — `demo_app` GNATprove (`Vault_Handlers`)
+- **Gate:** `gnatprove`
+- **Check / Message:** `vault_handlers.adb:1142,1193`: `warning: no Always_Terminates aspect available for "Copy_Crypto_To_HTTP2" [assumed-always-terminates]` (0 unproved checks across all 4 SPARK Gold packages).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `--no-subprojects` skips analyzing `app_session_management`, so GNATprove warns when calling an unanalyzed external procedure from `Vault_Handlers`.
+- **Fix / Diff Summary:** Replaced the two `Copy_Crypto_To_HTTP2` calls in `vault_handlers.adb` with a direct bounded `for I in 1 .. Set_Cookie.Length` copy loop.
+- **Outcome:** Re-running final `demo_app` build and `gnatprove --checks-as-errors=on`.
+
+### Iteration 16 — `demo_app` GNATprove (`Vault_Handlers.Subject_To_String`)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - `vault_handlers.adb:914,1222,1270,1347`: 4x `medium: precondition might fail, cannot prove Value'Length <= Max_Input_Length` on `Write_String_Field (..., Subject_To_String (Subject), ...)`.
+  - All other units (`Vault_Schema`, `Vault_Auth`, `Enrichment_Handlers`) had **0** warnings and **0** unproved checks.
+- **Counterexample (if any):** `Subject_To_String` had an unconstrained `String` return type with no `Post` contract, so GNATprove could not inline it or bound `Subject_To_String'Result'Length`.
+- **Diagnosis:** Missing `Post => Subject_To_String'Result'Length = S.Length` on local helper `Subject_To_String`.
+- **Fix / Diff Summary:** Added `with Post => Subject_To_String'Result'Length = S.Length` to `Subject_To_String` in `vault_handlers.adb`.
+- **Outcome:** Re-running final `demo_app` build and `gnatprove --checks-as-errors=on`.
+
+### Iteration 17 — `demo_app` GNATprove (`Vault_Handlers` final 4 flow items)
+- **Gate:** `gnatprove`
+- **Check / Message:**
+  - All 4 `Write_String_Field` length preconditions PROVED!
+  - `vault_handlers.adb:32`: `medium: "Res" might not be initialized` (in `Subject_To_String`).
+  - `vault_handlers.adb:234,389,563`: 3x `warning: unused assignment` (`HTTP_Status := Status_200_OK;` overwritten by `Check_JSON_Request_Preconditions`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Flow analysis requires `Res` initialized when filled in a loop, and flags redundant `HTTP_Status` initialization before `out` parameter call.
+- **Fix / Diff Summary:** Initialized `Res : String (1 .. S.Length) := [others => ' '];` in `Subject_To_String` and removed the 3 redundant `HTTP_Status := Status_200_OK;` assignments in `vault_handlers.adb`.
+- **Outcome:** Re-running final `demo_app` build and `gnatprove --checks-as-errors=on`.
+
+### Final Milestone Summary — Full-Stack Ada4Microservices Demo (`demo_app`)
+- **Servers Built & Verified:**
+  - `vault_api` (user-facing `h2c` server with PostgreSQL 19, Mailpit, internal `h2c` calls, opaque `app_session_management` cookies, `one_time_code` OTP, `App_Auth.Principal.Session_Provider`, `HTTP2_Router.Pipeline.Runner`, `PG_Data.Schema`, rate limiting, outer bookends, and JSON access logs).
+  - `vault_enrichment` (unexposed internal/upstream `h2c` server with outer bookends, JSON access logs, and `POST /internal/enrich`).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS — **8,522 / 8,522 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
+- **Library Fix (`http2_webserver` `SPARK_Mode => Off` boundary only; 0 pure Sans-I/O crates modified):**
+  - Exposed `HTTP2_Webserver.Server.Current_Request_Headers` (`trajectory/http2_webserver.md` Iteration 23); re-verified `http2_webserver` build PASS, GNATprove **5,907 / 5,907 checks proved**, `alr -n test` PASS.
+- **Live Compose E2E (`python -u meta_e2e_testing/test_demo_e2e.py`):** PASS (`Exit Code: 0`, `55s`, `=== ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED ===`, clean `compose down -v --remove-orphans`).
+
+### Post-Demo Upgrades Integration (`demo_app` + `test_demo_e2e.py`) — PASS
+- Updated `demo_app` to use `One_Time_Code_PG.Store.Encode_Find_Latest_By_Subject`, `App_Session_Management.Cookies.Append_Set_Cookie_Header` (`Always_Terminates`), `HTTP2_Router.Types.Request_Head.Query`, split-phase `HTTP2_Router.Pipeline.Runner` (`Execute_Before_Auth` -> async PG lookup -> `Resume_From_Auth`), and `Get_Current_Request_Headers`.
+- **Build & GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**8,525 / 8,525 checks proved**).
+- **Live E2E (`python -u meta_e2e_testing/test_demo_e2e.py`):** PASS (`Exit Code: 0`, `61s`, including `GET /api/me?source=e2e&verbose=1` query check and real `stop` + `start` DNS cache invalidation recovery on `vault_enrichment`).

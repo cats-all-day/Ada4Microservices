@@ -276,3 +276,22 @@ is recorded here before modifying code.
 - **GNATprove (library `http2_router.gpr`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4977/4977 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
 - **GNATprove (generic instantiations `spark_router_verify.ads`, including `Demo_Pipeline_Runner`):** PASS (**5309/5309 checks proved**, 0 unproved, 0 warnings, 0 `pragma Assume`)
 - **Test (`alr -n test`):** PASS (`Test_Types_And_Head`, `Test_Dispatch`, `Test_Health`, `Test_JSON_Glue`, `Test_Auth_Policy_And_Dispatch`, `Test_Three_Phase_Pipeline`, `Test_Session_E2E` — `ALL TESTS PASSED`)
+
+---
+
+## Post-Demo Enhancements (`Request_Head.Query`, Split-Phase `Pipeline.Runner`, `JSON_Glue.Append_Extra_Headers`)
+
+### Iteration 1 — `http2_router` (`Session` aggregates & line length)
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_router-json_glue.adb:197:80: (style) this line is too long: 80 [-gnatyM]`
+  - `http2_router-session.ads:40,85`: `no value supplied for component "Query" / "Query_Too_Long"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Adding `Query` and `Query_Too_Long` to `Request_Head` required updating the two explicit `Request_Head` aggregates in `HTTP2_Router.Session`.
+- **Fix / Diff Summary:** Wrapped line 197 in `http2_router-json_glue.adb` and added `Query`/`Query_Too_Long` defaults to `HTTP2_Router.Session`.
+- **Outcome:** Re-running `http2_router` build, `gnatprove`, and `test`.
+
+### Milestone — Post-Demo Enhancements (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS.
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**1,885 / 1,885 checks proved**).
+- **Test (`alr -n test`):** PASS.

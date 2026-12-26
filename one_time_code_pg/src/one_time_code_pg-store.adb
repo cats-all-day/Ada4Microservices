@@ -414,6 +414,34 @@ is
          Status => Status);
    end Encode_Find_Active_By_Subject;
 
+   procedure Encode_Find_Latest_By_Subject
+     (Subject : Bounded_Subject;
+      Output  : in out PG_Wire.Types.Octet_Array;
+      Last    : out PG_Wire.Types.Byte_Count;
+      Status  : out PG_Data.Types.Data_Status)
+   is
+      Query_SQL : constant String :=
+        Select_Columns_SQL &
+        "WHERE ""subject"" = $1 " &
+        "ORDER BY ""created_at"" DESC LIMIT 1";
+      Params : PG_Data.Values.Param_List;
+   begin
+      Last := 0;
+      PG_Data.Values.Clear (Params);
+      PG_Data.Values.Bind_Text
+        (Params, Subject.Data (1 .. Subject.Length), Status);
+      if Status /= PG_Data.Types.Data_OK then
+         return;
+      end if;
+
+      PG_Data.Query.Encode_Query
+        (SQL    => PG_Wire.Types.From_String (Query_SQL),
+         Params => Params,
+         Output => Output,
+         Last   => Last,
+         Status => Status);
+   end Encode_Find_Latest_By_Subject;
+
    procedure Encode_Find_By_Code_Hash
      (Hash   : Code_Hash;
       Output : in out PG_Wire.Types.Octet_Array;

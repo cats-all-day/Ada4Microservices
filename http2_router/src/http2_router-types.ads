@@ -175,6 +175,8 @@ is
       Method                : HTTP_Method         := Method_Unknown;
       Path                  : Bounded_Path        := Empty_Path;
       Has_Query             : Boolean             := False;
+      Query                 : Bounded_Path        := Empty_Path;
+      Query_Too_Long        : Boolean             := False;
       Path_Too_Long         : Boolean             := False;
       Has_Content_Type      : Boolean             := False;
       Content_Type          : Bounded_Header_Text := Empty_Header_Text;
@@ -188,6 +190,8 @@ is
      (Method                => Method_Unknown,
       Path                  => (Data => [others => 0], Length => 0),
       Has_Query             => False,
+      Query                 => (Data => [others => 0], Length => 0),
+      Query_Too_Long        => False,
       Path_Too_Long         => False,
       Has_Content_Type      => False,
       Content_Type          => (Data => [others => 0], Length => 0),

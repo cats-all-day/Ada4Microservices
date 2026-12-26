@@ -1,0 +1,40 @@
+with "app_auth.gpr";
+with "app_session_management.gpr";
+with "app_session_management_pg.gpr";
+with "crypto.gpr";
+with "http2.gpr";
+with "http2_router.gpr";
+with "http2_webserver.gpr";
+with "http_client.gpr";
+with "json_binder.gpr";
+with "json_parser.gpr";
+with "one_time_code.gpr";
+with "one_time_code_pg.gpr";
+with "pg_data.gpr";
+with "pg_wire.gpr";
+
+project Demo_App is
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("vault_api.adb", "vault_enrichment.adb");
+
+   package Builder is
+      for Executable ("vault_api.adb") use "vault_api";
+      for Executable ("vault_enrichment.adb") use "vault_enrichment";
+   end Builder;
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwae",
+         "-gnatyg",
+         "-gnata");
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("-j2");
+   end Prove;
+
+end Demo_App;
