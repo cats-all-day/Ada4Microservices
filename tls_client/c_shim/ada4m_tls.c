@@ -63,9 +63,21 @@ int ada4m_tls_client_open(int fd,
                           const char *server_name,
                           const char *ca_file,
                           ada4m_tls_conn **out_conn) {
+    return ada4m_tls_client_open_alpn(
+        fd, server_name, ca_file, ADA4M_TLS_ALPN_NONE, out_conn);
+}
+
+int ada4m_tls_client_open_alpn(int fd,
+                               const char *server_name,
+                               const char *ca_file,
+                               int alpn_mode,
+                               ada4m_tls_conn **out_conn) {
     struct ada4m_tls_conn *wrapper = NULL;
     struct s2n_config *cfg = NULL;
     struct s2n_connection *conn = NULL;
+    static const char *const k_alpn_http1[] = { "http/1.1" };
+    static const char *const k_alpn_h2_http1[] = { "h2", "http/1.1" };
+    static const char *const k_alpn_h2[] = { "h2" };
 
     if (out_conn == NULL) {
         return ADA4M_TLS_ERR_INVALID;
@@ -73,6 +85,10 @@ int ada4m_tls_client_open(int fd,
     *out_conn = NULL;
 
     if (fd < 0 || server_name == NULL || server_name[0] == '\0') {
+        return ADA4M_TLS_ERR_INVALID;
+    }
+
+    if (alpn_mode < ADA4M_TLS_ALPN_NONE || alpn_mode > ADA4M_TLS_ALPN_H2) {
         return ADA4M_TLS_ERR_INVALID;
     }
 
@@ -110,6 +126,26 @@ int ada4m_tls_client_open(int fd,
         return ADA4M_TLS_ERR_CONFIG;
     }
 
+    if (alpn_mode == ADA4M_TLS_ALPN_HTTP1_1) {
+        if (s2n_config_set_protocol_preferences(cfg, k_alpn_http1, 1) != S2N_SUCCESS) {
+            s2n_config_free(cfg);
+            free(wrapper);
+            return ADA4M_TLS_ERR_CONFIG;
+        }
+    } else if (alpn_mode == ADA4M_TLS_ALPN_H2_HTTP1_1) {
+        if (s2n_config_set_protocol_preferences(cfg, k_alpn_h2_http1, 2) != S2N_SUCCESS) {
+            s2n_config_free(cfg);
+            free(wrapper);
+            return ADA4M_TLS_ERR_CONFIG;
+        }
+    } else if (alpn_mode == ADA4M_TLS_ALPN_H2) {
+        if (s2n_config_set_protocol_preferences(cfg, k_alpn_h2, 1) != S2N_SUCCESS) {
+            s2n_config_free(cfg);
+            free(wrapper);
+            return ADA4M_TLS_ERR_CONFIG;
+        }
+    }
+
     conn = s2n_connection_new(S2N_CLIENT);
     if (conn == NULL) {
         s2n_config_free(cfg);
@@ -131,6 +167,30 @@ int ada4m_tls_client_open(int fd,
     wrapper->s2n = conn;
     wrapper->handshake_done = 0;
     *out_conn = wrapper;
+    return ADA4M_TLS_OK;
+}
+
+int ada4m_tls_get_alpn(ada4m_tls_conn *conn, int *out_alpn) {
+    const char *proto = NULL;
+
+    if (out_alpn != NULL) {
+        *out_alpn = ADA4M_TLS_ALPN_NEG_NONE;
+    }
+    if (conn == NULL || conn->s2n == NULL || out_alpn == NULL ||
+        !conn->handshake_done) {
+        return ADA4M_TLS_ERR_INVALID;
+    }
+
+    proto = s2n_get_application_protocol(conn->s2n);
+    if (proto == NULL || proto[0] == '\0') {
+        *out_alpn = ADA4M_TLS_ALPN_NEG_NONE;
+    } else if (strcmp(proto, "h2") == 0) {
+        *out_alpn = ADA4M_TLS_ALPN_NEG_H2;
+    } else if (strcmp(proto, "http/1.1") == 0) {
+        *out_alpn = ADA4M_TLS_ALPN_NEG_HTTP1_1;
+    } else {
+        *out_alpn = ADA4M_TLS_ALPN_NEG_OTHER;
+    }
     return ADA4M_TLS_OK;
 }
 

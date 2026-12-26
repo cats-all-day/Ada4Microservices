@@ -36,7 +36,8 @@ is
       Server_Name : String;
       CA_File     : String;
       Conn        : out Raw_Conn;
-      Status      : out Status_Code)
+      Status      : out Status_Code;
+      ALPN        : ALPN_Preference := ALPN_None)
      with Global => (In_Out => TLS_Runtime),
           Pre    => Is_Valid_Server_Name (Server_Name)
                     and then Is_Valid_CA_Path (CA_File),
@@ -50,6 +51,14 @@ is
      with Global => (In_Out => TLS_Runtime),
           Pre    => Is_Open (Conn),
           Post   => Is_Open (Conn),
+          Always_Terminates;
+
+   procedure Get_ALPN
+     (Conn   : Raw_Conn;
+      Proto  : out Negotiated_ALPN;
+      Status : out Status_Code)
+     with Global => (Input => TLS_Runtime),
+          Pre    => Is_Open (Conn),
           Always_Terminates;
 
    procedure Read

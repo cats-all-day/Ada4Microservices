@@ -32,7 +32,8 @@ is
       FD          : Valid_Socket_FD;
       Server_Name : String;
       CA_File     : String := "";
-      Status      : out Status_Code)
+      Status      : out Status_Code;
+      ALPN        : ALPN_Preference := ALPN_None)
      with Global => (In_Out => TLS_Client.Shim.TLS_Runtime),
           Pre    => Valid_Session (S)
                     and then State (S) = State_Closed
@@ -58,6 +59,15 @@ is
                                 State (S) = State_Handshaking
                               else
                                 State (S) = State_Failed),
+          Always_Terminates;
+
+   procedure Get_Negotiated_ALPN
+     (S      : Client_Session;
+      Proto  : out Negotiated_ALPN;
+      Status : out Status_Code)
+     with Global => (Input => TLS_Client.Shim.TLS_Runtime),
+          Pre    => Valid_Session (S)
+                    and then State (S) = State_Established,
           Always_Terminates;
 
    procedure Read

@@ -1,0 +1,158 @@
+--  Non-blocking dual-stack outbound HTTP/1.1 & HTTP/2 socket driver integrated
+--  into HTTP2_Webserver's single-threaded poll(2) event loop, with monotonic
+--  TTL_Cache DNS caching (bounded IPv4+IPv6 endpoint list) and TLS_Client
+--  (ALPN) support. Strictly isolated at the I/O boundary (SPARK_Mode => Off).
+
+with Ada.Real_Time;
+with Interfaces;
+with HTTP2.Types;
+with HTTP_Client.Types;
+with HTTP_Client.Session;
+with TLS_Client.Types;
+with TLS_Client.Session;
+with TTL_Cache.Table;
+with HTTP2_Webserver.Config;
+with HTTP2_Webserver.Workflow;
+with HTTP2_Webserver.POSIX;
+
+package HTTP2_Webserver.HTTP_Client_Driver
+  with SPARK_Mode => Off
+is
+   subtype Request_Tag_Type is Interfaces.Unsigned_32;
+
+   type Completed_HTTP_Reply is record
+      HTTP_Conn     : Positive                            := 1;
+      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID      := 1;
+      Request_Tag   : Request_Tag_Type                    := 0;
+      Head_Only     : Boolean                             := False;
+      Outcome       : HTTP2_Webserver.Workflow.HTTP_Outcome;
+      Resp_Body     : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
+        [others => 0];
+      Resp_Body_Len : Natural                             := 0;
+   end record;
+
+   type Driver_State is limited private;
+   type Driver_Access is access Driver_State;
+
+   procedure Initialize
+     (Drv             : out Driver_Access;
+      DNS_TTL_Seconds : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S);
+
+   function In_Flight_Count (Drv : Driver_Access) return Natural;
+
+   function DNS_Cache_Count (Drv : Driver_Access) return Natural;
+
+   procedure Submit_Request
+     (Drv          : Driver_Access;
+      HTTP_Conn    : Positive;
+      Stream_ID    : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag  : Request_Tag_Type;
+      Head_Only    : Boolean;
+      Req          : HTTP_Client.Types.Request_Spec;
+      Req_Body     : HTTP2.Types.Octet_Array;
+      Req_Body_Len : Natural;
+      Proto_Pref   : HTTP2_Webserver.Workflow.Outbound_Protocol_Pref :=
+        HTTP2_Webserver.Workflow.Prefer_Auto_ALPN;
+      Timeout_Ms   : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
+      CA_File      : String := "";
+      Accepted     : out Boolean);
+
+   procedure Cancel_For_HTTP_Connection
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive);
+
+   procedure Take_Completed_Reply
+     (Drv   : Driver_Access;
+      Found : out Boolean;
+      Reply : out Completed_HTTP_Reply);
+
+   procedure Append_Poll_FDs
+     (Drv     : Driver_Access;
+      FDs     : in out POSIX.Poll_FD_Array;
+      Count   : in out Natural;
+      Map_Idx : in out HTTP2.Types.Octet_Array;
+      First   : out Natural;
+      Last    : out Natural);
+
+   procedure Step
+     (Drv   : Driver_Access;
+      FDs   : POSIX.Poll_FD_Array;
+      First : Natural;
+      Last  : Natural;
+      Map   : HTTP2.Types.Octet_Array);
+
+   procedure Check_Timeouts (Drv : Driver_Access);
+
+   procedure Shutdown_And_Close_All (Drv : Driver_Access);
+
+private
+   package DNS_Cache_Table is new TTL_Cache.Table
+     (Value_Type  => HTTP2_Webserver.POSIX.DNS_Address_List,
+      Empty_Value => HTTP2_Webserver.POSIX.Empty_DNS_List,
+      Max_Entries => HTTP2_Webserver.Config.Max_Outbound_DNS_Entries);
+
+   type Slot_State is
+     (Slot_Unused,
+      Slot_Connecting,
+      Slot_TLS_Handshaking,
+      Slot_Exchanging);
+
+   Max_Slots     : constant Positive :=
+     HTTP2_Webserver.Config.Max_Outbound_HTTP_Requests;
+   Max_Reply_Cap : constant Positive := Max_Slots * 2;
+   Max_CA_Len    : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
+
+   type Outbound_Slot is record
+      State          : Slot_State := Slot_Unused;
+      HTTP_Conn      : Positive := 1;
+      Stream_ID      : HTTP2.Types.Non_Zero_Stream_ID := 1;
+      Request_Tag    : Request_Tag_Type := 0;
+      Head_Only      : Boolean := False;
+      Addrs          : HTTP2_Webserver.POSIX.DNS_Address_List :=
+        HTTP2_Webserver.POSIX.Empty_DNS_List;
+      Addr_Idx       : Positive := 1;
+      FD             : POSIX.FD_Type := POSIX.Invalid_FD;
+      Use_TLS        : Boolean := False;
+      TLS_Sess       : TLS_Client.Session.Client_Session;
+      TLS_Want_Read  : Boolean := False;
+      TLS_Want_Write : Boolean := False;
+      Req            : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Req_Body       : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
+        [others => 0];
+      Req_Body_Len   : Natural := 0;
+      Proto_Pref     : HTTP2_Webserver.Workflow.Outbound_Protocol_Pref :=
+        HTTP2_Webserver.Workflow.Prefer_Auto_ALPN;
+      CA_File        : String (1 .. Max_CA_Len) := [others => ' '];
+      CA_Len         : Natural := 0;
+      Exch           : HTTP_Client.Session.Client_Exchange;
+      Tx_Buf         : HTTP2.Types.Octet_Array
+        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size) := [others => 0];
+      Tx_Len         : Natural := 0;
+      Tx_Sent        : Natural := 0;
+      Resp_Body      : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
+        [others => 0];
+      Resp_Body_Len  : Natural := 0;
+      Deadline       : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
+   end record;
+
+   type Outbound_Slot_Array is array (1 .. Max_Slots) of Outbound_Slot;
+   type Reply_Queue_Array is array (1 .. Max_Reply_Cap) of
+     Completed_HTTP_Reply;
+
+   type Driver_State is limited record
+      DNS_TTL_S   : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S;
+      DNS_Cache   : DNS_Cache_Table.Cache_Table;
+      Slots       : Outbound_Slot_Array;
+      Replies     : Reply_Queue_Array;
+      Reply_Head  : Positive := 1;
+      Reply_Count : Natural  := 0;
+   end record;
+
+end HTTP2_Webserver.HTTP_Client_Driver;

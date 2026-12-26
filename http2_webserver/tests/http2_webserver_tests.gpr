@@ -2,10 +2,13 @@ with "../http2_webserver.gpr";
 with "app_auth.gpr";
 with "http2.gpr";
 with "http2_router.gpr";
+with "http_client.gpr";
 with "json_parser.gpr";
 with "pg_wire.gpr";
 with "pg_pooler.gpr";
 with "rate_limiter.gpr";
+with "tls_client.gpr";
+with "ttl_cache.gpr";
 
 project Http2_Webserver_Tests is
 

@@ -300,6 +300,16 @@ procedure Test_TLS_Client is
          end if;
 
          if State (S) = State_Established then
+            declare
+               Neg_Proto : Negotiated_ALPN;
+               ALPN_St   : Status_Code;
+            begin
+               Get_Negotiated_ALPN (S, Neg_Proto, ALPN_St);
+               Check (ALPN_St = Status_OK
+                      and then Neg_Proto = Negotiated_None,
+                      "Get_Negotiated_ALPN returns None when ALPN disabled");
+            end;
+
             for I in Req_Str'Range loop
                Req_Buf (I) := Character'Pos (Req_Str (I));
             end loop;
