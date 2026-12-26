@@ -1,0 +1,49 @@
+name = "demo_app"
+description = "Full-stack Ada4Microservices E2E demo (vault_api + vault_enrichment)"
+version = "0.1.0-dev"
+
+authors = ["SPARK Developer"]
+maintainers = ["SPARK Developer <spark@example.com>"]
+maintainers-logins = ["spark-dev"]
+licenses = "Unlicense"
+tags = ["http2", "e2e", "postgres", "spark", "demo"]
+
+project-files = ["demo_app.gpr"]
+executables = ["vault_api", "vault_enrichment"]
+
+[[depends-on]]
+app_auth = "*"
+app_session_management = "*"
+app_session_management_pg = "*"
+crypto = "*"
+http2 = "*"
+http2_router = "*"
+http2_webserver = "*"
+http_client = "*"
+json_binder = "*"
+json_parser = "*"
+one_time_code = "*"
+one_time_code_pg = "*"
+pg_data = "*"
+pg_wire = "*"
+gnatprove = "^16.2.0"
+
+[[pins]]
+app_auth = { path = "../../app_auth" }
+app_session_management = { path = "../../app_session_management" }
+app_session_management_pg = { path = "../../app_session_management_pg" }
+crypto = { path = "../../crypto" }
+http2 = { path = "../../http2" }
+http2_router = { path = "../../http2_router" }
+http2_webserver = { path = "../../http2_webserver" }
+http_client = { path = "../../http_client" }
+json_binder = { path = "../../json_binder" }
+json_parser = { path = "../../json_parser" }
+one_time_code = { path = "../../one_time_code" }
+one_time_code_pg = { path = "../../one_time_code_pg" }
+pg_data = { path = "../../postgres_data_access" }
+pg_pooler = { path = "../../postgres_connection_pooler" }
+pg_wire = { path = "../../postgres_wire_protocol_pg18_and_later" }
+rate_limiter = { path = "../../rate_limiter" }
+tls_client = { path = "../../tls_client" }
+ttl_cache = { path = "../../ttl_cache" }

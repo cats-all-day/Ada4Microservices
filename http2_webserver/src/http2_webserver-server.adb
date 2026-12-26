@@ -10,7 +10,6 @@ with HTTP2.Frames;
 with HTTP2.Settings;
 with HTTP2.Streams;
 with HTTP2.Connection;
-with HTTP2.HPACK;
 with HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline;
 with HTTP2_Router.Health;
@@ -79,6 +78,12 @@ is
 
    type Stream_Slot_Array is array (Session_Slot_Index) of Stream_Slot;
 
+   type Field_List_Access is access HTTP2.HPACK.Field_List;
+   type Field_List_Access_Array is
+     array (Session_Slot_Index) of Field_List_Access;
+
+   Active_Request_Fields : Field_List_Access := null;
+
    Empty_Slot : constant Stream_Slot :=
      (Phase           => Slot_Unused,
       ID              => 1,
@@ -117,6 +122,7 @@ is
       Rx_Len         : Rx_Len_Type                     := 0;
       Slots          : Stream_Slot_Array               :=
         [others => Empty_Slot];
+      Slot_Fields    : Field_List_Access_Array         := [others => null];
       Tx_Buf         : HTTP2.Types.Octet_Array (1 .. Tx_Buf_Cap) :=
         [others => 0];
       Tx_Len         : Natural                         := 0;
@@ -525,6 +531,10 @@ is
          App.Extract_Request_Metadata (Evt.Fields, Meta);
          HTTP2_Router.Dispatch.Match_Request_Head (Srv.Table, Head, M);
          C.Slots (Slot) := Empty_Slot;
+         if C.Slot_Fields (Slot) = null then
+            C.Slot_Fields (Slot) := new HTTP2.HPACK.Field_List;
+         end if;
+         C.Slot_Fields (Slot).all  := Evt.Fields;
          C.Slots (Slot).ID         := SID;
          C.Slots (Slot).Head       := Head;
          C.Slots (Slot).Meta       := Meta;
@@ -932,6 +942,15 @@ is
       Srv.Bookends.On_Response_Emit (Resp);
    end Notify_Response_Emit;
 
+   function Current_Request_Headers return HTTP2.HPACK.Field_List is
+   begin
+      if Active_Request_Fields /= null then
+         return Active_Request_Fields.all;
+      else
+         return HTTP2.HPACK.Empty_Field_List;
+      end if;
+   end Current_Request_Headers;
+
    procedure Default_On_Request
      (Match           : HTTP2_Router.Dispatch.Match_Result;
       Head            : HTTP2_Router.Types.Request_Head;
@@ -1207,6 +1226,7 @@ is
          return;
       end if;
 
+      Active_Request_Fields := C.Slot_Fields (Slot_Idx);
       Srv.Handlers.On_Request
         (Match           => Match,
          Head            => Head,
@@ -1217,6 +1237,7 @@ is
          Resp_Body       => Srv.Scratch_Resp,
          PG_Query        => Srv.Scratch_PG,
          Out_Body        => Srv.Scratch_Out);
+      Active_Request_Fields := null;
 
       Execute_Next_Action (Srv, Conn_Idx, Slot_Idx);
    end Dispatch_Matched_Request;

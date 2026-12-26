@@ -524,3 +524,20 @@ fix cycle is recorded here before modifying code.
   - `http2_webserver.gpr` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,907 / 5,907 checks proved**, 0 unproved, 0 justified.
   - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`): **5,988 / 5,988 checks proved**, 0 unproved, 0 justified.
 - **Test:** `alr -n test` — **ALL TESTS PASSED** (including live `DB -> HTTP -> Respond`, `HTTP -> DB -> Respond`, `Stream_Context` persistence and reset, `Max_Steps_Per_Request -> 500`, dual-stack `::1`, monotonic clock, and clean `SIGTERM` graceful drain).
+
+---
+
+## Current_Request_Headers Exposure for Cookie / Header Access in `On_Request`
+
+### Iteration 23 — `HTTP2_Webserver.Server.Current_Request_Headers`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-server.adb:13:06: warning: redundant with clause in body [-gnatwr]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Applications linking `HTTP2_Webserver.Server` (such as `meta_e2e_testing/demo_app` using `App_Session_Management.Cookies.Extract_Session_Cookie_From_Headers`) could not access decoded HTTP/2 request headers (`Cookie`, custom headers) because `HTTP2_Webserver.Server` discarded `Evt.Fields` after `Extract_Request_Head`. Adding `with HTTP2.HPACK;` and `Current_Request_Headers` to `http2_webserver-server.ads` made the existing `with HTTP2.HPACK;` in `http2_webserver-server.adb` redundant under `-gnatwae`.
+- **Fix / Diff Summary:** Retained `Evt.Fields` per stream slot in `HTTP_Conn_Slot.Slot_Fields`, exposed `Current_Request_Headers` during `On_Request`, and removed the redundant `with HTTP2.HPACK;` in `http2_webserver-server.adb`.
+- **Outcome:** Re-running `http2_webserver` build, `gnatprove`, and `test` gates.
+
+### Milestone — `Current_Request_Headers` in `HTTP2_Webserver.Server` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (1.40s, 0 warnings).
+- **GNATprove (`--level=2 --mode=all --warnings=error --no-subprojects`):** PASS (**5,907 / 5,907 checks proved**, 0 unproved, 0 justified).
+- **Test (`alr -n test`):** PASS.

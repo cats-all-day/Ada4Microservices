@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:19
+    environment:
+      POSTGRES_USER: ${PGUSER:-spark_demo}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-spark_demo_scram_pw}
+      POSTGRES_DB: ${PGDATABASE:-ada4m_demo}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - log_connections=on
+    volumes:
+      - demo_pg_data:/var/lib/postgresql
+      - ./demo_app/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -h 127.0.0.1
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  mailpit:
+    image: docker.io/axllent/mailpit:latest
+    command:
+      - --send-api-auth-accept-any
+      - --disable-http-compression
+    ports:
+      - "127.0.0.1:${DEMO_MAILPIT_PORT:-18025}:8025"
+
+  vault_enrichment:
+    build:
+      context: ./demo_app
+      dockerfile: Containerfile
+    image: localhost/ada4microservices-demo:e2e
+    entrypoint: ["/opt/demo_app/bin/vault_enrichment"]
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    volumes:
+      - ./demo_app/bin:/opt/demo_app/bin:ro
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
+      HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-15000}"
+      RATE_LIMIT_ENABLED: "false"
+
+  vault_api:
+    build:
+      context: ./demo_app
+      dockerfile: Containerfile
+    image: localhost/ada4microservices-demo:e2e
+    entrypoint: ["/opt/demo_app/bin/vault_api"]
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+      vault_enrichment:
+        condition: service_started
+    volumes:
+      - ./demo_app/bin:/opt/demo_app/bin:ro
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      SHUTDOWN_TIMEOUT_MS: "${SHUTDOWN_TIMEOUT_MS:-9000}"
+      HTTP2_IDLE_TIMEOUT_MS: "${HTTP2_IDLE_TIMEOUT_MS:-15000}"
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${PGUSER:-spark_demo}
+      PGDATABASE: ${PGDATABASE:-ada4m_demo}
+      PGPASSWORD: ${PGPASSWORD:-spark_demo_scram_pw}
+      PG_POOL_SIZE: "${PG_POOL_SIZE:-1}"
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_REQUESTS: "${RATE_LIMIT_REQUESTS:-15}"
+      RATE_LIMIT_WINDOW_SECONDS: "${RATE_LIMIT_WINDOW_SECONDS:-3}"
+      MAILPIT_HOST: mailpit
+      MAILPIT_PORT: "8025"
+      ENRICHMENT_HOST: vault_enrichment
+      ENRICHMENT_PORT: "8080"
+    ports:
+      - "127.0.0.1:${DEMO_API_PORT:-18090}:8080"
+
+volumes:
+  demo_pg_data:
