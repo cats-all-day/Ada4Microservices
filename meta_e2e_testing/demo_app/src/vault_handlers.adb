@@ -21,6 +21,21 @@ is
      (S : App_Auth.Types.Bounded_Subject) return String
      with Post => Subject_To_String'Result'Length = S.Length;
 
+   function Path_To_String
+     (P : Bounded_Path) return String
+     with Post => Path_To_String'Result'Length = P.Length;
+
+   function Path_To_String
+     (P : Bounded_Path) return String
+   is
+      Res : String (1 .. P.Length) := [others => ' '];
+   begin
+      for I in 1 .. P.Length loop
+         Res (I) := Character'Val (P.Data (I));
+      end loop;
+      return Res;
+   end Path_To_String;
+
    function Subject_To_String
      (S : App_Auth.Types.Bounded_Subject) return String
    is
@@ -1132,17 +1147,8 @@ is
         and then App_Session_Management.Cookies.Is_Header_Safe_Bytes
                    (Set_Cookie)
       then
-         declare
-            Cookie_Buf : HTTP2.Types.Octet_Array
-              (1 .. App_Session_Management.Types.Max_Set_Cookie_Length) :=
-                [others => 0];
-         begin
-            for I in 1 .. Set_Cookie.Length loop
-               Cookie_Buf (I) := Set_Cookie.Data (I);
-            end loop;
-            Append_Header_Octets
-              (Headers, "set-cookie", Cookie_Buf (1 .. Set_Cookie.Length));
-         end;
+         App_Session_Management.Cookies.Append_Set_Cookie_Header
+           (Headers, Set_Cookie);
       end if;
    end Write_Session_Auth_Response;
 
@@ -1184,23 +1190,15 @@ is
         and then App_Session_Management.Cookies.Is_Header_Safe_Bytes
                    (Set_Cookie)
       then
-         declare
-            Cookie_Buf : HTTP2.Types.Octet_Array
-              (1 .. App_Session_Management.Types.Max_Set_Cookie_Length) :=
-                [others => 0];
-         begin
-            for I in 1 .. Set_Cookie.Length loop
-               Cookie_Buf (I) := Set_Cookie.Data (I);
-            end loop;
-            Append_Header_Octets
-              (Headers, "set-cookie", Cookie_Buf (1 .. Set_Cookie.Length));
-         end;
+         App_Session_Management.Cookies.Append_Set_Cookie_Header
+           (Headers, Set_Cookie);
       end if;
    end Write_Logout_Response;
 
    procedure Write_Me_Response
      (Subject     : App_Auth.Types.Bounded_Subject;
       Grants      : App_Auth.Types.Grant_Set;
+      Query       : Bounded_Path;
       Head_Only   : Boolean;
       Headers     : out HTTP2.HPACK.Field_List;
       Body_Buf    : out HTTP2.Types.Octet_Array;
@@ -1224,6 +1222,10 @@ is
          Write_Int64_Field
            (W, JSON_Buf, "grant_count",
             Interfaces.Integer_64 (Grants.Count), B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_String_Field
+           (W, JSON_Buf, "query", Path_To_String (Query), B_Stat);
       end if;
       if Is_OK (B_Stat) then
          End_Object (W, JSON_Buf, B_Stat);

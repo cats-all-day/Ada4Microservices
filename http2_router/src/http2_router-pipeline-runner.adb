@@ -6,19 +6,16 @@ with HTTP2_Router.Auth; use HTTP2_Router.Auth;
 package body HTTP2_Router.Pipeline.Runner
   with SPARK_Mode => On
 is
-   procedure Execute
-     (Pipeline  : Route_Pipeline;
-      Handler   : Natural;
-      Ctx       : in out Request_Context;
-      Principal : out Authenticated_Principal;
-      Trace     : out Execution_Trace)
+   procedure Execute_Before_Auth
+     (Pipeline        : Route_Pipeline;
+      Ctx             : in out Request_Context;
+      Trace           : out Execution_Trace;
+      Should_Continue : out Boolean)
    is
-      Step_Dec       : Step_Decision;
-      Auth_Dec       : Auth_Decision;
-      Handler_Status : HTTP_Status_Code;
+      Step_Dec : Step_Decision;
    begin
-      Principal := Unauthenticated_Principal;
-      Trace     :=
+      Should_Continue := True;
+      Trace :=
         (Stopped_Phase        => Phase_None,
          Before_Steps_Ran     => 0,
          Auth_Lookup_Ran      => False,
@@ -32,9 +29,9 @@ is
          Final_Status         => Status_500_Internal_Server_Error,
          Completed            => False);
 
-      --  Phase 1: before_auth (may be empty; runs before any identity lookup).
       for I in 1 .. Pipeline.Before_Auth.Count loop
          pragma Loop_Invariant (Trace.Before_Steps_Ran = I - 1);
+         pragma Loop_Invariant (Trace.Stopped_Phase = Phase_None);
          pragma Loop_Invariant (not Trace.Auth_Lookup_Ran);
          pragma Loop_Invariant (not Trace.During_Auth_Ran);
          pragma Loop_Invariant (Trace.After_Steps_Ran = 0);
@@ -47,9 +44,24 @@ is
          if Step_Dec.Action /= Step_Continue then
             Trace.Stopped_Phase := Phase_Before_Auth;
             Trace.Final_Status  := Step_Dec.HTTP_Status;
+            Should_Continue     := False;
             return;
          end if;
       end loop;
+   end Execute_Before_Auth;
+
+   procedure Resume_From_Auth
+     (Pipeline  : Route_Pipeline;
+      Handler   : Natural;
+      Ctx       : in out Request_Context;
+      Principal : out Authenticated_Principal;
+      Trace     : in out Execution_Trace)
+   is
+      Step_Dec       : Step_Decision;
+      Auth_Dec       : Auth_Decision;
+      Handler_Status : HTTP_Status_Code;
+   begin
+      Principal := Unauthenticated_Principal;
 
       --  Phase 2: during_auth (always explicit and fail-closed).
       if not Is_Explicitly_Public (Pipeline.During_Auth) then
@@ -101,6 +113,22 @@ is
       Trace.Stopped_Phase := Phase_Handler;
       Trace.Final_Status  := Handler_Status;
       Trace.Completed     := True;
+   end Resume_From_Auth;
+
+   procedure Execute
+     (Pipeline  : Route_Pipeline;
+      Handler   : Natural;
+      Ctx       : in out Request_Context;
+      Principal : out Authenticated_Principal;
+      Trace     : out Execution_Trace)
+   is
+      Cont : Boolean;
+   begin
+      Principal := Unauthenticated_Principal;
+      Execute_Before_Auth (Pipeline, Ctx, Trace, Cont);
+      if Cont then
+         Resume_From_Auth (Pipeline, Handler, Ctx, Principal, Trace);
+      end if;
    end Execute;
 
 end HTTP2_Router.Pipeline.Runner;

@@ -541,3 +541,21 @@ fix cycle is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (1.40s, 0 warnings).
 - **GNATprove (`--level=2 --mode=all --warnings=error --no-subprojects`):** PASS (**5,907 / 5,907 checks proved**, 0 unproved, 0 justified).
 - **Test (`alr -n test`):** PASS.
+
+---
+
+## Post-Demo Upgrades (`Get/Find_Current_Request_Header`, `OUTBOUND_DNS_TTL_SECONDS`, DNS Cache Invalidation, Cleartext Keep-Alive Pool)
+
+### Iteration 24 — `HTTP2_Webserver.HTTP_Client_Driver`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-http_client_driver.adb:763:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Call to `Pop_Idle_Conn` exceeded the 79-column GNAT style limit by 1 character.
+- **Fix / Diff Summary:** Wrapped `Pop_Idle_Conn` call across two lines.
+- **Outcome:** Re-running `http2_webserver` (`build`, `gnatprove`, `test`) and `demo_app` (`build`, `gnatprove`).
+
+### Milestone — Post-Demo Upgrades (PASS)
+- **Changes:** Added `Get_Current_Request_Headers` & zero-copy `Find_Current_Request_Header` to `HTTP2_Webserver.Server`, `OUTBOUND_DNS_TTL_SECONDS` (`--outbound-dns-ttl-seconds`) to `Config`/`Env`, DNS cache invalidation on connect failure/timeout (`Invalidate_DNS`), and a bounded 8-slot cleartext HTTP/1.1 keep-alive idle connection pool with stale-socket retry fallback in `HTTP_Client_Driver`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS.
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS.
+- **Test (`alr -n test`):** PASS.

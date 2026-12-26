@@ -6,7 +6,6 @@ with PG_Wire.Types;
 with PG_Data.Types;
 with PG_Data.Schema;
 with PG_Data.Query;
-with One_Time_Code.Types;
 
 package Vault_Schema
   with SPARK_Mode => On
@@ -40,18 +39,6 @@ is
      (Row_Type    => Interfaces.Integer_64,
       Default_Row => 0,
       Map_Row     => Map_Int64_Row);
-
-   procedure Encode_Find_Latest_OTP_By_Subject
-     (Subject : One_Time_Code.Types.Bounded_Subject;
-      Output  : in out PG_Wire.Types.Octet_Array;
-      Last    : out PG_Wire.Types.Byte_Count;
-      Status  : out PG_Data.Types.Data_Status)
-     with Pre  => One_Time_Code.Types.Is_Valid_Subject (Subject),
-          Post =>
-            (if Status = PG_Data.Types.Data_OK then
-               Last >= 41 and then Last <= Output'Length
-             else
-               Last = 0);
 
    procedure Encode_Insert_Vault_Item
      (Owner          : String;

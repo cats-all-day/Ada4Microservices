@@ -186,39 +186,6 @@ is
       end if;
    end Map_Int64_Row;
 
-   procedure Encode_Find_Latest_OTP_By_Subject
-     (Subject : One_Time_Code.Types.Bounded_Subject;
-      Output  : in out PG_Wire.Types.Octet_Array;
-      Last    : out PG_Wire.Types.Byte_Count;
-      Status  : out PG_Data.Types.Data_Status)
-   is
-      SQL_Str : constant PG_Wire.Types.Octet_Array :=
-        PG_Wire.Types.From_String
-          ("SELECT ""id"",""subject"",""kind"",""code_hash"",""created_at"","
-           & """expires_at"",""attempt_count"",""max_attempts"",""consumed"","
-           & """consumed_at"" FROM ""public"".""otp_challenges"" "
-           & "WHERE ""subject"" = $1 ORDER BY ""created_at"" DESC LIMIT 1");
-      Params  : PG_Data.Values.Param_List;
-      Sub_Str : String (1 .. Subject.Length) := [others => ' '];
-   begin
-      Last := 0;
-      for I in 1 .. Subject.Length loop
-         Sub_Str (I) := Character'Val (Subject.Data (I));
-      end loop;
-      PG_Data.Values.Clear (Params);
-      PG_Data.Values.Bind_String (Params, Sub_Str, Status);
-      if Status /= PG_Data.Types.Data_OK then
-         return;
-      end if;
-      PG_Data.Query.Encode_Query
-        (SQL           => SQL_Str,
-         Params        => Params,
-         Output        => Output,
-         Last          => Last,
-         Status        => Status,
-         Result_Format => PG_Wire.Types.Format_Binary);
-   end Encode_Find_Latest_OTP_By_Subject;
-
    procedure Encode_Insert_Vault_Item
      (Owner          : String;
       Title          : String;

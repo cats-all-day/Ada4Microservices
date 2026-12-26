@@ -22,3 +22,20 @@ Extracted PostgreSQL OTP persistence adapter (`One_Time_Code_PG.Store`, `PG_OTP_
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on -u one_time_code_pg.ads one_time_code_pg-store.adb`):** PASS (**382/382 checks proved**, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`ALL ONE_TIME_CODE_PG TESTS PASSED` — `Test_Store`)
+
+---
+
+## Post-Demo Enhancement (`Encode_Find_Latest_By_Subject`)
+
+### Iteration 1 — `one_time_code_pg` (`--no-subprojects` `Always_Terminates`)
+- **Gate:** `gnatprove`
+- **Check / Message:** `one_time_code_pg-store.adb:242`: `warning: no Always_Terminates aspect available for "Int16_To_Kind" [assumed-always-terminates]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Proving `one_time_code_pg` with `--no-subprojects --warnings=error` warned because `One_Time_Code.Types.Int16_To_Kind` lacked `Always_Terminates`.
+- **Fix / Diff Summary:** Added `Always_Terminates` to `One_Time_Code.Types.Int16_To_Kind`.
+- **Outcome:** Re-running `one_time_code`, `one_time_code_pg`, `http2_router`, and `http2_webserver` gates.
+
+### Milestone — `Encode_Find_Latest_By_Subject` (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS.
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**5,488 / 5,488 checks proved**; `one_time_code` **174 / 174** proved).
+- **Test (`alr -n test`):** PASS.

@@ -159,9 +159,10 @@ is
      (Raw   : Interfaces.Integer_16;
       Kind  : out Challenge_Kind;
       Valid : out Boolean)
-     with Post =>
-       Valid = (Raw = 1 or else Raw = 2)
-       and then (if Valid then Kind_To_Int16 (Kind) = Raw);
+     with Always_Terminates,
+          Post =>
+            Valid = (Raw = 1 or else Raw = 2)
+            and then (if Valid then Kind_To_Int16 (Kind) = Raw);
 
    procedure Checked_Add_Seconds
      (Base      : Timestamp_Seconds;

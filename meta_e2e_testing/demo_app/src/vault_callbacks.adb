@@ -229,7 +229,8 @@ is
       Pipe_Ctx.Item_Precheck_OK  := Ctx.Item_Precheck_OK;
       Pipe_Ctx.Precheck_Status   := Ctx.Precheck_Status;
 
-      Vault_Auth.Demo_Pipeline.Execute
+      Trace := Ctx.Pipeline_Trace;
+      Vault_Auth.Demo_Pipeline.Resume_From_Auth
         (Pipeline  => Ctx.Match.Pipeline,
          Handler   => Ctx.Match.Handler,
          Ctx       => Pipe_Ctx,
@@ -239,17 +240,6 @@ is
       Ctx.Pipeline_Trace    := Trace;
       Ctx.Principal_Subject := Pipe_Ctx.Principal_Subject;
       Ctx.Principal_Grants  := Pipe_Ctx.Principal_Grants;
-
-      if Trace.Stopped_Phase = HTTP2_Router.Pipeline.Phase_Before_Auth then
-         Next.HTTP_Status  := Ctx.Precheck_Status;
-         Next.Resp_Headers := Ctx.Precheck_Headers;
-         Next.Resp_Body_Len := Ctx.Precheck_Body_Len;
-         if Ctx.Precheck_Body_Len > 0 then
-            Resp_Body (1 .. Ctx.Precheck_Body_Len) :=
-              Ctx.Precheck_Body (1 .. Ctx.Precheck_Body_Len);
-         end if;
-         return;
-      end if;
 
       if Trace.Stopped_Phase = HTTP2_Router.Pipeline.Phase_During_Auth then
          Next.HTTP_Status := Trace.During_Auth_Decision.HTTP_Status;
@@ -271,8 +261,8 @@ is
 
       if Ctx.Match.Handler = Vault_Handlers.Handler_Me then
          Vault_Handlers.Write_Me_Response
-           (Ctx.Principal_Subject, Ctx.Principal_Grants, Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
+           (Ctx.Principal_Subject, Ctx.Principal_Grants, Ctx.Head.Query,
+            Head_Only, Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
             Next.HTTP_Status);
       elsif Ctx.Match.Handler = Vault_Handlers.Handler_Logout then
          App_Session_Management.Lifecycle.Revoke_Session
@@ -461,7 +451,7 @@ is
             Ctx.OTP_Code_Input := DTO.Code;
             Subj := One_Time_Code.Types.Make_Subject
               (Vault_Handlers.Email_Strings.To_String (DTO.Email));
-            Vault_Schema.Encode_Find_Latest_OTP_By_Subject
+            One_Time_Code_PG.Store.Encode_Find_Latest_By_Subject
               (Subj, PG_Query, Next.PG_Query_Len, D_Stat);
             if D_Stat /= PG_Data.Types.Data_OK then
                Fail_JSON
@@ -475,7 +465,8 @@ is
          return;
       end if;
 
-      --  Authenticated / pipelined endpoints:
+      --  Authenticated / pipelined endpoints: run split-phase before_auth
+      --  BEFORE any session lookup or DB query.
       if Match.Handler = Vault_Handlers.Handler_Create_Item then
          declare
             Err_Buf : HTTP2.Types.Octet_Array
@@ -493,31 +484,43 @@ is
                   Ctx.Precheck_Body (1 .. Ctx.Precheck_Body_Len) :=
                     Err_Buf (1 .. Ctx.Precheck_Body_Len);
                end if;
-               --  Run pipeline immediately so before_auth rejects before DB.
-               Execute_Pipeline_And_Dispatch
-                 (Has_Valid_Session => False,
-                  Session_Rec       =>
-                    App_Session_Management.Lifecycle.Empty_Session,
-                  Head_Only         => Head_Only,
-                  Ctx               => Ctx,
-                  Next              => Next,
-                  Resp_Body         => Resp_Body,
-                  PG_Query          => PG_Query,
-                  Out_Body          => Out_Body);
-               return;
             end if;
          end;
       end if;
 
+      declare
+         Pipe_Ctx : Vault_Auth.Pipeline_Context :=
+           Vault_Auth.Empty_Pipeline_Context;
+         Cont     : Boolean;
+      begin
+         Pipe_Ctx.Item_Precheck_OK := Ctx.Item_Precheck_OK;
+         Pipe_Ctx.Precheck_Status  := Ctx.Precheck_Status;
+         Vault_Auth.Demo_Pipeline.Execute_Before_Auth
+           (Pipeline        => Ctx.Match.Pipeline,
+            Ctx             => Pipe_Ctx,
+            Trace           => Ctx.Pipeline_Trace,
+            Should_Continue => Cont);
+         if not Cont then
+            Next.HTTP_Status   := Ctx.Precheck_Status;
+            Next.Resp_Headers  := Ctx.Precheck_Headers;
+            Next.Resp_Body_Len := Ctx.Precheck_Body_Len;
+            if Ctx.Precheck_Body_Len > 0 then
+               Resp_Body (1 .. Ctx.Precheck_Body_Len) :=
+                 Ctx.Precheck_Body (1 .. Ctx.Precheck_Body_Len);
+            end if;
+            return;
+         end if;
+      end;
+
       --  Extract session cookie via App_Session_Management.Cookies.
       declare
-         Req_Fields : constant HTTP2.HPACK.Field_List :=
-           Vault_Server.Current_Request_Headers;
+         Req_Fields : HTTP2.HPACK.Field_List;
          Cookie_Cfg : constant App_Session_Management.Cookies.Cookie_Config :=
            Vault_Auth.Demo_Cookie_Config;
          C_Stat     : App_Session_Management.Types.Session_Status;
          Hash       : App_Session_Management.Types.Token_Hash;
       begin
+         Vault_Server.Get_Current_Request_Headers (Req_Fields);
          App_Session_Management.Cookies.Extract_Session_Cookie_From_Headers
            (Fields      => Req_Fields,
             Target_Name => Cookie_Cfg.Name,

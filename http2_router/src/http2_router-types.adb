@@ -186,8 +186,25 @@ is
                   if Q_Pos > 0 then
                      Head.Has_Query := True;
                      P_Len := Q_Pos - Val'First;
+                     declare
+                        Q_Len : constant Natural := Val'Last - Q_Pos;
+                     begin
+                        if Q_Len > Max_Path_Length then
+                           Head.Query          := Empty_Path;
+                           Head.Query_Too_Long := True;
+                        else
+                           Head.Query          := Empty_Path;
+                           Head.Query_Too_Long := False;
+                           for J in 1 .. Q_Len loop
+                              Head.Query.Data (J) := Val (Q_Pos + J);
+                           end loop;
+                           Head.Query.Length := Q_Len;
+                        end if;
+                     end;
                   else
-                     Head.Has_Query := False;
+                     Head.Has_Query      := False;
+                     Head.Query          := Empty_Path;
+                     Head.Query_Too_Long := False;
                      P_Len := Val'Length;
                   end if;
 

@@ -228,6 +228,7 @@ is
    procedure Write_Me_Response
      (Subject     : App_Auth.Types.Bounded_Subject;
       Grants      : App_Auth.Types.Grant_Set;
+      Query       : Bounded_Path;
       Head_Only   : Boolean;
       Headers     : out HTTP2.HPACK.Field_List;
       Body_Buf    : out HTTP2.Types.Octet_Array;

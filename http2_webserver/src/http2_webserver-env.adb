@@ -136,6 +136,21 @@ is
          Cfg.Rate_Limit_Window_S := Num;
       end if;
 
+      if EV.Exists ("OUTBOUND_DNS_TTL_SECONDS")
+        and then EV.Value ("OUTBOUND_DNS_TTL_SECONDS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("OUTBOUND_DNS_TTL_SECONDS"),
+            1, Max_Outbound_DNS_TTL_S, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid OUTBOUND_DNS_TTL_SECONDS");
+            return;
+         end if;
+         Cfg.Outbound_DNS_TTL_S := Num;
+      end if;
+
       if EV.Exists ("PG_SOCKET_PATH")
         and then EV.Value ("PG_SOCKET_PATH") /= ""
       then
@@ -292,6 +307,12 @@ is
                     (Val, 1, Max_Rate_Limit_Window_S, Num, Valid);
                   if Valid then
                      Cfg.Rate_Limit_Window_S := Num;
+                  end if;
+               elsif Arg = "--outbound-dns-ttl-seconds" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Outbound_DNS_TTL_S, Num, Valid);
+                  if Valid then
+                     Cfg.Outbound_DNS_TTL_S := Num;
                   end if;
                else
                   Logger.Log_Event

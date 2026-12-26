@@ -31,6 +31,47 @@ generic
 package HTTP2_Router.Pipeline.Runner
   with SPARK_Mode => On
 is
+   --  Split-phase Step 1: executes only before_auth steps (before any async
+   --  identity/DB lookup). When Should_Continue is False, Trace is terminal
+   --  with Stopped_Phase = Phase_Before_Auth.
+   procedure Execute_Before_Auth
+     (Pipeline        : Route_Pipeline;
+      Ctx             : in out Request_Context;
+      Trace           : out Execution_Trace;
+      Should_Continue : out Boolean)
+     with Post =>
+       not Trace.Auth_Lookup_Ran
+       and then not Trace.During_Auth_Ran
+       and then Trace.After_Steps_Ran = 0
+       and then not Trace.Handler_Ran
+       and then not Trace.Completed
+       and then
+         (if Should_Continue then
+            Trace.Stopped_Phase = Phase_None
+            and then Trace.Before_Steps_Ran = Pipeline.Before_Auth.Count
+          else
+            Trace.Stopped_Phase = Phase_Before_Auth
+            and then Pipeline_Ordering_Valid
+                       (Pipeline, Trace, Unauthenticated_Principal));
+
+   --  Split-phase Step 2: resumes a pipeline whose before_auth phase passed
+   --  (e.g. after an async DB/OIDC session lookup), executing during_auth,
+   --  after_auth, and the route handler while proving Pipeline_Ordering_Valid.
+   procedure Resume_From_Auth
+     (Pipeline  : Route_Pipeline;
+      Handler   : Natural;
+      Ctx       : in out Request_Context;
+      Principal : out Authenticated_Principal;
+      Trace     : in out Execution_Trace)
+     with Pre  => Trace.Stopped_Phase = Phase_None
+                  and then Trace.Before_Steps_Ran = Pipeline.Before_Auth.Count
+                  and then not Trace.Auth_Lookup_Ran
+                  and then not Trace.During_Auth_Ran
+                  and then Trace.After_Steps_Ran = 0
+                  and then not Trace.Handler_Ran
+                  and then not Trace.Completed,
+          Post => Pipeline_Ordering_Valid (Pipeline, Trace, Principal);
+
    procedure Execute
      (Pipeline  : Route_Pipeline;
       Handler   : Natural;

@@ -104,6 +104,19 @@ private
      HTTP2_Webserver.Config.Max_Outbound_HTTP_Requests;
    Max_Reply_Cap : constant Positive := Max_Slots * 2;
    Max_CA_Len    : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
+   Max_Idle_Pool : constant Positive := 8;
+   Idle_TTL_S    : constant Interfaces.Integer_64 := 30;
+
+   type Idle_Conn_Entry is record
+      Occupied  : Boolean                        := False;
+      FD        : POSIX.FD_Type                  := POSIX.Invalid_FD;
+      Host      : HTTP_Client.Types.Bounded_Host :=
+        HTTP_Client.Types.Empty_Host;
+      Port      : HTTP_Client.Types.Port_Number  := 80;
+      Last_Used : Interfaces.Integer_64          := 0;
+   end record;
+
+   type Idle_Conn_Array is array (1 .. Max_Idle_Pool) of Idle_Conn_Entry;
 
    type Outbound_Slot is record
       State          : Slot_State := Slot_Unused;
@@ -137,8 +150,9 @@ private
       Resp_Body      : HTTP2.Types.Octet_Array
         (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
         [others => 0];
-      Resp_Body_Len  : Natural := 0;
-      Deadline       : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
+      Resp_Body_Len    : Natural := 0;
+      Reused_Idle_Conn : Boolean := False;
+      Deadline         : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
    end record;
 
    type Outbound_Slot_Array is array (1 .. Max_Slots) of Outbound_Slot;
@@ -150,6 +164,7 @@ private
         HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S;
       DNS_Cache   : DNS_Cache_Table.Cache_Table;
       Slots       : Outbound_Slot_Array;
+      Idle_Pool   : Idle_Conn_Array;
       Replies     : Reply_Queue_Array;
       Reply_Head  : Positive := 1;
       Reply_Count : Natural  := 0;

@@ -263,7 +263,8 @@ is
      (Src : Crypto.Types.Octet_Array;
       Dst : out HTTP2.Types.Octet_Array;
       Len : Natural)
-     with Pre  => Len <= Src'Length and then Len <= Dst'Length,
+     with Always_Terminates,
+          Pre  => Len <= Src'Length and then Len <= Dst'Length,
           Post =>
             (for all I in 0 .. Len - 1 =>
                Dst (Dst'First + I) = Src (Src'First + I));
@@ -272,7 +273,8 @@ is
      (Src : HTTP2.Types.Octet_Array;
       Dst : out Crypto.Types.Octet_Array;
       Len : Natural)
-     with Pre  => Len <= Src'Length and then Len <= Dst'Length,
+     with Always_Terminates,
+          Pre  => Len <= Src'Length and then Len <= Dst'Length,
           Post =>
             (for all I in 0 .. Len - 1 =>
                Dst (Dst'First + I) = Src (Src'First + I));

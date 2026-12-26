@@ -328,3 +328,8 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
 - **Library Fix (`http2_webserver` `SPARK_Mode => Off` boundary only; 0 pure Sans-I/O crates modified):**
   - Exposed `HTTP2_Webserver.Server.Current_Request_Headers` (`trajectory/http2_webserver.md` Iteration 23); re-verified `http2_webserver` build PASS, GNATprove **5,907 / 5,907 checks proved**, `alr -n test` PASS.
 - **Live Compose E2E (`python -u meta_e2e_testing/test_demo_e2e.py`):** PASS (`Exit Code: 0`, `55s`, `=== ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED ===`, clean `compose down -v --remove-orphans`).
+
+### Post-Demo Upgrades Integration (`demo_app` + `test_demo_e2e.py`) — PASS
+- Updated `demo_app` to use `One_Time_Code_PG.Store.Encode_Find_Latest_By_Subject`, `App_Session_Management.Cookies.Append_Set_Cookie_Header` (`Always_Terminates`), `HTTP2_Router.Types.Request_Head.Query`, split-phase `HTTP2_Router.Pipeline.Runner` (`Execute_Before_Auth` -> async PG lookup -> `Resume_From_Auth`), and `Get_Current_Request_Headers`.
+- **Build & GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**8,525 / 8,525 checks proved**).
+- **Live E2E (`python -u meta_e2e_testing/test_demo_e2e.py`):** PASS (`Exit Code: 0`, `61s`, including `GET /api/me?source=e2e&verbose=1` query check and real `stop` + `start` DNS cache invalidation recovery on `vault_enrichment`).

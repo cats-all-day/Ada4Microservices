@@ -18,6 +18,20 @@ is
 
    function To_ALPN (P : Outbound_Protocol_Pref)
      return TLS_Client.Types.ALPN_Preference;
+   procedure Invalidate_DNS
+     (Drv  : Driver_Access;
+      Host : Bounded_Host);
+   procedure Pop_Idle_Conn
+     (Drv   : Driver_Access;
+      Host  : Bounded_Host;
+      Port  : Port_Number;
+      FD    : out POSIX.FD_Type;
+      Found : out Boolean);
+   procedure Park_Idle_Conn
+     (Drv  : Driver_Access;
+      FD   : in out POSIX.FD_Type;
+      Host : Bounded_Host;
+      Port : Port_Number);
    procedure Close_Slot (S : in out Outbound_Slot);
    procedure Enqueue_Reply
      (Drv   : Driver_Access;
@@ -63,6 +77,99 @@ is
       end case;
    end To_ALPN;
 
+   procedure Invalidate_DNS
+     (Drv  : Driver_Access;
+      Host : Bounded_Host)
+   is
+      DNS_Key : TTL_Cache.Types.Cache_Key;
+      Key_OK  : Boolean;
+      Removed : Boolean;
+   begin
+      if Drv = null or else not Is_Valid_Host (Host) then
+         return;
+      end if;
+      TTL_Cache.Types.Make_Key_From_String
+        (Unbracket_Host (Host), DNS_Key, Key_OK);
+      if Key_OK then
+         DNS_Cache_Table.Delete (Drv.DNS_Cache, DNS_Key, Removed);
+         pragma Unreferenced (Removed);
+      end if;
+   end Invalidate_DNS;
+
+   procedure Pop_Idle_Conn
+     (Drv   : Driver_Access;
+      Host  : Bounded_Host;
+      Port  : Port_Number;
+      FD    : out POSIX.FD_Type;
+      Found : out Boolean)
+   is
+      Now_S : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
+   begin
+      FD    := POSIX.Invalid_FD;
+      Found := False;
+      if Drv = null then
+         return;
+      end if;
+      for I in Drv.Idle_Pool'Range loop
+         declare
+            E : Idle_Conn_Entry renames Drv.Idle_Pool (I);
+         begin
+            if E.Occupied then
+               if Now_S - E.Last_Used > Idle_TTL_S then
+                  POSIX.Close_FD (E.FD);
+                  E.Occupied := False;
+               elsif not Found
+                 and then E.Port = Port
+                 and then E.Host.Length = Host.Length
+                 and then E.Host.Data (1 .. E.Host.Length) =
+                            Host.Data (1 .. Host.Length)
+               then
+                  FD         := E.FD;
+                  E.FD       := POSIX.Invalid_FD;
+                  E.Occupied := False;
+                  Found      := True;
+               end if;
+            end if;
+         end;
+      end loop;
+   end Pop_Idle_Conn;
+
+   procedure Park_Idle_Conn
+     (Drv  : Driver_Access;
+      FD   : in out POSIX.FD_Type;
+      Host : Bounded_Host;
+      Port : Port_Number)
+   is
+      Now_S    : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
+      Slot_Idx : Positive := Drv.Idle_Pool'First;
+      Oldest   : Integer_64 := Integer_64'Last;
+      Has_Free : Boolean := False;
+   begin
+      if Drv = null or else FD = POSIX.Invalid_FD then
+         return;
+      end if;
+      for I in Drv.Idle_Pool'Range loop
+         if not Drv.Idle_Pool (I).Occupied then
+            Slot_Idx := I;
+            Has_Free := True;
+            exit;
+         elsif Drv.Idle_Pool (I).Last_Used < Oldest then
+            Oldest   := Drv.Idle_Pool (I).Last_Used;
+            Slot_Idx := I;
+         end if;
+      end loop;
+      if not Has_Free and then Drv.Idle_Pool (Slot_Idx).Occupied then
+         POSIX.Close_FD (Drv.Idle_Pool (Slot_Idx).FD);
+      end if;
+      Drv.Idle_Pool (Slot_Idx) :=
+        (Occupied  => True,
+         FD        => FD,
+         Host      => Host,
+         Port      => Port,
+         Last_Used => Now_S);
+      FD := POSIX.Invalid_FD;
+   end Park_Idle_Conn;
+
    procedure Close_Slot (S : in out Outbound_Slot) is
       Close_St : TLS_Client.Types.Status_Code;
    begin
@@ -80,8 +187,9 @@ is
       S.TLS_Want_Write := False;
       S.Tx_Len         := 0;
       S.Tx_Sent        := 0;
-      S.Resp_Body_Len  := 0;
-      S.Addrs          := POSIX.Empty_DNS_List;
+      S.Resp_Body_Len    := 0;
+      S.Reused_Idle_Conn := False;
+      S.Addrs            := POSIX.Empty_DNS_List;
       S.Addr_Idx       := 1;
    end Close_Slot;
 
@@ -142,6 +250,13 @@ is
       for I in 1 .. S.Resp_Body_Len loop
          Reply.Resp_Body (I) := S.Resp_Body (I);
       end loop;
+      if not S.Use_TLS
+        and then S.Proto_Pref /= Force_HTTP_2
+        and then not Reply.Outcome.Resp_Head.Connection_Close
+        and then S.FD /= POSIX.Invalid_FD
+      then
+         Park_Idle_Conn (Drv, S.FD, S.Req.Host, S.Req.Port);
+      end if;
       Close_Slot (S);
       Enqueue_Reply (Drv, Reply);
    end Complete_Slot_Success;
@@ -329,6 +444,21 @@ is
               (S.FD, S.Tx_Buf (S.Tx_Sent + 1 .. S.Tx_Len),
                Rem_Bytes, Sent, WBlock, IO_OK);
             if not IO_OK then
+               if S.Reused_Idle_Conn and then S.Resp_Body_Len = 0 then
+                  declare
+                     Started : Boolean;
+                  begin
+                     POSIX.Close_FD (S.FD);
+                     S.Reused_Idle_Conn := False;
+                     S.Tx_Len           := 0;
+                     S.Tx_Sent          := 0;
+                     Try_Connect_Next_Endpoint (Drv, Slot_Idx, Started);
+                     if Started then
+                        return;
+                     end if;
+                     Invalidate_DNS (Drv, S.Req.Host);
+                  end;
+               end if;
                Failed := True;
                Complete_Slot_Error
                  (Drv, Slot_Idx, False, Status_Protocol_Error);
@@ -406,6 +536,21 @@ is
          exit when WBlock;
 
          if EOF_Flag then
+            if S.Reused_Idle_Conn and then S.Resp_Body_Len = 0 then
+               declare
+                  Started : Boolean;
+               begin
+                  POSIX.Close_FD (S.FD);
+                  S.Reused_Idle_Conn := False;
+                  S.Tx_Len           := 0;
+                  S.Tx_Sent          := 0;
+                  Try_Connect_Next_Endpoint (Drv, Slot_Idx, Started);
+                  if Started then
+                     return;
+                  end if;
+                  Invalidate_DNS (Drv, S.Req.Host);
+               end;
+            end if;
             HTTP_Client.Session.Feed_EOF (S.Exch, St);
             if St = Status_OK then
                Complete_Slot_Success (Drv, Slot_Idx);
@@ -473,6 +618,10 @@ is
          TLS_Client.Session.Init_Session (Drv.Slots (I).TLS_Sess);
          Drv.Slots (I).State := Slot_Unused;
          Drv.Slots (I).FD    := POSIX.Invalid_FD;
+      end loop;
+      for I in Drv.Idle_Pool'Range loop
+         Drv.Idle_Pool (I).Occupied := False;
+         Drv.Idle_Pool (I).FD       := POSIX.Invalid_FD;
       end loop;
       Drv.Reply_Head  := 1;
       Drv.Reply_Count := 0;
@@ -603,10 +752,29 @@ is
             S.CA_File (1 .. CA_File'Length) := CA_File;
          end if;
          S.Deadline := Clock + Milliseconds (Timeout_Ms);
+         S.Reused_Idle_Conn := False;
          TLS_Client.Session.Init_Session (S.TLS_Sess);
+
+         if not S.Use_TLS and then S.Proto_Pref /= Force_HTTP_2 then
+            declare
+               Idle_FD    : POSIX.FD_Type;
+               Found_Idle : Boolean;
+            begin
+               Pop_Idle_Conn
+                 (Drv, S.Req.Host, S.Req.Port, Idle_FD, Found_Idle);
+               if Found_Idle then
+                  S.FD               := Idle_FD;
+                  S.Reused_Idle_Conn := True;
+                  Begin_Protocol_Exchange (Drv, Free_Idx, Proto_HTTP_1_1);
+                  Accepted := True;
+                  return;
+               end if;
+            end;
+         end if;
 
          Try_Connect_Next_Endpoint (Drv, Free_Idx, Started);
          if not Started then
+            Invalidate_DNS (Drv, S.Req.Host);
             Close_Slot (S);
             return;
          end if;
@@ -744,6 +912,7 @@ is
                               Try_Connect_Next_Endpoint
                                 (Drv, Slot_Idx, Started);
                               if not Started then
+                                 Invalidate_DNS (Drv, S.Req.Host);
                                  Complete_Slot_Error
                                    (Drv, Slot_Idx, False,
                                     Status_Protocol_Error);
@@ -794,6 +963,9 @@ is
          if Drv.Slots (I).State /= Slot_Unused
            and then Now >= Drv.Slots (I).Deadline
          then
+            if Drv.Slots (I).State = Slot_Connecting then
+               Invalidate_DNS (Drv, Drv.Slots (I).Req.Host);
+            end if;
             Complete_Slot_Error (Drv, I, True, Status_Protocol_Error);
          end if;
       end loop;
@@ -807,6 +979,12 @@ is
       for I in Drv.Slots'Range loop
          if Drv.Slots (I).State /= Slot_Unused then
             Close_Slot (Drv.Slots (I));
+         end if;
+      end loop;
+      for I in Drv.Idle_Pool'Range loop
+         if Drv.Idle_Pool (I).Occupied then
+            POSIX.Close_FD (Drv.Idle_Pool (I).FD);
+            Drv.Idle_Pool (I).Occupied := False;
          end if;
       end loop;
    end Shutdown_And_Close_All;

@@ -951,6 +951,51 @@ is
       end if;
    end Current_Request_Headers;
 
+   procedure Get_Current_Request_Headers
+     (Fields : out HTTP2.HPACK.Field_List)
+   is
+   begin
+      if Active_Request_Fields /= null then
+         Fields := Active_Request_Fields.all;
+      else
+         Fields := HTTP2.HPACK.Empty_Field_List;
+      end if;
+   end Get_Current_Request_Headers;
+
+   procedure Find_Current_Request_Header
+     (Name      : String;
+      Value     : out String;
+      Value_Len : out Natural;
+      Found     : out Boolean)
+   is
+      Idx : HTTP2.HPACK.Field_Index;
+   begin
+      Value     := [others => ' '];
+      Value_Len := 0;
+      Found     := False;
+      if Active_Request_Fields = null then
+         return;
+      end if;
+      HTTP_Client.Types.Find_Header
+        (Active_Request_Fields.all, Name, Found, Idx);
+      if not Found then
+         return;
+      end if;
+      declare
+         F : HTTP2.HPACK.Field_Line renames
+           Active_Request_Fields.all.Items (Idx);
+      begin
+         if F.Value_Len > Value'Length then
+            Found := False;
+            return;
+         end if;
+         for I in 1 .. F.Value_Len loop
+            Value (Value'First + I - 1) := Character'Val (F.Value (I));
+         end loop;
+         Value_Len := F.Value_Len;
+      end;
+   end Find_Current_Request_Header;
+
    procedure Default_On_Request
      (Match           : HTTP2_Router.Dispatch.Match_Result;
       Head            : HTTP2_Router.Types.Request_Head;
@@ -1747,7 +1792,7 @@ is
       end if;
 
       PG_Driver.Initialize (Srv.PG, Cfg);
-      HTTP_Client_Driver.Initialize (Srv.Out_HTTP);
+      HTTP_Client_Driver.Initialize (Srv.Out_HTTP, Cfg.Outbound_DNS_TTL_S);
       Logger.Log_Event
         (Logger.Severity_INFO, "server_started",
          "Listening on " & To_String (Cfg.Host)

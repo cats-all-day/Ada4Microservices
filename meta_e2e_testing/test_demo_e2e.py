@@ -470,9 +470,16 @@ def run_all_tests(args: argparse.Namespace) -> None:
         assert r_rev_401.status == 401, f"expected 401 on revoked session, got {r_rev_401.status}"
         print("  [ok] 401 checks passed (missing, invalid, duplicate, expired, revoked)")
 
-        # Grant / Role checks (403)
-        r_ro_me = h2_json(api_host, api_port, "GET", "/api/me", cookie=readonly_cookie, xff="198.51.100.9")
-        assert r_ro_me.status == 200 and json.loads(r_ro_me.body)["grant_count"] == 1
+        # Grant / Role checks (403) + Request_Head.Query extraction
+        r_ro_me = h2_json(
+            api_host, api_port, "GET", "/api/me?source=e2e&verbose=1",
+            cookie=readonly_cookie, xff="198.51.100.9",
+        )
+        ro_me_body = json.loads(r_ro_me.body)
+        assert r_ro_me.status == 200 and ro_me_body["grant_count"] == 1
+        assert ro_me_body["query"] == "source=e2e&verbose=1", (
+            f"unexpected query field: {ro_me_body}"
+        )
         r_ro_write = h2_json(
             api_host, api_port, "POST", "/api/items",
             {"title": "Forbidden write", "body": "Should fail"},
@@ -692,10 +699,10 @@ def run_all_tests(args: argparse.Namespace) -> None:
         )
 
         enr_cid = runner.container_id("vault_enrichment")
-        runner.engine_cmd("pause", enr_cid)
+        runner.engine_cmd("stop", enr_cid)
         r_up_down = h2_json(
             api_host, api_port, "POST", "/api/items",
-            {"title": "Upstream paused", "body": "should 503"},
+            {"title": "Upstream stopped", "body": "should 503"},
             cookie=alice_cookie, xff="198.51.100.20",
             timeout=10.0,
         )
@@ -703,7 +710,9 @@ def run_all_tests(args: argparse.Namespace) -> None:
             f"expected 503 upstream_unavailable, got {r_up_down.status} {r_up_down.body}"
         )
 
-        runner.engine_cmd("unpause", enr_cid)
+        # Restarting vault_enrichment in Podman assigns a new IP; DNS cache
+        # invalidation on connect failure must re-resolve and recover to 201!
+        runner.engine_cmd("start", enr_cid)
         deadline = time.monotonic() + 10.0
         r_up_back = None
         while time.monotonic() < deadline:

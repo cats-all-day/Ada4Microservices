@@ -31,6 +31,7 @@ is
    Max_Outbound_HTTP_Body_Bytes : constant Positive := 16_384;
    Max_Outbound_DNS_Entries     : constant Positive := 64;
    Default_Outbound_DNS_TTL_S   : constant Positive := 60;
+   Max_Outbound_DNS_TTL_S       : constant Positive := 86_400;
    Default_Outbound_Timeout_Ms  : constant Positive := 5_000;
 
    subtype Port_Number is Positive range 1 .. 65_535;
@@ -70,6 +71,7 @@ is
       Rate_Limit_Enabled  : Boolean           := Default_Rate_Limit_Enabled;
       Rate_Limit_Requests : Positive          := Default_Rate_Limit_Requests;
       Rate_Limit_Window_S : Positive          := Default_Rate_Limit_Window_S;
+      Outbound_DNS_TTL_S  : Positive          := Default_Outbound_DNS_TTL_S;
    end record;
 
    function Default_Runtime_Config return Runtime_Config;
