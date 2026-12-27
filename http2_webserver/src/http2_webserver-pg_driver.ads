@@ -21,19 +21,23 @@ is
    subtype Query_Tag_Type is Interfaces.Unsigned_32;
 
    type Completed_Reply is record
-      HTTP_Conn     : Positive                            := 1;
-      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID      := 1;
-      Query_Tag     : Query_Tag_Type                      := 0;
-      Head_Only     : Boolean                             := False;
-      Service_Error : Boolean                             := False;
-      HTTP_Status   : HTTP2_Router.Types.HTTP_Status_Code :=
+      HTTP_Conn      : Positive                            := 1;
+      Stream_ID      : HTTP2.Types.Non_Zero_Stream_ID      := 1;
+      Query_Tag      : Query_Tag_Type                      := 0;
+      Head_Only      : Boolean                             := False;
+      Service_Error  : Boolean                             := False;
+      In_Transaction : Boolean                             := False;
+      Tx_Failed      : Boolean                             := False;
+      HTTP_Status    : HTTP2_Router.Types.HTTP_Status_Code :=
         HTTP2_Router.Types.Status_503_Service_Unavailable;
-      Error_Code    : String (1 .. 32)                    := [others => ' '];
-      Error_Len     : Natural                             := 0;
-      Resp_Buf      : PG_Wire.Types.Octet_Array
-        (1 .. HTTP2_Webserver.Config.Max_DB_Resp_Bytes)   := [others => 0];
-      Resp_Len      : Natural                             := 0;
+      Error_Code     : String (1 .. 32)                    := [others => ' '];
+      Error_Len      : Natural                             := 0;
+      Resp_Buf       : PG_Wire.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_DB_Resp_Bytes)    := [others => 0];
+      Resp_Len       : Natural                             := 0;
    end record;
+
+   type Completed_Reply_Access is access constant Completed_Reply;
 
    type Driver_State is limited private;
    type Driver_Access is access Driver_State;
@@ -62,6 +66,45 @@ is
       Req_Len   : Natural;
       Accepted  : out Boolean);
 
+   procedure Submit_Tx_Begin
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean);
+
+   procedure Submit_Tx_Query
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Wire_Req  : PG_Wire.Types.Octet_Array;
+      Req_Len   : Natural;
+      Accepted  : out Boolean);
+
+   procedure Submit_Tx_Commit
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean);
+
+   procedure Submit_Tx_Rollback
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean);
+
+   procedure Abort_Tx_For_Stream
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID);
+
    procedure Cancel_For_HTTP_Connection
      (Drv       : Driver_Access;
       HTTP_Conn : Positive);
@@ -70,6 +113,14 @@ is
      (Drv   : Driver_Access;
       Found : out Boolean;
       Reply : out Completed_Reply);
+
+   --  Zero-copy peek + consume for the server event loop hot path.
+   procedure Peek_Completed_Reply
+     (Drv   : Driver_Access;
+      Found : out Boolean;
+      Reply : out Completed_Reply_Access);
+
+   procedure Consume_Completed_Reply (Drv : Driver_Access);
 
    procedure Append_Poll_FDs
      (Drv     : Driver_Access;
@@ -130,6 +181,8 @@ private
       Active        : Boolean                        := False;
       Orphaned      : Boolean                        := False;
       Registered    : Boolean                        := False;
+      In_Tx         : Boolean                        := False;
+      Waiting_Reply : Boolean                        := False;
       PG_Client     : PG_Pooler.Types.Client_Id      := 1;
       HTTP_Conn     : Positive                       := 1;
       Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID := 1;
@@ -148,7 +201,7 @@ private
    type Query_Array is
      array (1 .. HTTP2_Webserver.Config.Max_PG_Clients) of Query_Slot;
 
-   type Reply_Array is array (1 .. Max_Reply_Cap) of Completed_Reply;
+   type Reply_Array is array (1 .. Max_Reply_Cap) of aliased Completed_Reply;
 
    type Driver_State is limited record
       Cfg           : HTTP2_Webserver.Config.Runtime_Config;

@@ -11,6 +11,7 @@ with JSON_Binder.Types;
 with App_Auth.Types;
 with App_Auth.Principal;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
+with HTTP2_Router.Params;       use HTTP2_Router.Params;
 with HTTP2_Router.Auth;         use HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline;     use HTTP2_Router.Pipeline;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
@@ -28,6 +29,7 @@ procedure Test_HTTP2_Router is
    procedure Test_Health;
    procedure Test_JSON_Glue;
    procedure Test_Auth_Policy_And_Dispatch;
+   procedure Test_Path_And_Query_Params;
    procedure Test_Three_Phase_Pipeline;
    procedure Test_Session_E2E;
 
@@ -191,15 +193,12 @@ procedure Test_HTTP2_Router is
       Check (Headers.Count = 5 and then Body_L > 0,
              "405 response headers & body");
       Check (HTTP2.Fields.Octets_Equal_String
-               (Headers.Items (1).Value (1 .. Headers.Items (1).Value_Len),
-                "405"),
+               (HTTP2.HPACK.Field_Value (Headers, 1), "405"),
              "405 :status header");
       Check (HTTP2.Fields.Octets_Equal_String
-               (Headers.Items (2).Name (1 .. Headers.Items (2).Name_Len),
-                "allow")
+               (HTTP2.HPACK.Field_Name (Headers, 2), "allow")
                and then HTTP2.Fields.Octets_Equal_String
-                 (Headers.Items (2).Value (1 .. Headers.Items (2).Value_Len),
-                  "GET, POST"),
+                 (HTTP2.HPACK.Field_Value (Headers, 2), "GET, POST"),
              "405 allow header GET, POST");
 
       --  HEAD 405 suppresses body bytes
@@ -247,8 +246,7 @@ procedure Test_HTTP2_Router is
       Build_Dispatch_Error_Response (Res, Method_GET, Headers, Body_B, Body_L);
       Check (Headers.Count = 4
                and then HTTP2.Fields.Octets_Equal_String
-                 (Headers.Items (1).Value (1 .. Headers.Items (1).Value_Len),
-                  "414"),
+                 (HTTP2.HPACK.Field_Value (Headers, 1), "414"),
              "414 response headers");
 
       Ada.Text_IO.Put_Line ("PASS: Test_Dispatch");
@@ -654,16 +652,18 @@ procedure Test_HTTP2_Router is
       begin
          for I in 1 .. Hdrs.Count loop
             declare
-               F : HTTP2.HPACK.Field_Line renames Hdrs.Items (I);
+               Hdr_Name : constant HTTP2.Types.Octet_Array :=
+                 HTTP2.HPACK.Field_Name (Hdrs, I);
+               Val      : constant HTTP2.Types.Octet_Array :=
+                 HTTP2.HPACK.Field_Value (Hdrs, I);
             begin
-               if HTTP2.Fields.Octets_Equal_String
-                    (F.Name (1 .. F.Name_Len), Name)
+               if HTTP2.Fields.Octets_Equal_String (Hdr_Name, Name)
                then
                   declare
-                     Res : String (1 .. F.Value_Len);
+                     Res : String (1 .. Val'Length);
                   begin
-                     for K in 1 .. F.Value_Len loop
-                        Res (K) := Character'Val (F.Value (K));
+                     for K in 0 .. Val'Length - 1 loop
+                        Res (1 + K) := Character'Val (Val (Val'First + K));
                      end loop;
                      return Res;
                   end;
@@ -1283,6 +1283,105 @@ procedure Test_HTTP2_Router is
       Ada.Text_IO.Put_Line ("PASS: Test_Three_Phase_Pipeline");
    end Test_Three_Phase_Pipeline;
 
+   procedure Test_Path_And_Query_Params is
+      use type Interfaces.Integer_64;
+      Table  : Route_Table := Empty_Route_Table;
+      OK     : Boolean;
+      Res    : Match_Result;
+      Val    : Bounded_Param_Value;
+      Found  : Boolean;
+      Valid  : Boolean;
+      Num    : Interfaces.Integer_64;
+      Flag   : Boolean;
+      Q      : Query_Params;
+      Trunc  : Boolean;
+      Hdrs   : HTTP2.HPACK.Field_List := HTTP2.HPACK.Empty_Field_List;
+      Head   : Request_Head;
+   begin
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/api/items/:id",
+            Methods     => Single_Method (Method_GET),
+            Target      => Target_Handler,
+            Handler     => 10,
+            Match_Kind  => Match_Template,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "Add template route /api/items/:id");
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/api/orgs/:org/items/:item_id",
+            Methods     => Single_Method (Method_DELETE),
+            Target      => Target_Handler,
+            Handler     => 11,
+            Match_Kind  => Match_Template,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "Add multi-param template route");
+
+      Match_Route (Table, Method_GET, Make_Path ("/api/items/42"), False, Res);
+      Check (Res.Outcome = Match_OK and then Res.Handler = 10
+               and then Res.Params.Count = 1,
+             "Template matches /api/items/42");
+      Parse_Path_Param_Int64 (Res.Params, "id", Num, Found, Valid);
+      Check (Found and then Valid and then Num = 42,
+             "Extracted :id = 42");
+
+      --  405 on template route with wrong method
+      Match_Route
+        (Table, Method_DELETE, Make_Path ("/api/items/42"), False, Res);
+      Check (Res.Outcome = Match_Method_Not_Allowed
+               and then Res.Allowed_Methods (Method_GET),
+             "Template route returns 405 for wrong method");
+
+      --  Empty segment or extra segment rejected
+      Match_Route (Table, Method_GET, Make_Path ("/api/items/"), False, Res);
+      Check (Res.Outcome = Match_Not_Found,
+             "Template rejects empty param segment");
+      Match_Route
+        (Table, Method_GET, Make_Path ("/api/items/42/extra"), False, Res);
+      Check (Res.Outcome = Match_Not_Found,
+             "Template rejects extra trailing segment");
+
+      --  Multi-param route
+      Match_Route
+        (Table, Method_DELETE,
+         Make_Path ("/api/orgs/acme/items/99"), False, Res);
+      Check (Res.Outcome = Match_OK and then Res.Handler = 11
+               and then Res.Params.Count = 2,
+             "Multi-param template matches");
+      Find_Path_Param (Res.Params, "org", Val, Found);
+      Check (Found and then Param_Value_To_String (Val) = "acme",
+             "Extracted :org = acme");
+      Parse_Path_Param_Int64 (Res.Params, "item_id", Num, Found, Valid);
+      Check (Found and then Valid and then Num = 99,
+             "Extracted :item_id = 99");
+
+      --  Query parameter parsing on Request_Head.Query
+      Append_Header (Hdrs, ":method", "GET");
+      Append_Header
+        (Hdrs, ":path",
+         "/api/items?limit=25&active=true&q=hello%20world%21&empty=&flag");
+      Extract_Request_Head (Hdrs, Head);
+      Parse_Request_Query (Head, Q, Trunc);
+      Check (not Trunc and then Q.Count = 5, "Parsed 5 query parameters");
+      Find_Query_Int64 (Q, "limit", Num, Found, Valid);
+      Check (Found and then Valid and then Num = 25, "limit=25");
+      Find_Query_Boolean (Q, "active", Flag, Found, Valid);
+      Check (Found and then Valid and then Flag, "active=true");
+      Find_Query_Param (Q, "q", Val, Found);
+      Check (Found and then Param_Value_To_String (Val) = "hello world!",
+             "Percent-decoded q=hello world!");
+      Find_Query_Param (Q, "empty", Val, Found);
+      Check (Found and then Val.Length = 0, "empty=");
+      Find_Query_Param (Q, "flag", Val, Found);
+      Check (Found and then Val.Length = 0, "bare flag");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Path_And_Query_Params");
+   end Test_Path_And_Query_Params;
+
 begin
    Test_Types_And_Head;
    Test_Dispatch;
@@ -1290,6 +1389,7 @@ begin
    Test_JSON_Glue;
    Test_Auth_Policy_And_Dispatch;
    Test_Three_Phase_Pipeline;
+   Test_Path_And_Query_Params;
    Test_Session_E2E;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Router;

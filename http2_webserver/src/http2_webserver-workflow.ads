@@ -21,7 +21,11 @@ is
    type Action_Kind is
      (Action_Respond,
       Action_Query_DB,
-      Action_Call_HTTP);
+      Action_Call_HTTP,
+      Action_Tx_Begin,
+      Action_Tx_Query,
+      Action_Tx_Commit,
+      Action_Tx_Rollback);
 
    type Outbound_Protocol_Pref is
      (Prefer_Auto_ALPN,
@@ -29,13 +33,15 @@ is
       Force_HTTP_2);
 
    --  Structured outcome delivered to On_DB_Reply so multi-step workflows
-   --  can handle DB/pool errors in-band.
+   --  can handle DB/pool errors and transaction status in-band.
    type DB_Outcome is record
-      Succeeded   : Boolean                             := False;
-      HTTP_Status : HTTP2_Router.Types.HTTP_Status_Code :=
+      Succeeded      : Boolean                             := False;
+      In_Transaction : Boolean                             := False;
+      Tx_Failed      : Boolean                             := False;
+      HTTP_Status    : HTTP2_Router.Types.HTTP_Status_Code :=
         HTTP2_Router.Types.Status_503_Service_Unavailable;
-      Error_Code  : String (1 .. 32)                    := [others => ' '];
-      Error_Len   : Natural range 0 .. 32               := 0;
+      Error_Code     : String (1 .. 32)                    := [others => ' '];
+      Error_Len      : Natural range 0 .. 32               := 0;
    end record;
 
    --  Structured outcome delivered to On_HTTP_Reply so multi-step workflows

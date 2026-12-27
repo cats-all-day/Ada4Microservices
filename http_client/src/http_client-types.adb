@@ -235,10 +235,13 @@ is
 
       for I in 1 .. Req.Headers.Count loop
          declare
-            F : constant HTTP2.HPACK.Field_Line := Req.Headers.Items (I);
+            Name : constant Octet_Array :=
+              HTTP2.HPACK.Field_Name (Req.Headers, I);
+            Val  : constant Octet_Array :=
+              HTTP2.HPACK.Field_Value (Req.Headers, I);
          begin
-            if not Is_Valid_Header_Name (F.Name (1 .. F.Name_Len))
-              or else not Is_Valid_Header_Value (F.Value (1 .. F.Value_Len))
+            if not Is_Valid_Header_Name (Name)
+              or else not Is_Valid_Header_Value (Val)
             then
                return False;
             end if;
@@ -254,6 +257,7 @@ is
       Status : out Client_Status)
    is
       Line : HTTP2.HPACK.Field_Line;
+      OK   : Boolean;
    begin
       if Name'Length = 0
         or else Name'Length > HTTP2.HPACK.Max_Field_Name_Len
@@ -276,8 +280,11 @@ is
          return;
       end if;
 
-      Req.Headers.Count := Req.Headers.Count + 1;
-      Req.Headers.Items (Req.Headers.Count) := Line;
+      HTTP2.HPACK.Try_Append_Field_Line (Req.Headers, Line, OK);
+      if not OK then
+         Status := Status_Header_Too_Large;
+         return;
+      end if;
       Status := Status_OK;
    end Add_Header;
 
@@ -311,8 +318,7 @@ is
    begin
       for I in 1 .. Headers.Count loop
          if Equal_Ignore_Case
-              (Headers.Items (I).Name (1 .. Headers.Items (I).Name_Len),
-               Name)
+              (HTTP2.HPACK.Field_Name (Headers, I), Name)
          then
             return True;
          end if;
@@ -332,8 +338,7 @@ is
       for I in 1 .. Headers.Count loop
          pragma Loop_Invariant (not Found);
          if Equal_Ignore_Case
-              (Headers.Items (I).Name (1 .. Headers.Items (I).Name_Len),
-               Name)
+              (HTTP2.HPACK.Field_Name (Headers, I), Name)
          then
             Found := True;
             Index := I;

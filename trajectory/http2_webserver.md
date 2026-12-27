@@ -559,3 +559,59 @@ fix cycle is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS.
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS.
 - **Test (`alr -n test`):** PASS.
+
+---
+
+## v3 Roadmap — Outbound HTTP/2 & TLS Reuse + Multi-Statement DB Transactions
+
+### Iteration 1 (v3) — `HTTP2_Webserver.PG_Driver` & `HTTP_Client_Driver`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-pg_driver.adb:139, 1034, 1176: (style) subprogram body has no previous spec [-gnatys]` and `Enqueue_Success_Reply` forward spec parameter mismatch.
+  - `http2_webserver-http_client_driver.adb:569, 801, 1276, 1297: (style) subprogram body has no previous spec [-gnatys]`, `pragma Unreferenced` outside declarative part, and 80-col line at `http2_webserver-http_client_driver.ads:165`.
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Added forward specs for new local helpers, updated `Enqueue_Success_Reply` spec with optional `In_Transaction`/`Tx_Failed`, wrapped 80-col line, and replaced statement-list `pragma Unreferenced` with explicit status checks.
+- **Fix / Diff Summary:** Fixed specs, `pragma Unreferenced` placements, and line wrapping in `pg_driver.adb` and `http_client_driver.ads/.adb`.
+- **Outcome:** Re-running `http2_webserver` build, prove, and test.
+
+### Iteration 2 (v3) — `HTTP2_Webserver.HTTP_Client_Driver` (H2 pool peer restart DNS invalidation)
+- **Gate:** `test` (`meta_e2e_testing/test_demo_e2e.py` Phase 7 upstream stop/start recovery)
+- **Check / Message:** `AssertionError: expected 201 after upstream recovery, got 503`
+- **Counterexample (if any):** Live container `vault_enrichment` stopped and restarted with a new container IP while `vault_api` held an open persistent `H2_Pool` connection to the old IP.
+- **Diagnosis:** `H2_Drive_Read` (on peer `EOF`) and `H2_Fail_Conn` closed the dead `H2_Pool` socket without invalidating `Drv.DNS_Cache` for `H.Host`, so subsequent requests kept trying the old cached IP after container restart.
+- **Fix / Diff Summary:** Added `Invalidate_DNS (Drv, H.Host)` in `H2_Fail_Conn` and on `EOF_Flag` in `H2_Drive_Read`.
+- **Outcome:** Rebuilding `http2_webserver` + `demo_app` and re-running `test_demo_e2e.py`.
+
+### Iteration 3 (v3) — `HTTP2_Webserver.HTTP_Client_Driver.Check_Timeouts` (zombie `H2C_Connecting` slot)
+- **Gate:** `test` (`meta_e2e_testing/test_demo_e2e.py` Phase 7 upstream stop/start recovery)
+- **Check / Message:** `AssertionError: expected 201 after upstream recovery, got 503`
+- **Counterexample (if any):** After `vault_enrichment` stopped cleanly (`GOAWAY`), the probe request opened a new `H2_Pool` slot in `H2C_Connecting` to the old cached IP and timed out after 3 s.
+- **Diagnosis:** `Check_Timeouts` timed out the stream and invalidated DNS, but left `H.State = H2C_Connecting` with 0 active streams still open in `H2_Pool`. Subsequent requests after `vault_enrichment` restarted matched that zombie `H2C_Connecting` slot instead of opening a fresh connection to the new IP.
+- **Fix / Diff Summary:** Closed `H2C_Connecting` / `H2C_TLS_Handshaking` slots in `Check_Timeouts` once their timed-out streams drain (`H2_Close_Conn_Transport`), and invalidated DNS on `Event_GoAway_Received` close.
+- **Outcome:** Rebuilding `demo_app` and re-running `test_demo_e2e.py`.
+
+### Milestone (v3) — Compact Arena, Outbound HTTP/2 & TLS Reuse, & Multi-Statement DB Transactions (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**8,628 / 8,628 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS
+
+---
+
+## Single-vCPU Hot-Path Zero-Copy Optimizations
+
+### Iteration 1 — `HTTP2_Webserver.Server` (`Deliver_DB_Replies` / `Deliver_HTTP_Replies`)
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-server.adb:1496, 1548: error: operator for type "Completed_Reply_Access" / "Completed_HTTP_Reply_Access" is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Comparing `R = null` on the new zero-copy `Completed_Reply_Access` and `Completed_HTTP_Reply_Access` types required local `use type` visibility in `Deliver_DB_Replies` and `Deliver_HTTP_Replies`.
+- **Fix / Diff Summary:** Added `use type PG_Driver.Completed_Reply_Access;` in `Deliver_DB_Replies` and `use type HTTP_Client_Driver.Completed_HTTP_Reply_Access;` in `Deliver_HTTP_Replies`.
+- **Outcome:** Re-running `http2_webserver` build, prove, and test.
+
+### Milestone — Hot-Path Zero-Copy Reply Delivery & In-Place Slot Reset (PASS)
+- **Changes:**
+  - `PG_Driver`: Made `Reply_Array` elements `aliased`, added `Completed_Reply_Access`, `Peek_Completed_Reply`, and `Consume_Completed_Reply` (keeping `Take_Completed_Reply` for test compatibility), and updated `Enqueue_Error_Reply` to write directly into `Drv.Replies (Drv.Reply_Tail)` (eliminating 16.5 KB stack temporary + copy).
+  - `HTTP_Client_Driver`: Made `Reply_Queue_Array` elements `aliased`, added `Completed_HTTP_Reply_Access`, `Peek_Completed_Reply`, and `Consume_Completed_Reply`, and replaced stack-allocated by-value `Enqueue_Reply` (~34 KB copy) with `Enqueue_Error_Reply_Direct`, `Enqueue_Success_Reply_Direct`, and `Copy_Field_List_Compact` (copying only active `1 .. Count` spans, `1 .. Arena_Len` header bytes, and `1 .. Body_Len` body bytes directly into `Drv.Replies (Tail)`).
+  - `Server`: Updated `Deliver_DB_Replies` and `Deliver_HTTP_Replies` to read replies directly in-place via `Peek_Completed_Reply` + `Consume_Completed_Reply`; updated `Handle_Headers_Event` to reset `C.Slots (Slot)` scalar fields in-place instead of `C.Slots (Slot) := Empty_Slot` (avoiding 32 KB `Body_Buf`/`Resp_Buf` zeroing per request) and copy only active `Spans (1 .. Count)` and `Arena (1 .. Arena_Len)` into `C.Slot_Fields (Slot)`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (7.59 s, 0 warnings/errors)
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**8,655 / 8,655 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS

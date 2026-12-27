@@ -145,6 +145,44 @@ is
       Add_Route
         (Table,
          Make_Route
+           (Pattern     => Path_Items,
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_List_Items,
+            Auth_Policy => Me_Pipe.During_Auth,
+            Before_Auth => Me_Pipe.Before_Auth,
+            After_Auth  => Me_Pipe.After_Auth),
+         OK);
+      pragma Assert (OK);
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern        => Path_Items_Batch,
+            Methods        => Single_Method (Method_POST),
+            Target         => Target_Handler,
+            Handler        => Handler_Batch_Items,
+            Max_Body_Bytes => Max_Demo_Body_Bytes,
+            Auth_Policy    => Items_Pipe.During_Auth,
+            Before_Auth    => Items_Pipe.Before_Auth,
+            After_Auth     => Items_Pipe.After_Auth),
+         OK);
+      pragma Assert (OK);
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => Path_Item_By_ID,
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Handler_Get_Item,
+            Match_Kind  => Match_Template,
+            Auth_Policy => Me_Pipe.During_Auth,
+            Before_Auth => Me_Pipe.Before_Auth,
+            After_Auth  => Me_Pipe.After_Auth),
+         OK);
+      pragma Assert (OK);
+      Add_Route
+        (Table,
+         Make_Route
            (Pattern     => Path_Admin_Audit,
             Methods     => GET_And_HEAD,
             Target      => Target_Handler,
@@ -165,66 +203,6 @@ is
          OK);
       pragma Assert (OK);
    end Build_Vault_Routes;
-
-   procedure Decode_OTP_Request_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out OTP_Request_DTO;
-      Status : out JSON_Binder.Types.Bind_Status);
-
-   procedure Decode_OTP_Request_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out OTP_Request_DTO;
-      Status : out JSON_Binder.Types.Bind_Status)
-   is
-      use JSON_Binder.Types;
-      use JSON_Binder.Decoder;
-
-      Tracker  : Object_Tracker;
-      Required : constant Field_Flags := [1 => True, others => False];
-      Has_More : Boolean;
-      Key_Span : JSON_Parser.Types.Byte_Span;
-   begin
-      Value := Default_OTP_Request;
-      Init_Tracker (Tracker, Field_Count => 1, Required => Required);
-
-      Begin_Object (Input, State, Status);
-      if not Is_OK (Status) then
-         return;
-      end if;
-
-      loop
-         pragma Loop_Invariant (Decoder_Valid (State, Input));
-         pragma Loop_Invariant (not State.Failed);
-         pragma Loop_Invariant (Tracker.Field_Count = 1);
-         pragma Loop_Invariant (Tracker.Required = Required);
-
-         Next_Object_Field (Input, State, Has_More, Key_Span, Status);
-         if not Is_OK (Status) then
-            return;
-         end if;
-         exit when not Has_More;
-
-         if Key_Equals (Input, Key_Span, "email") then
-            Mark_Field_Seen (Tracker, 1, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Email_Strings.Decode (Input, State, Value.Email, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         else
-            Handle_Unknown_Field (Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         end if;
-      end loop;
-
-      Validate_Required_Fields (Tracker, Input, State, Status);
-   end Decode_OTP_Request_DTO;
 
    procedure Parse_OTP_Request
      (Head            : Request_Head;
@@ -278,7 +256,7 @@ is
          Copy_HTTP2_To_JSON (Request_Body, JSON_Buf, Request_Body'Length);
          JSON_Binder.Decoder.Initialize
            (Dec_St, JSON_Buf (1 .. Request_Body'Length));
-         Decode_OTP_Request_DTO
+         Vault_DTO.Decode_OTP_Request_DTO
            (JSON_Buf (1 .. Request_Body'Length), Dec_St, DTO, Bind_S);
          if not JSON_Binder.Types.Is_OK (Bind_S) then
             HTTP_Status := Map_Bind_Error_To_HTTP (Bind_S.Error);
@@ -309,76 +287,6 @@ is
 
       OK := True;
    end Parse_OTP_Request;
-
-   procedure Decode_OTP_Verify_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out OTP_Verify_DTO;
-      Status : out JSON_Binder.Types.Bind_Status);
-
-   procedure Decode_OTP_Verify_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out OTP_Verify_DTO;
-      Status : out JSON_Binder.Types.Bind_Status)
-   is
-      use JSON_Binder.Types;
-      use JSON_Binder.Decoder;
-
-      Tracker  : Object_Tracker;
-      Required : constant Field_Flags :=
-        [1 => True, 2 => True, others => False];
-      Has_More : Boolean;
-      Key_Span : JSON_Parser.Types.Byte_Span;
-   begin
-      Value := Default_OTP_Verify;
-      Init_Tracker (Tracker, Field_Count => 2, Required => Required);
-
-      Begin_Object (Input, State, Status);
-      if not Is_OK (Status) then
-         return;
-      end if;
-
-      loop
-         pragma Loop_Invariant (Decoder_Valid (State, Input));
-         pragma Loop_Invariant (not State.Failed);
-         pragma Loop_Invariant (Tracker.Field_Count = 2);
-         pragma Loop_Invariant (Tracker.Required = Required);
-
-         Next_Object_Field (Input, State, Has_More, Key_Span, Status);
-         if not Is_OK (Status) then
-            return;
-         end if;
-         exit when not Has_More;
-
-         if Key_Equals (Input, Key_Span, "email") then
-            Mark_Field_Seen (Tracker, 1, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Email_Strings.Decode (Input, State, Value.Email, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "code") then
-            Mark_Field_Seen (Tracker, 2, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Code_Strings.Decode (Input, State, Value.Code, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         else
-            Handle_Unknown_Field (Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         end if;
-      end loop;
-
-      Validate_Required_Fields (Tracker, Input, State, Status);
-   end Decode_OTP_Verify_DTO;
 
    procedure Parse_OTP_Verify
      (Head            : Request_Head;
@@ -432,7 +340,7 @@ is
          Copy_HTTP2_To_JSON (Request_Body, JSON_Buf, Request_Body'Length);
          JSON_Binder.Decoder.Initialize
            (Dec_St, JSON_Buf (1 .. Request_Body'Length));
-         Decode_OTP_Verify_DTO
+         Vault_DTO.Decode_OTP_Verify_DTO
            (JSON_Buf (1 .. Request_Body'Length), Dec_St, DTO, Bind_S);
          if not JSON_Binder.Types.Is_OK (Bind_S) then
             HTTP_Status := Map_Bind_Error_To_HTTP (Bind_S.Error);
@@ -463,95 +371,6 @@ is
 
       OK := True;
    end Parse_OTP_Verify;
-
-   procedure Decode_Create_Item_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out Create_Item_DTO;
-      Status : out JSON_Binder.Types.Bind_Status);
-
-   procedure Decode_Create_Item_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out Create_Item_DTO;
-      Status : out JSON_Binder.Types.Bind_Status)
-   is
-      use JSON_Binder.Types;
-      use JSON_Binder.Decoder;
-
-      Tracker  : Object_Tracker;
-      Required : constant Field_Flags :=
-        [1 => True, 2 => True, others => False];
-      Has_More : Boolean;
-      Key_Span : JSON_Parser.Types.Byte_Span;
-   begin
-      Value := Default_Create_Item;
-      Init_Tracker (Tracker, Field_Count => 4, Required => Required);
-
-      Begin_Object (Input, State, Status);
-      if not Is_OK (Status) then
-         return;
-      end if;
-
-      loop
-         pragma Loop_Invariant (Decoder_Valid (State, Input));
-         pragma Loop_Invariant (not State.Failed);
-         pragma Loop_Invariant (Tracker.Field_Count = 4);
-         pragma Loop_Invariant (Tracker.Required = Required);
-
-         Next_Object_Field (Input, State, Has_More, Key_Span, Status);
-         if not Is_OK (Status) then
-            return;
-         end if;
-         exit when not Has_More;
-
-         if Key_Equals (Input, Key_Span, "title") then
-            Mark_Field_Seen (Tracker, 1, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Title_Strings.Decode (Input, State, Value.Title, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "body") then
-            Mark_Field_Seen (Tracker, 2, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Body_Strings.Decode (Input, State, Value.Body_Text, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "priority") then
-            Mark_Field_Seen (Tracker, 3, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Decode_Int64 (Input, State, Value.Priority, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "simulate_upstream_error") then
-            Mark_Field_Seen (Tracker, 4, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Decode_Bool
-              (Input, State, Value.Simulate_Upstream_Error, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         else
-            Handle_Unknown_Field (Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         end if;
-      end loop;
-
-      Validate_Required_Fields (Tracker, Input, State, Status);
-   end Decode_Create_Item_DTO;
 
    procedure Parse_Create_Item
      (Head            : Request_Head;
@@ -605,7 +424,7 @@ is
          Copy_HTTP2_To_JSON (Request_Body, JSON_Buf, Request_Body'Length);
          JSON_Binder.Decoder.Initialize
            (Dec_St, JSON_Buf (1 .. Request_Body'Length));
-         Decode_Create_Item_DTO
+         Vault_DTO.Decode_Create_Item_DTO
            (JSON_Buf (1 .. Request_Body'Length), Dec_St, DTO, Bind_S);
          if not JSON_Binder.Types.Is_OK (Bind_S) then
             HTTP_Status := Map_Bind_Error_To_HTTP (Bind_S.Error);
@@ -645,113 +464,6 @@ is
       OK := True;
    end Parse_Create_Item;
 
-   procedure Decode_Enrich_Result_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out Enrich_Result_DTO;
-      Status : out JSON_Binder.Types.Bind_Status);
-
-   procedure Decode_Enrich_Result_DTO
-     (Input  : JSON_Parser.Types.Octet_Array;
-      State  : in out JSON_Binder.Decoder.Decoder_State;
-      Value  : out Enrich_Result_DTO;
-      Status : out JSON_Binder.Types.Bind_Status)
-   is
-      use JSON_Binder.Types;
-      use JSON_Binder.Decoder;
-
-      Tracker  : Object_Tracker;
-      Required : constant Field_Flags :=
-        [1 => True, 2 => True, 3 => True, 4 => True, 5 => True, 6 => True,
-         others => False];
-      Has_More : Boolean;
-      Key_Span : JSON_Parser.Types.Byte_Span;
-   begin
-      Value := Default_Enrich_Result;
-      Init_Tracker (Tracker, Field_Count => 6, Required => Required);
-
-      Begin_Object (Input, State, Status);
-      if not Is_OK (Status) then
-         return;
-      end if;
-
-      loop
-         pragma Loop_Invariant (Decoder_Valid (State, Input));
-         pragma Loop_Invariant (not State.Failed);
-         pragma Loop_Invariant (Tracker.Field_Count = 6);
-         pragma Loop_Invariant (Tracker.Required = Required);
-
-         Next_Object_Field (Input, State, Has_More, Key_Span, Status);
-         if not Is_OK (Status) then
-            return;
-         end if;
-         exit when not Has_More;
-
-         if Key_Equals (Input, Key_Span, "served_by") then
-            Mark_Field_Seen (Tracker, 1, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Tag_Strings.Decode (Input, State, Value.Served_By, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "subject") then
-            Mark_Field_Seen (Tracker, 2, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Email_Strings.Decode (Input, State, Value.Subject, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "title") then
-            Mark_Field_Seen (Tracker, 3, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Title_Strings.Decode (Input, State, Value.Title, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "enrichment_tag") then
-            Mark_Field_Seen (Tracker, 4, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Tag_Strings.Decode (Input, State, Value.Enrichment_Tag, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "risk_score") then
-            Mark_Field_Seen (Tracker, 5, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Decode_Int64 (Input, State, Value.Risk_Score, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         elsif Key_Equals (Input, Key_Span, "word_count") then
-            Mark_Field_Seen (Tracker, 6, Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-            Decode_Int64 (Input, State, Value.Word_Count, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         else
-            Handle_Unknown_Field (Input, State, Key_Span, Status);
-            if not Is_OK (Status) then
-               return;
-            end if;
-         end if;
-      end loop;
-
-      Validate_Required_Fields (Tracker, Input, State, Status);
-   end Decode_Enrich_Result_DTO;
-
    procedure Parse_Enrich_Result
      (Body_Bytes : HTTP2.Types.Octet_Array;
       Result     : out Enrich_Result_DTO;
@@ -769,7 +481,7 @@ is
       Copy_HTTP2_To_JSON (Body_Bytes, JSON_Buf, Body_Bytes'Length);
       JSON_Binder.Decoder.Initialize
         (Dec_St, JSON_Buf (1 .. Body_Bytes'Length));
-      Decode_Enrich_Result_DTO
+      Vault_DTO.Decode_Enrich_Result_DTO
         (JSON_Buf (1 .. Body_Bytes'Length), Dec_St, Result, Bind_S);
       if not JSON_Binder.Types.Is_OK (Bind_S) then
          return;
@@ -987,7 +699,8 @@ is
                   and then Body_Buf'Length >=
                              HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
           Post => Body_Len <= Body_Buf'Length
-                  and then Headers.Count = 4;
+                  and then Headers.Count = 4
+                  and then Headers.Arena_Len <= 128;
 
    procedure Finalize_JSON_Response
      (JSON_Buf    : JSON_Parser.Types.Octet_Array;
@@ -1324,6 +1037,231 @@ is
         (JSON_Buf, W.Written, Status_201_Created, Head_Only,
          Headers, Body_Buf, Body_Len, HTTP_Status);
    end Write_Item_Created_Response;
+
+   procedure Parse_Batch_Items
+     (Head            : Request_Head;
+      Request_Body    : HTTP2.Types.Octet_Array;
+      Body_Overflowed : Boolean;
+      DTO             : out Batch_Items_DTO;
+      OK              : out Boolean;
+      Err_Headers     : out HTTP2.HPACK.Field_List;
+      Err_Body        : out HTTP2.Types.Octet_Array;
+      Err_Body_Len    : out Natural;
+      HTTP_Status     : out HTTP_Status_Code)
+   is
+      Outcome   : JSON_Precheck_Outcome;
+      Bind_S    : JSON_Binder.Types.Bind_Status;
+      Head_Only : constant Boolean := (Head.Method = Method_HEAD);
+   begin
+      DTO          := Default_Batch_Items;
+      OK           := False;
+      Err_Headers  := HTTP2.HPACK.Empty_Field_List;
+      Err_Body     := [others => 0];
+      Err_Body_Len := 0;
+
+      Check_JSON_Request_Preconditions
+        (Head               => Head,
+         Body_Len           => Request_Body'Length,
+         Body_Overflowed    => Body_Overflowed,
+         Max_Body_Bytes     => Max_Demo_Body_Bytes,
+         Check_Content_Type => True,
+         Outcome            => Outcome,
+         HTTP_Status        => HTTP_Status,
+         Bind_Err           => Bind_S);
+      if Outcome /= Precheck_OK then
+         Build_JSON_Error_Response
+           (HTTP_Status, Bind_S, Head_Only,
+            Err_Headers, Err_Body, Err_Body_Len);
+         return;
+      end if;
+
+      declare
+         JSON_Buf : JSON_Parser.Types.Octet_Array (1 .. Max_Demo_Body_Bytes);
+         Dec_St   : JSON_Binder.Decoder.Decoder_State;
+      begin
+         if Request_Body'Length > Max_Demo_Body_Bytes then
+            HTTP_Status := Status_413_Payload_Too_Large;
+            HTTP2_Webserver.App.Build_Service_Error_Response
+              (HTTP_Status, "payload_too_large",
+               Head_Only, Err_Headers, Err_Body, Err_Body_Len);
+            return;
+         end if;
+
+         Copy_HTTP2_To_JSON (Request_Body, JSON_Buf, Request_Body'Length);
+         JSON_Binder.Decoder.Initialize
+           (Dec_St, JSON_Buf (1 .. Request_Body'Length));
+         Vault_DTO.Decode_Batch_Items_DTO
+           (JSON_Buf (1 .. Request_Body'Length), Dec_St, DTO, Bind_S);
+         if not JSON_Binder.Types.Is_OK (Bind_S) then
+            HTTP_Status := Map_Bind_Error_To_HTTP (Bind_S.Error);
+            Build_JSON_Error_Response
+              (HTTP_Status, Bind_S, Head_Only,
+               Err_Headers, Err_Body, Err_Body_Len);
+            return;
+         end if;
+
+         JSON_Binder.Decoder.Finish_Document
+           (JSON_Buf (1 .. Request_Body'Length), Dec_St, Bind_S);
+         if not JSON_Binder.Types.Is_OK (Bind_S) or else Dec_St.Failed then
+            HTTP_Status := Map_Bind_Error_To_HTTP (Bind_S.Error);
+            Build_JSON_Error_Response
+              (HTTP_Status, Bind_S, Head_Only,
+               Err_Headers, Err_Body, Err_Body_Len);
+            return;
+         end if;
+      end;
+
+      if DTO.First_Title.Length = 0 or else DTO.Second_Title.Length = 0 then
+         HTTP_Status := Status_400_Bad_Request;
+         HTTP2_Webserver.App.Build_Service_Error_Response
+           (HTTP_Status, "title_required",
+            Head_Only, Err_Headers, Err_Body, Err_Body_Len);
+         return;
+      end if;
+
+      OK := True;
+   end Parse_Batch_Items;
+
+   procedure Write_Item_Found_Response
+     (Row         : Vault_Schema.Vault_Item_Row;
+      Head_Only   : Boolean;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code)
+   is
+      use JSON_Binder.Types;
+      use JSON_Binder.Writer;
+
+      JSON_Buf : JSON_Parser.Types.Octet_Array (1 .. 1_024) := [others => 0];
+      W        : Writer_State;
+      B_Stat   : Bind_Status;
+   begin
+      Initialize (W, JSON_Buf);
+      Begin_Object (W, JSON_Buf, B_Stat);
+      if Is_OK (B_Stat) then
+         Write_Int64_Field (W, JSON_Buf, "id", Row.ID, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Email_Strings.Encode_Field (W, JSON_Buf, "owner", Row.Owner, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Title_Strings.Encode_Field (W, JSON_Buf, "title", Row.Title, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Tag_Strings.Encode_Field
+           (W, JSON_Buf, "enrichment_tag", Row.Enrichment_Tag, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_Int64_Field
+           (W, JSON_Buf, "risk_score",
+            Interfaces.Integer_64 (Row.Risk_Score), B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         End_Object (W, JSON_Buf, B_Stat);
+      end if;
+      if not Is_OK (B_Stat) then
+         HTTP_Status := Status_500_Internal_Server_Error;
+         HTTP2_Webserver.App.Build_Service_Error_Response
+           (HTTP_Status, "encode_failed",
+            Head_Only, Headers, Body_Buf, Body_Len);
+         return;
+      end if;
+      Finalize_JSON_Response
+        (JSON_Buf, W.Written, Status_200_OK, Head_Only,
+         Headers, Body_Buf, Body_Len, HTTP_Status);
+   end Write_Item_Found_Response;
+
+   procedure Write_Items_Query_Response
+     (Min_Risk       : Interfaces.Integer_32;
+      Limit_Val      : Interfaces.Integer_64;
+      Matching_Count : Interfaces.Integer_64;
+      Head_Only      : Boolean;
+      Headers        : out HTTP2.HPACK.Field_List;
+      Body_Buf       : out HTTP2.Types.Octet_Array;
+      Body_Len       : out Natural;
+      HTTP_Status    : out HTTP_Status_Code)
+   is
+      use JSON_Binder.Types;
+      use JSON_Binder.Writer;
+
+      JSON_Buf : JSON_Parser.Types.Octet_Array (1 .. 512) := [others => 0];
+      W        : Writer_State;
+      B_Stat   : Bind_Status;
+   begin
+      Initialize (W, JSON_Buf);
+      Begin_Object (W, JSON_Buf, B_Stat);
+      if Is_OK (B_Stat) then
+         Write_Int64_Field
+           (W, JSON_Buf, "min_risk",
+            Interfaces.Integer_64 (Min_Risk), B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_Int64_Field (W, JSON_Buf, "limit", Limit_Val, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_Int64_Field
+           (W, JSON_Buf, "matching_count", Matching_Count, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         End_Object (W, JSON_Buf, B_Stat);
+      end if;
+      if not Is_OK (B_Stat) then
+         HTTP_Status := Status_500_Internal_Server_Error;
+         HTTP2_Webserver.App.Build_Service_Error_Response
+           (HTTP_Status, "encode_failed",
+            Head_Only, Headers, Body_Buf, Body_Len);
+         return;
+      end if;
+      Finalize_JSON_Response
+        (JSON_Buf, W.Written, Status_200_OK, Head_Only,
+         Headers, Body_Buf, Body_Len, HTTP_Status);
+   end Write_Items_Query_Response;
+
+   procedure Write_Batch_Items_Response
+     (Committed   : Boolean;
+      First_ID    : Interfaces.Integer_64;
+      Second_ID   : Interfaces.Integer_64;
+      Head_Only   : Boolean;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code)
+   is
+      use JSON_Binder.Types;
+      use JSON_Binder.Writer;
+
+      JSON_Buf : JSON_Parser.Types.Octet_Array (1 .. 512) := [others => 0];
+      W        : Writer_State;
+      B_Stat   : Bind_Status;
+      Code     : constant HTTP_Status_Code :=
+        (if Committed then Status_201_Created else Status_200_OK);
+   begin
+      Initialize (W, JSON_Buf);
+      Begin_Object (W, JSON_Buf, B_Stat);
+      if Is_OK (B_Stat) then
+         Write_Bool_Field (W, JSON_Buf, "committed", Committed, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_Int64_Field (W, JSON_Buf, "first_id", First_ID, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         Write_Int64_Field (W, JSON_Buf, "second_id", Second_ID, B_Stat);
+      end if;
+      if Is_OK (B_Stat) then
+         End_Object (W, JSON_Buf, B_Stat);
+      end if;
+      if not Is_OK (B_Stat) then
+         HTTP_Status := Status_500_Internal_Server_Error;
+         HTTP2_Webserver.App.Build_Service_Error_Response
+           (HTTP_Status, "encode_failed",
+            Head_Only, Headers, Body_Buf, Body_Len);
+         return;
+      end if;
+      Finalize_JSON_Response
+        (JSON_Buf, W.Written, Code, Head_Only,
+         Headers, Body_Buf, Body_Len, HTTP_Status);
+   end Write_Batch_Items_Response;
 
    procedure Write_Admin_Audit_Response
      (Subject     : App_Auth.Types.Bounded_Subject;

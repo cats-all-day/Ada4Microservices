@@ -176,19 +176,14 @@ is
       end if;
 
       --  RFC 9113 Section 8.3.1: mandatory pseudo-headers first.
-      H2_Fields.Count := 4;
-      H2_Fields.Items (1) :=
-        HTTP2.HPACK.Make_Field_From_String
-          (":method", Method_String (Req.Method));
-      H2_Fields.Items (2) :=
-        HTTP2.HPACK.Make_Field_From_String
-          (":scheme", Scheme_String (Req.Scheme));
-      H2_Fields.Items (3) :=
-        HTTP2.HPACK.Make_Field_From_String
-          (":authority", Auth_Str (1 .. Auth_Len));
-      H2_Fields.Items (4) :=
-        HTTP2.HPACK.Make_Field_From_String
-          (":path", Req.Target.Data (1 .. Req.Target.Length));
+      HTTP2.HPACK.Append_Field_String
+        (H2_Fields, ":method", Method_String (Req.Method));
+      HTTP2.HPACK.Append_Field_String
+        (H2_Fields, ":scheme", Scheme_String (Req.Scheme));
+      HTTP2.HPACK.Append_Field_String
+        (H2_Fields, ":authority", Auth_Str (1 .. Auth_Len));
+      HTTP2.HPACK.Append_Field_String
+        (H2_Fields, ":path", Req.Target.Data (1 .. Req.Target.Length));
 
       --  Copy user headers lowercased, skipping Host and rejecting
       --  connection-specific HTTP/1.1 headers per RFC 9113 Section 8.2.2.
@@ -196,8 +191,10 @@ is
          pragma Loop_Invariant
            (H2_Fields.Count <= HTTP2.HPACK.Max_Header_Fields);
          declare
-            Src : constant HTTP2.HPACK.Field_Line := Req.Headers.Items (I);
-            Dst : HTTP2.HPACK.Field_Line := HTTP2.HPACK.Empty_Field;
+            Src    : constant HTTP2.HPACK.Field_Line :=
+              HTTP2.HPACK.Get_Field_Line (Req.Headers, I);
+            Dst    : HTTP2.HPACK.Field_Line := HTTP2.HPACK.Empty_Field;
+            Add_OK : Boolean;
          begin
             if Src.Name_Len = 0 then
                Fail_Exchange (Exch, Status_Invalid_Header);
@@ -233,8 +230,12 @@ is
                   return;
                end if;
 
-               H2_Fields.Count := H2_Fields.Count + 1;
-               H2_Fields.Items (H2_Fields.Count) := Dst;
+               HTTP2.HPACK.Try_Append_Field_Line (H2_Fields, Dst, Add_OK);
+               if not Add_OK then
+                  Fail_Exchange (Exch, Status_Header_Too_Large);
+                  Status := Status_Header_Too_Large;
+                  return;
+               end if;
             end if;
          end;
       end loop;
@@ -343,18 +344,20 @@ is
                              (Exch.Resp.Headers.Count <=
                                 HTTP2.HPACK.Max_Header_Fields);
                            declare
-                              F : constant HTTP2.HPACK.Field_Line :=
-                                Evt.Fields.Items (I);
+                              Name : constant Octet_Array :=
+                                HTTP2.HPACK.Field_Name (Evt.Fields, I);
+                              Val  : constant Octet_Array :=
+                                HTTP2.HPACK.Field_Value (Evt.Fields, I);
                            begin
-                              if F.Name_Len > 0
-                                and then F.Name (1) /= Character'Pos (':')
-                                and then Exch.Resp.Headers.Count <
-                                  HTTP2.HPACK.Max_Header_Fields
+                              if Name'Length > 0
+                                and then Name (Name'First) /=
+                                           Character'Pos (':')
+                                and then HTTP2.HPACK.Can_Append
+                                           (Exch.Resp.Headers,
+                                            Name'Length, Val'Length)
                               then
-                                 Exch.Resp.Headers.Count :=
-                                   Exch.Resp.Headers.Count + 1;
-                                 Exch.Resp.Headers.Items
-                                   (Exch.Resp.Headers.Count) := F;
+                                 HTTP2.HPACK.Append_Field
+                                   (Exch.Resp.Headers, Name, Val);
                               end if;
                            end;
                         end loop;

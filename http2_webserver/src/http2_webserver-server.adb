@@ -11,6 +11,7 @@ with HTTP2.Settings;
 with HTTP2.Streams;
 with HTTP2.Connection;
 with HTTP2_Router.Auth;
+with HTTP2_Router.Params;
 with HTTP2_Router.Pipeline;
 with HTTP2_Router.Health;
 with HTTP_Client.Types;
@@ -99,7 +100,8 @@ is
          Max_Body_Bytes  => HTTP2_Router.Types.Max_Request_Body_Size,
          Allowed_Methods => HTTP2_Router.Types.No_Methods,
          Auth_Policy     => HTTP2_Router.Auth.Default_Deny_Policy,
-         Pipeline        => HTTP2_Router.Pipeline.Default_Route_Pipeline),
+         Pipeline        => HTTP2_Router.Pipeline.Default_Route_Pipeline,
+         Params          => HTTP2_Router.Params.Empty_Path_Params),
       Body_Buf        => [others => 0],
       Body_Len        => 0,
       Body_Overflowed => False,
@@ -530,17 +532,29 @@ is
          HTTP2_Router.Types.Extract_Request_Head (Evt.Fields, Head);
          App.Extract_Request_Metadata (Evt.Fields, Meta);
          HTTP2_Router.Dispatch.Match_Request_Head (Srv.Table, Head, M);
-         C.Slots (Slot) := Empty_Slot;
          if C.Slot_Fields (Slot) = null then
             C.Slot_Fields (Slot) := new HTTP2.HPACK.Field_List;
          end if;
-         C.Slot_Fields (Slot).all  := Evt.Fields;
-         C.Slots (Slot).ID         := SID;
-         C.Slots (Slot).Head       := Head;
-         C.Slots (Slot).Meta       := Meta;
-         C.Slots (Slot).Started_At := Clock;
-         C.Slots (Slot).Match      := M;
-         C.Slots (Slot).Phase      :=
+         C.Slot_Fields (Slot).Count     := Evt.Fields.Count;
+         C.Slot_Fields (Slot).Arena_Len := Evt.Fields.Arena_Len;
+         for I in 1 .. Evt.Fields.Count loop
+            C.Slot_Fields (Slot).Spans (I) := Evt.Fields.Spans (I);
+         end loop;
+         for I in 1 .. Evt.Fields.Arena_Len loop
+            C.Slot_Fields (Slot).Arena (I) := Evt.Fields.Arena (I);
+         end loop;
+         C.Slots (Slot).ID              := SID;
+         C.Slots (Slot).Head            := Head;
+         C.Slots (Slot).Meta            := Meta;
+         C.Slots (Slot).Started_At      := Clock;
+         C.Slots (Slot).Match           := M;
+         C.Slots (Slot).Body_Len        := 0;
+         C.Slots (Slot).Body_Overflowed := False;
+         C.Slots (Slot).Resp_Len        := 0;
+         C.Slots (Slot).Resp_Sent       := 0;
+         C.Slots (Slot).Ctx             := Empty_Context;
+         C.Slots (Slot).Steps           := 0;
+         C.Slots (Slot).Phase           :=
            (if Evt.End_Stream then Slot_Pending_App else Slot_Receiving_Body);
       else
          if Evt.End_Stream
@@ -982,17 +996,17 @@ is
          return;
       end if;
       declare
-         F : HTTP2.HPACK.Field_Line renames
-           Active_Request_Fields.all.Items (Idx);
+         Val : constant HTTP2.Types.Octet_Array :=
+           HTTP2.HPACK.Field_Value (Active_Request_Fields.all, Idx);
       begin
-         if F.Value_Len > Value'Length then
+         if Val'Length > Value'Length then
             Found := False;
             return;
          end if;
-         for I in 1 .. F.Value_Len loop
-            Value (Value'First + I - 1) := Character'Val (F.Value (I));
+         for I in 0 .. Val'Length - 1 loop
+            Value (Value'First + I) := Character'Val (Val (Val'First + I));
          end loop;
-         Value_Len := F.Value_Len;
+         Value_Len := Val'Length;
       end;
    end Find_Current_Request_Header;
 
@@ -1130,6 +1144,7 @@ is
             Logger.Log_Event
               (Logger.Severity_ERROR, "workflow_step_limit",
                "Request exceeded Max_Steps_Per_Request");
+            PG_Driver.Abort_Tx_For_Stream (Srv.PG, Conn_Idx, SID);
             App.Build_Service_Error_Response
               (HTTP2_Router.Types.Status_500_Internal_Server_Error,
                "max_workflow_steps_exceeded", Head_Only,
@@ -1148,6 +1163,7 @@ is
 
          case Srv.Scratch_Next.Kind is
             when Action_Respond =>
+               PG_Driver.Abort_Tx_For_Stream (Srv.PG, Conn_Idx, SID);
                Send_Buffered
                  (C, SID, Srv.Scratch_Next.Resp_Headers, Srv.Scratch_Resp,
                   Srv.Scratch_Next.Resp_Body_Len);
@@ -1160,10 +1176,37 @@ is
                   Unsigned_64 (Srv.Scratch_Next.Resp_Body_Len));
                return;
 
-            when Action_Query_DB =>
-               PG_Driver.Submit_Query
-                 (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag, Head_Only,
-                  Srv.Scratch_PG, Srv.Scratch_Next.PG_Query_Len, Accepted);
+            when Action_Query_DB
+               | Action_Tx_Begin
+               | Action_Tx_Query
+               | Action_Tx_Commit
+               | Action_Tx_Rollback =>
+               case Srv.Scratch_Next.Kind is
+                  when Action_Query_DB =>
+                     PG_Driver.Submit_Query
+                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                        Head_Only, Srv.Scratch_PG,
+                        Srv.Scratch_Next.PG_Query_Len, Accepted);
+                  when Action_Tx_Begin =>
+                     PG_Driver.Submit_Tx_Begin
+                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                        Head_Only, Accepted);
+                  when Action_Tx_Query =>
+                     PG_Driver.Submit_Tx_Query
+                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                        Head_Only, Srv.Scratch_PG,
+                        Srv.Scratch_Next.PG_Query_Len, Accepted);
+                  when Action_Tx_Commit =>
+                     PG_Driver.Submit_Tx_Commit
+                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                        Head_Only, Accepted);
+                  when Action_Tx_Rollback =>
+                     PG_Driver.Submit_Tx_Rollback
+                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                        Head_Only, Accepted);
+                  when others =>
+                     Accepted := False;
+               end case;
                if Accepted then
                   C.Pending_DB := C.Pending_DB + 1;
                   return;
@@ -1172,11 +1215,13 @@ is
                      Q_Tag    : constant Interfaces.Unsigned_32 :=
                        Srv.Scratch_Next.Query_Tag;
                      Fail_Out : DB_Outcome :=
-                       (Succeeded   => False,
-                        HTTP_Status =>
+                       (Succeeded      => False,
+                        In_Transaction => False,
+                        Tx_Failed      => False,
+                        HTTP_Status    =>
                           HTTP2_Router.Types.Status_503_Service_Unavailable,
-                        Error_Code  => [others => ' '],
-                        Error_Len   => 14);
+                        Error_Code     => [others => ' '],
+                        Error_Len      => 14);
                   begin
                      Fail_Out.Error_Code (1 .. 14) := "db_unavailable";
                      Srv.Handlers.On_DB_Reply
@@ -1438,18 +1483,21 @@ is
    end Drain_Pending_Requests;
 
    procedure Deliver_DB_Replies (Srv : Server_Access) is
+      use type PG_Driver.Completed_Reply_Access;
       Found      : Boolean;
-      Reply      : PG_Driver.Completed_Reply;
+      Reply      : PG_Driver.Completed_Reply_Access;
+      H_Conn     : Positive;
       C          : HTTP_Conn_Access;
       Slot_Found : Boolean;
       Slot_Idx   : Session_Slot_Index;
       Outcome    : DB_Outcome;
    begin
       loop
-         PG_Driver.Take_Completed_Reply (Srv.PG, Found, Reply);
-         exit when not Found;
+         PG_Driver.Peek_Completed_Reply (Srv.PG, Found, Reply);
+         exit when not Found or else Reply = null;
 
-         C := Srv.Conns (Reply.HTTP_Conn);
+         H_Conn := Reply.HTTP_Conn;
+         C      := Srv.Conns (H_Conn);
          if C /= null and then C.Active then
             if C.Pending_DB > 0 then
                C.Pending_DB := C.Pending_DB - 1;
@@ -1459,10 +1507,12 @@ is
             Find_Slot (C.Slots, Reply.Stream_ID, Slot_Found, Slot_Idx);
             if Slot_Found then
                Outcome :=
-                 (Succeeded   => not Reply.Service_Error,
-                  HTTP_Status => Reply.HTTP_Status,
-                  Error_Code  => Reply.Error_Code,
-                  Error_Len   => Reply.Error_Len);
+                 (Succeeded      => not Reply.Service_Error,
+                  In_Transaction => Reply.In_Transaction,
+                  Tx_Failed      => Reply.Tx_Failed,
+                  HTTP_Status    => Reply.HTTP_Status,
+                  Error_Code     => Reply.Error_Code,
+                  Error_Len      => Reply.Error_Len);
                Srv.Handlers.On_DB_Reply
                  (Query_Tag => Reply.Query_Tag,
                   Outcome   => Outcome,
@@ -1473,8 +1523,13 @@ is
                   Resp_Body => Srv.Scratch_Resp,
                   PG_Query  => Srv.Scratch_PG,
                   Out_Body  => Srv.Scratch_Out);
-               Execute_Next_Action (Srv, Reply.HTTP_Conn, Slot_Idx);
+               PG_Driver.Consume_Completed_Reply (Srv.PG);
+               Execute_Next_Action (Srv, H_Conn, Slot_Idx);
+            else
+               PG_Driver.Consume_Completed_Reply (Srv.PG);
             end if;
+         else
+            PG_Driver.Consume_Completed_Reply (Srv.PG);
          end if;
       end loop;
    end Deliver_DB_Replies;
@@ -1482,17 +1537,20 @@ is
    procedure Deliver_HTTP_Replies (Srv : Server_Access);
 
    procedure Deliver_HTTP_Replies (Srv : Server_Access) is
+      use type HTTP_Client_Driver.Completed_HTTP_Reply_Access;
       Found      : Boolean;
-      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply;
+      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Access;
+      H_Conn     : Positive;
       C          : HTTP_Conn_Access;
       Slot_Found : Boolean;
       Slot_Idx   : Session_Slot_Index;
    begin
       loop
-         HTTP_Client_Driver.Take_Completed_Reply (Srv.Out_HTTP, Found, Reply);
-         exit when not Found;
+         HTTP_Client_Driver.Peek_Completed_Reply (Srv.Out_HTTP, Found, Reply);
+         exit when not Found or else Reply = null;
 
-         C := Srv.Conns (Reply.HTTP_Conn);
+         H_Conn := Reply.HTTP_Conn;
+         C      := Srv.Conns (H_Conn);
          if C /= null and then C.Active then
             if C.Pending_HTTP > 0 then
                C.Pending_HTTP := C.Pending_HTTP - 1;
@@ -1511,8 +1569,13 @@ is
                   Resp_Body     => Srv.Scratch_Resp,
                   PG_Query      => Srv.Scratch_PG,
                   Out_Body      => Srv.Scratch_Out);
-               Execute_Next_Action (Srv, Reply.HTTP_Conn, Slot_Idx);
+               HTTP_Client_Driver.Consume_Completed_Reply (Srv.Out_HTTP);
+               Execute_Next_Action (Srv, H_Conn, Slot_Idx);
+            else
+               HTTP_Client_Driver.Consume_Completed_Reply (Srv.Out_HTTP);
             end if;
+         else
+            HTTP_Client_Driver.Consume_Completed_Reply (Srv.Out_HTTP);
          end if;
       end loop;
    end Deliver_HTTP_Replies;

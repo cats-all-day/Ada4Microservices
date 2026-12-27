@@ -392,9 +392,7 @@ procedure Test_HTTP2_Webserver is
             if Evt.Kind = Event_Headers_Received and then Evt.Fields.Count > 0
             then
                if HTTP2.Fields.Octets_Equal_String
-                 (Evt.Fields.Items (1).Value
-                    (1 .. Evt.Fields.Items (1).Value_Len),
-                  Expect_Status)
+                 (HTTP2.HPACK.Field_Value (Evt.Fields, 1), Expect_Status)
                then
                   Flag := True;
                end if;
@@ -583,15 +581,12 @@ procedure Test_HTTP2_Webserver is
       Build_Rate_Limit_Response (7, False, Hdrs, Resp_Buf, Resp_Len);
       Check (Hdrs.Count = 5, "429 header count");
       Check (HTTP2.Fields.Octets_Equal_String
-               (Hdrs.Items (1).Value (1 .. Hdrs.Items (1).Value_Len), "429"),
+               (HTTP2.HPACK.Field_Value (Hdrs, 1), "429"),
              "429 status header");
       Check (HTTP2.Fields.Octets_Equal_String
-               (Hdrs.Items (5).Name (1 .. Hdrs.Items (5).Name_Len),
-                "retry-after")
+               (HTTP2.HPACK.Field_Name (Hdrs, 5), "retry-after")
                and then HTTP2.Fields.Octets_Equal_String
-                          (Hdrs.Items (5).Value
-                             (1 .. Hdrs.Items (5).Value_Len),
-                           "7"),
+                          (HTTP2.HPACK.Field_Value (Hdrs, 5), "7"),
              "429 retry-after header");
       Check (Body_Contains (Resp_Buf, Resp_Len, """error"":""rate_limited""")
                and then Body_Contains

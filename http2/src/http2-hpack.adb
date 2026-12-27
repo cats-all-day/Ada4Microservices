@@ -28,6 +28,135 @@ is
       return True;
    end Same_Octets;
 
+   function Get_Field_Line
+     (Fields : Field_List;
+      Index  : Field_Index) return Field_Line
+   is
+      Res : Field_Line := Empty_Field;
+   begin
+      if Index > Fields.Count
+        or else not Span_Valid (Fields.Spans (Index), Fields.Arena_Len)
+      then
+         return Res;
+      end if;
+
+      declare
+         S : Field_Span renames Fields.Spans (Index);
+      begin
+         Res.Name_Len  := S.Name_Len;
+         Res.Value_Len := S.Value_Len;
+         for I in 1 .. S.Name_Len loop
+            Res.Name (I) := Fields.Arena (S.Name_Offset + I);
+         end loop;
+         for I in 1 .. S.Value_Len loop
+            Res.Value (I) := Fields.Arena (S.Value_Offset + I);
+         end loop;
+      end;
+      return Res;
+   end Get_Field_Line;
+
+   procedure Append_Field
+     (Fields : in out Field_List;
+      Name   : Octet_Array;
+      Value  : Octet_Array)
+   is
+      N_Off : constant Arena_Length_Type := Fields.Arena_Len;
+      V_Off : constant Arena_Length_Type := N_Off + Name'Length;
+   begin
+      for I in 0 .. Name'Length - 1 loop
+         Fields.Arena (N_Off + 1 + I) := Name (Name'First + I);
+      end loop;
+      for I in 0 .. Value'Length - 1 loop
+         Fields.Arena (V_Off + 1 + I) := Value (Value'First + I);
+      end loop;
+      Fields.Arena_Len := V_Off + Value'Length;
+      Fields.Count     := Fields.Count + 1;
+      Fields.Spans (Fields.Count) :=
+        (Name_Offset  => N_Off,
+         Name_Len     => Name'Length,
+         Value_Offset => V_Off,
+         Value_Len    => Value'Length);
+   end Append_Field;
+
+   procedure Try_Append_Field
+     (Fields : in out Field_List;
+      Name   : Octet_Array;
+      Value  : Octet_Array;
+      OK     : out Boolean)
+   is
+   begin
+      if not Can_Append (Fields, Name'Length, Value'Length) then
+         OK := False;
+         return;
+      end if;
+      Append_Field (Fields, Name, Value);
+      OK := True;
+   end Try_Append_Field;
+
+   procedure Append_Field_String
+     (Fields : in out Field_List;
+      Name   : String;
+      Value  : String)
+   is
+      N_Off : constant Arena_Length_Type := Fields.Arena_Len;
+      V_Off : constant Arena_Length_Type := N_Off + Name'Length;
+   begin
+      for I in 0 .. Name'Length - 1 loop
+         Fields.Arena (N_Off + 1 + I) :=
+           Octet (Character'Pos (Name (Name'First + I)));
+      end loop;
+      for I in 0 .. Value'Length - 1 loop
+         Fields.Arena (V_Off + 1 + I) :=
+           Octet (Character'Pos (Value (Value'First + I)));
+      end loop;
+      Fields.Arena_Len := V_Off + Value'Length;
+      Fields.Count     := Fields.Count + 1;
+      Fields.Spans (Fields.Count) :=
+        (Name_Offset  => N_Off,
+         Name_Len     => Name'Length,
+         Value_Offset => V_Off,
+         Value_Len    => Value'Length);
+   end Append_Field_String;
+
+   procedure Try_Append_Field_String
+     (Fields : in out Field_List;
+      Name   : String;
+      Value  : String;
+      OK     : out Boolean)
+   is
+   begin
+      if not Can_Append (Fields, Name'Length, Value'Length) then
+         OK := False;
+         return;
+      end if;
+      Append_Field_String (Fields, Name, Value);
+      OK := True;
+   end Try_Append_Field_String;
+
+   procedure Append_Field_Line
+     (Fields : in out Field_List;
+      Item   : Field_Line)
+   is
+   begin
+      Append_Field
+        (Fields,
+         Item.Name (1 .. Item.Name_Len),
+         Item.Value (1 .. Item.Value_Len));
+   end Append_Field_Line;
+
+   procedure Try_Append_Field_Line
+     (Fields : in out Field_List;
+      Item   : Field_Line;
+      OK     : out Boolean)
+   is
+   begin
+      Try_Append_Field
+        (Fields,
+         Item.Name (1 .. Item.Name_Len),
+         Item.Value (1 .. Item.Value_Len),
+         OK);
+   end Try_Append_Field_Line;
+
    function Make_Field_Line
      (Name  : Octet_Array;
       Value : Octet_Array) return Field_Line
@@ -298,6 +427,33 @@ is
       end case;
    end Get_Static_Entry;
 
+   function Span_Entry_Size (S : Dynamic_Span) return UInt32 is
+     (UInt32 (S.Name_Len) + UInt32 (S.Value_Len) + Entry_Overhead);
+
+   function Read_Dynamic_Entry
+     (Ctx  : HPACK_Context;
+      Slot : Dynamic_Slot_Index) return Field_Line;
+
+   function Read_Dynamic_Entry
+     (Ctx  : HPACK_Context;
+      Slot : Dynamic_Slot_Index) return Field_Line
+   is
+      S   : Dynamic_Span renames Ctx.Entries (Slot);
+      Res : Field_Line := Empty_Field;
+   begin
+      Res.Name_Len  := S.Name_Len;
+      Res.Value_Len := S.Value_Len;
+      for I in 0 .. S.Name_Len - 1 loop
+         Res.Name (1 + I) :=
+           Ctx.Arena ((S.Name_Offset + I) mod Max_Dynamic_Arena_Bytes);
+      end loop;
+      for I in 0 .. S.Value_Len - 1 loop
+         Res.Value (1 + I) :=
+           Ctx.Arena ((S.Value_Offset + I) mod Max_Dynamic_Arena_Bytes);
+      end loop;
+      return Res;
+   end Read_Dynamic_Entry;
+
    function Dynamic_Slot
      (Ctx : HPACK_Context;
       K   : Dynamic_Slot_Index) return Dynamic_Slot_Index
@@ -321,13 +477,19 @@ is
    procedure Evict_Oldest (Ctx : in out HPACK_Context) is
       Oldest_Idx : constant Dynamic_Slot_Index :=
         Dynamic_Slot (Ctx, Ctx.Count);
-      Sz         : constant UInt32 :=
-        Entry_Size (Ctx.Entries (Oldest_Idx));
+      S          : Dynamic_Span renames Ctx.Entries (Oldest_Idx);
+      Raw_Sz     : constant Natural := S.Name_Len + S.Value_Len;
+      Sz         : constant UInt32 := Span_Entry_Size (S);
    begin
       if Sz <= Ctx.Current_Size then
          Ctx.Current_Size := Ctx.Current_Size - Sz;
       else
          Ctx.Current_Size := 0;
+      end if;
+      if Raw_Sz <= Ctx.Arena_Used then
+         Ctx.Arena_Used := Ctx.Arena_Used - Raw_Sz;
+      else
+         Ctx.Arena_Used := 0;
       end if;
       Ctx.Count := Ctx.Count - 1;
    end Evict_Oldest;
@@ -347,6 +509,7 @@ is
       end loop;
       if Ctx.Current_Size > Ctx.Max_Size then
          Ctx.Current_Size := 0;
+         Ctx.Arena_Used   := 0;
          Ctx.Count        := 0;
       end if;
    end Resize_Dynamic_Table;
@@ -355,20 +518,26 @@ is
      (Ctx  : in out HPACK_Context;
       Item : Field_Line)
    is
+      Raw_Sz   : constant Natural := Item.Name_Len + Item.Value_Len;
       Sz       : constant UInt32 := Entry_Size (Item);
       Max_Sz   : constant UInt32 := Ctx.Max_Size;
       Prot_Max : constant UInt32 := Ctx.Protocol_Max_Size;
+      N_Off    : Dynamic_Arena_Offset;
+      V_Off    : Dynamic_Arena_Offset;
    begin
-      --  RFC 7541 Section 4.4: If entry exceeds Max_Size, empty the table.
-      if Sz > Ctx.Max_Size then
+      --  RFC 7541 Section 4.4: If entry exceeds Max_Size or arena capacity,
+      --  empty the table.
+      if Sz > Ctx.Max_Size or else Raw_Sz > Max_Dynamic_Arena_Bytes then
          Ctx.Count        := 0;
          Ctx.Current_Size := 0;
+         Ctx.Arena_Used   := 0;
          return;
       end if;
 
       while Ctx.Count > 0
         and then (Ctx.Current_Size > Ctx.Max_Size - Sz
-                  or else Ctx.Count = Max_Dynamic_Entries)
+                  or else Ctx.Count = Max_Dynamic_Entries
+                  or else Ctx.Arena_Used > Max_Dynamic_Arena_Bytes - Raw_Sz)
       loop
          pragma Loop_Invariant (Ctx.Max_Size = Max_Sz);
          pragma Loop_Invariant (Ctx.Protocol_Max_Size = Prot_Max);
@@ -378,14 +547,34 @@ is
 
       if Ctx.Current_Size > Ctx.Max_Size - Sz
         or else Ctx.Count = Max_Dynamic_Entries
+        or else Ctx.Arena_Used > Max_Dynamic_Arena_Bytes - Raw_Sz
       then
          Ctx.Count        := 0;
          Ctx.Current_Size := 0;
+         Ctx.Arena_Used   := 0;
          return;
       end if;
 
-      Ctx.Head_0 := (Ctx.Head_0 + 1) mod Max_Dynamic_Entries;
-      Ctx.Entries (Ctx.Head_0 + 1) := Item;
+      N_Off := Ctx.Arena_Head;
+      for I in 0 .. Item.Name_Len - 1 loop
+         Ctx.Arena ((N_Off + I) mod Max_Dynamic_Arena_Bytes) :=
+           Item.Name (1 + I);
+      end loop;
+
+      V_Off := (N_Off + Item.Name_Len) mod Max_Dynamic_Arena_Bytes;
+      for I in 0 .. Item.Value_Len - 1 loop
+         Ctx.Arena ((V_Off + I) mod Max_Dynamic_Arena_Bytes) :=
+           Item.Value (1 + I);
+      end loop;
+
+      Ctx.Arena_Head := (V_Off + Item.Value_Len) mod Max_Dynamic_Arena_Bytes;
+      Ctx.Arena_Used := Ctx.Arena_Used + Raw_Sz;
+      Ctx.Head_0     := (Ctx.Head_0 + 1) mod Max_Dynamic_Entries;
+      Ctx.Entries (Ctx.Head_0 + 1) :=
+        (Name_Offset  => N_Off,
+         Name_Len     => Item.Name_Len,
+         Value_Offset => V_Off,
+         Value_Len    => Item.Value_Len);
       Ctx.Count        := Ctx.Count + 1;
       Ctx.Current_Size := Ctx.Current_Size + Sz;
    end Insert_Dynamic;
@@ -418,7 +607,7 @@ is
       end if;
 
       Slot   := Dynamic_Slot (Ctx, Dynamic_Slot_Index (Dyn_Idx));
-      Item   := Ctx.Entries (Slot);
+      Item   := Read_Dynamic_Entry (Ctx, Slot);
       Status := Status_OK;
    end Lookup_Indexed;
 
@@ -545,11 +734,13 @@ is
       Val_Len           : Natural;
       Prefix_Len        : Prefix_Bits;
       Do_Index          : Boolean;
+      Appended          : Boolean;
    begin
       Fields := Empty_Field_List;
 
       while Pos < Input'Length loop
          pragma Loop_Invariant (Context_Valid (Ctx));
+         pragma Loop_Invariant (Field_List_Valid (Fields));
          pragma Loop_Invariant (Pos < Input'Length);
          pragma Loop_Variant (Decreases => Input'Length - Pos);
 
@@ -652,12 +843,11 @@ is
                end if;
             end if;
 
-            if Fields.Count = Max_Header_Fields then
+            Try_Append_Field_Line (Fields, Item, Appended);
+            if not Appended then
                Status := Make_Connection_Error (Err_Compression_Error);
                return;
             end if;
-            Fields.Count := Fields.Count + 1;
-            Fields.Items (Fields.Count) := Item;
          end if;
       end loop;
 
@@ -703,7 +893,7 @@ is
       end loop;
 
       for K in 1 .. Ctx.Count loop
-         Cand := Ctx.Entries (Dynamic_Slot (Ctx, K));
+         Cand := Read_Dynamic_Entry (Ctx, Dynamic_Slot (Ctx, K));
          if Same_Octets (Cand.Name, Cand.Name_Len, Item.Name, Item.Name_Len)
          then
             if Same_Octets
@@ -813,7 +1003,7 @@ is
          pragma Loop_Invariant (Context_Valid (Ctx));
          pragma Loop_Invariant (Pos <= Output'Length);
 
-         Item := Fields.Items (I);
+         Item := Get_Field_Line (Fields, I);
          Find_Best_Match (Ctx, Item, Exact, Best_Index);
 
          if Exact then

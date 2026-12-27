@@ -730,6 +730,98 @@ def run_all_tests(args: argparse.Namespace) -> None:
         print("  [ok] upstream 502 error, 503 unavailability, and 201 recovery verified")
 
         # ------------------------------------------------------------------
+        # PHASE 7B: v3 Roadmap — Path Params, Query Params, Multi-Statement
+        #           DB Transactions (BEGIN/COMMIT/ROLLBACK), & h2c Reuse
+        # ------------------------------------------------------------------
+        print("[phase 7b] Testing v3 path/query params, DB transactions, and h2c reuse ...")
+        rec_item = json.loads(r_up_back.body)
+        rec_id = rec_item["id"]
+
+        # 1. Path parameter extraction: GET /api/items/:id
+        r_get_ok = h2_json(
+            api_host, api_port, "GET", f"/api/items/{rec_id}",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_get_ok.status == 200, f"GET /api/items/:id expected 200, got {r_get_ok.status} {r_get_ok.body}"
+        got_item = json.loads(r_get_ok.body)
+        assert got_item["id"] == rec_id and got_item["title"] == "Upstream recovered"
+
+        r_get_404 = h2_json(
+            api_host, api_port, "GET", "/api/items/999999",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_get_404.status == 404, f"GET /api/items/999999 expected 404, got {r_get_404.status}"
+
+        r_get_400 = h2_json(
+            api_host, api_port, "GET", "/api/items/not-a-number",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_get_400.status == 400, f"GET /api/items/not-a-number expected 400, got {r_get_400.status}"
+
+        # 2. Query parameter parsing: GET /api/items?min_risk=...&limit=...
+        r_q_ok = h2_json(
+            api_host, api_port, "GET", "/api/items?min_risk=0&limit=10",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_q_ok.status == 200, f"GET /api/items?min_risk=0&limit=10 expected 200, got {r_q_ok.status}"
+        q_body = json.loads(r_q_ok.body)
+        assert q_body["min_risk"] == 0 and q_body["limit"] == 10 and q_body["matching_count"] >= 1
+
+        r_q_hi = h2_json(
+            api_host, api_port, "GET", "/api/items?min_risk=999&limit=5",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_q_hi.status == 200 and json.loads(r_q_hi.body)["matching_count"] == 0
+
+        r_q_bad = h2_json(
+            api_host, api_port, "GET", "/api/items?limit=999",
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_q_bad.status == 400, f"GET /api/items?limit=999 expected 400, got {r_q_bad.status}"
+
+        # 3. Multi-statement DB transaction: BEGIN -> INSERT 1 -> INSERT 2 -> COMMIT
+        r_tx_ok = h2_json(
+            api_host, api_port, "POST", "/api/items/batch",
+            {"first_title": "tx-commit-1", "second_title": "tx-commit-2", "simulate_rollback": False},
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_tx_ok.status == 201, f"POST /api/items/batch commit expected 201, got {r_tx_ok.status} {r_tx_ok.body}"
+        tx_ok = json.loads(r_tx_ok.body)
+        assert tx_ok["committed"] is True and tx_ok["first_id"] > 0 and tx_ok["second_id"] > tx_ok["first_id"]
+        for tid, expected_title in ((tx_ok["first_id"], "tx-commit-1"), (tx_ok["second_id"], "tx-commit-2")):
+            r_chk = h2_json(
+                api_host, api_port, "GET", f"/api/items/{tid}",
+                cookie=alice_cookie, xff="198.51.100.25",
+            )
+            assert r_chk.status == 200 and json.loads(r_chk.body)["title"] == expected_title
+
+        # 4. Multi-statement DB transaction: BEGIN -> INSERT 1 -> INSERT 2 -> ROLLBACK
+        r_tx_rb = h2_json(
+            api_host, api_port, "POST", "/api/items/batch",
+            {"first_title": "tx-rb-1", "second_title": "tx-rb-2", "simulate_rollback": True},
+            cookie=alice_cookie, xff="198.51.100.25",
+        )
+        assert r_tx_rb.status == 200, f"POST /api/items/batch rollback expected 200, got {r_tx_rb.status} {r_tx_rb.body}"
+        tx_rb = json.loads(r_tx_rb.body)
+        assert tx_rb["committed"] is False and tx_rb["first_id"] > 0 and tx_rb["second_id"] > tx_rb["first_id"]
+        for tid in (tx_rb["first_id"], tx_rb["second_id"]):
+            r_gone = h2_json(
+                api_host, api_port, "GET", f"/api/items/{tid}",
+                cookie=alice_cookie, xff="198.51.100.25",
+            )
+            assert r_gone.status == 404, f"Rolled-back item {tid} unexpectedly persisted!"
+
+        # 5. Repeated outbound h2c calls reusing persistent multiplexed pool
+        for idx in range(3):
+            r_reuse = h2_json(
+                api_host, api_port, "POST", "/api/items",
+                {"title": f"h2c-reuse-{idx}", "body": "persistent h2c pool check"},
+                cookie=alice_cookie, xff="198.51.100.26",
+            )
+            assert r_reuse.status == 201 and json.loads(r_reuse.body)["enriched_by"] == "vault_enrichment"
+        print("  [ok] path params, query params, BEGIN/COMMIT/ROLLBACK tx, and outbound h2c reuse verified")
+
+        # ------------------------------------------------------------------
         # PHASE 8: Clean SIGTERM Graceful Drain + Structured JSON Logs Check
         # ------------------------------------------------------------------
         print("[phase 8] Testing SIGTERM graceful drain and inspecting JSON logs ...")

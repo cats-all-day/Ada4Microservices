@@ -39,8 +39,10 @@ is
       Code      : String);
 
    procedure Enqueue_Success_Reply
-     (Drv   : Driver_Access;
-      Q_Idx : Positive);
+     (Drv            : Driver_Access;
+      Q_Idx          : Positive;
+      In_Transaction : Boolean := False;
+      Tx_Failed      : Boolean := False);
 
    procedure Append_Tx
      (B    : in out Backend_Slot;
@@ -110,35 +112,41 @@ is
       Status    : HTTP2_Router.Types.HTTP_Status_Code;
       Code      : String)
    is
-      R : Completed_Reply;
-      N : constant Natural := Natural'Min (Code'Length, R.Error_Code'Length);
+      N : constant Natural := Natural'Min (Code'Length, 32);
    begin
       if Drv.Reply_Count >= Max_Reply_Cap then
          return;
       end if;
 
-      R.HTTP_Conn     := HTTP_Conn;
-      R.Stream_ID     := Stream_ID;
-      R.Query_Tag     := Query_Tag;
-      R.Head_Only     := Head_Only;
-      R.Service_Error := True;
-      R.HTTP_Status   := Status;
-      R.Error_Code    := [others => ' '];
-      R.Error_Len     := N;
-      for I in 0 .. N - 1 loop
-         R.Error_Code (1 + I) := Code (Code'First + I);
-      end loop;
-      R.Resp_Len := 0;
+      declare
+         R : Completed_Reply renames Drv.Replies (Drv.Reply_Tail);
+      begin
+         R.HTTP_Conn      := HTTP_Conn;
+         R.Stream_ID      := Stream_ID;
+         R.Query_Tag      := Query_Tag;
+         R.Head_Only      := Head_Only;
+         R.Service_Error  := True;
+         R.In_Transaction := False;
+         R.Tx_Failed      := False;
+         R.HTTP_Status    := Status;
+         R.Error_Code     := [others => ' '];
+         R.Error_Len      := N;
+         for I in 0 .. N - 1 loop
+            R.Error_Code (1 + I) := Code (Code'First + I);
+         end loop;
+         R.Resp_Len := 0;
+      end;
 
-      Drv.Replies (Drv.Reply_Tail) := R;
       Drv.Reply_Tail := (if Drv.Reply_Tail = Max_Reply_Cap
                          then 1 else Drv.Reply_Tail + 1);
       Drv.Reply_Count := Drv.Reply_Count + 1;
    end Enqueue_Error_Reply;
 
    procedure Enqueue_Success_Reply
-     (Drv   : Driver_Access;
-      Q_Idx : Positive)
+     (Drv            : Driver_Access;
+      Q_Idx          : Positive;
+      In_Transaction : Boolean := False;
+      Tx_Failed      : Boolean := False)
    is
       Q : Query_Slot renames Drv.Queries (Q_Idx);
    begin
@@ -154,15 +162,17 @@ is
          return;
       end if;
 
-      Drv.Replies (Drv.Reply_Tail).HTTP_Conn     := Q.HTTP_Conn;
-      Drv.Replies (Drv.Reply_Tail).Stream_ID     := Q.Stream_ID;
-      Drv.Replies (Drv.Reply_Tail).Query_Tag     := Q.Query_Tag;
-      Drv.Replies (Drv.Reply_Tail).Head_Only     := Q.Head_Only;
-      Drv.Replies (Drv.Reply_Tail).Service_Error := False;
-      Drv.Replies (Drv.Reply_Tail).HTTP_Status   :=
+      Drv.Replies (Drv.Reply_Tail).HTTP_Conn      := Q.HTTP_Conn;
+      Drv.Replies (Drv.Reply_Tail).Stream_ID      := Q.Stream_ID;
+      Drv.Replies (Drv.Reply_Tail).Query_Tag      := Q.Query_Tag;
+      Drv.Replies (Drv.Reply_Tail).Head_Only      := Q.Head_Only;
+      Drv.Replies (Drv.Reply_Tail).Service_Error  := False;
+      Drv.Replies (Drv.Reply_Tail).In_Transaction := In_Transaction;
+      Drv.Replies (Drv.Reply_Tail).Tx_Failed      := Tx_Failed;
+      Drv.Replies (Drv.Reply_Tail).HTTP_Status    :=
         HTTP2_Router.Types.Status_200_OK;
-      Drv.Replies (Drv.Reply_Tail).Error_Len     := 0;
-      Drv.Replies (Drv.Reply_Tail).Resp_Len      := Q.Resp_Len;
+      Drv.Replies (Drv.Reply_Tail).Error_Len      := 0;
+      Drv.Replies (Drv.Reply_Tail).Resp_Len       := Q.Resp_Len;
       if Q.Resp_Len > 0 then
          Drv.Replies (Drv.Reply_Tail).Resp_Buf (1 .. Q.Resp_Len) :=
            Q.Resp_Buf (1 .. Q.Resp_Len);
@@ -301,6 +311,8 @@ is
       end if;
       Q.Active        := False;
       Q.Orphaned      := False;
+      Q.In_Tx         := False;
+      Q.Waiting_Reply := False;
       Q.Req_Len       := 0;
       Q.Req_Offset    := 0;
       Q.Resp_Len      := 0;
@@ -867,9 +879,37 @@ is
                      Drop_Backend (Drv, B_Idx);
                      return;
 
+                  when PG_Pooler.Types.Backend_Act_Forward_To_Client =>
+                     if Kind = PG_Wire.Backend.Msg_Ready_For_Query
+                       and then Res.Has_Target_Client
+                     then
+                        Find_Query_By_Client
+                          (Drv, Res.Target_Client, Q_Found, Q_Idx);
+                        if Q_Found
+                          and then Drv.Queries (Q_Idx).In_Tx
+                          and then Drv.Queries (Q_Idx).Waiting_Reply
+                        then
+                           declare
+                              Tx_B : constant PG_Wire.Types.Octet :=
+                                (if Pay_First <= Pay_Last then
+                                   B.Rx_Buf (Pay_First)
+                                 else Character'Pos ('T'));
+                              Failed_Tx : constant Boolean :=
+                                (Tx_B = Character'Pos ('E'));
+                           begin
+                              Enqueue_Success_Reply
+                                (Drv, Q_Idx,
+                                 In_Transaction => True,
+                                 Tx_Failed      => Failed_Tx);
+                              Drv.Queries (Q_Idx).Resp_Len      := 0;
+                              Drv.Queries (Q_Idx).Resp_Overflow := False;
+                              Drv.Queries (Q_Idx).Waiting_Reply := False;
+                           end;
+                        end if;
+                     end if;
+
                   when PG_Pooler.Types.Backend_Act_None
-                     | PG_Pooler.Types.Backend_Act_Consume
-                     | PG_Pooler.Types.Backend_Act_Forward_To_Client =>
+                     | PG_Pooler.Types.Backend_Act_Consume =>
                      null;
                end case;
             end if;
@@ -979,6 +1019,8 @@ is
       Drv.Queries (Q_Idx).Active        := True;
       Drv.Queries (Q_Idx).Orphaned      := False;
       Drv.Queries (Q_Idx).Registered    := True;
+      Drv.Queries (Q_Idx).In_Tx         := False;
+      Drv.Queries (Q_Idx).Waiting_Reply := True;
       Drv.Queries (Q_Idx).PG_Client     := C_Id;
       Drv.Queries (Q_Idx).HTTP_Conn     := HTTP_Conn;
       Drv.Queries (Q_Idx).Stream_ID     := Stream_ID;
@@ -994,6 +1036,232 @@ is
       Accepted := True;
       Pump_Client_Frames (Drv, Q_Idx);
    end Submit_Query;
+
+   procedure Find_Tx_Slot
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Found     : out Boolean;
+      Q_Idx     : out Positive);
+
+   procedure Find_Tx_Slot
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Found     : out Boolean;
+      Q_Idx     : out Positive)
+   is
+      use type HTTP2.Types.Stream_ID;
+   begin
+      for I in 1 .. Max_PG_Clients loop
+         if Drv.Queries (I).Active
+           and then Drv.Queries (I).In_Tx
+           and then not Drv.Queries (I).Orphaned
+           and then Drv.Queries (I).HTTP_Conn = HTTP_Conn
+           and then Drv.Queries (I).Stream_ID = Stream_ID
+         then
+            Found := True;
+            Q_Idx := I;
+            return;
+         end if;
+      end loop;
+      Found := False;
+      Q_Idx := 1;
+   end Find_Tx_Slot;
+
+   procedure Submit_Tx_Begin
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean)
+   is
+      Existing : Boolean;
+      Dummy    : Positive;
+      Q_Idx    : Natural := 0;
+      Key      : PG_Wire.Types.Cancel_Key;
+      C_Id     : PG_Pooler.Types.Client_Id;
+      P_Err    : PG_Pooler.Types.Pool_Error;
+      Begin_B  : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
+      Last     : PG_Wire.Types.Byte_Count;
+      W_Stat   : PG_Wire.Types.Wire_Status;
+   begin
+      Accepted := False;
+      if not Drv.Enabled
+        or else PG_Pooler.Pool.Active_Server_Count (Drv.Pool) = 0
+      then
+         return;
+      end if;
+
+      Find_Tx_Slot (Drv, HTTP_Conn, Stream_ID, Existing, Dummy);
+      if Existing then
+         return;
+      end if;
+
+      PG_Wire.Frontend.Encode_Query
+        (PG_Wire.Types.From_String ("BEGIN"), Begin_B, Last, W_Stat);
+      if not PG_Wire.Types.Is_OK (W_Stat) or else Last = 0 then
+         return;
+      end if;
+
+      for I in 1 .. Max_PG_Clients loop
+         if not Drv.Queries (I).Active then
+            Q_Idx := I;
+            exit;
+         end if;
+      end loop;
+      if Q_Idx = 0 then
+         return;
+      end if;
+
+      Key :=
+        (Backend_PID => PG_Wire.Types.Int32 (Q_Idx),
+         Key_Length  => 4,
+         Key_Bytes   => [1 => PG_Wire.Types.Octet (Q_Idx), 2 => 16#A5#,
+                         3 => 16#5A#, 4 => 2, others => 0]);
+      PG_Pooler.Pool.Register_Client
+        (Drv.Pool, PG_Wire.Types.Protocol_Version_3_0, Key, C_Id, P_Err);
+      if P_Err /= PG_Pooler.Types.Pool_OK then
+         return;
+      end if;
+
+      Drv.Queries (Q_Idx).Active        := True;
+      Drv.Queries (Q_Idx).Orphaned      := False;
+      Drv.Queries (Q_Idx).Registered    := True;
+      Drv.Queries (Q_Idx).In_Tx         := True;
+      Drv.Queries (Q_Idx).Waiting_Reply := True;
+      Drv.Queries (Q_Idx).PG_Client     := C_Id;
+      Drv.Queries (Q_Idx).HTTP_Conn     := HTTP_Conn;
+      Drv.Queries (Q_Idx).Stream_ID     := Stream_ID;
+      Drv.Queries (Q_Idx).Query_Tag     := Query_Tag;
+      Drv.Queries (Q_Idx).Head_Only     := Head_Only;
+      Drv.Queries (Q_Idx).Req_Buf (1 .. Last) := Begin_B (1 .. Last);
+      Drv.Queries (Q_Idx).Req_Len       := Last;
+      Drv.Queries (Q_Idx).Req_Offset    := 0;
+      Drv.Queries (Q_Idx).Resp_Len      := 0;
+      Drv.Queries (Q_Idx).Resp_Overflow := False;
+
+      Accepted := True;
+      Pump_Client_Frames (Drv, Q_Idx);
+   end Submit_Tx_Begin;
+
+   procedure Submit_Tx_Query
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Wire_Req  : PG_Wire.Types.Octet_Array;
+      Req_Len   : Natural;
+      Accepted  : out Boolean)
+   is
+      Found : Boolean;
+      Q_Idx : Positive;
+   begin
+      Accepted := False;
+      if not Drv.Enabled
+        or else Req_Len = 0
+        or else Req_Len > Max_DB_Query_Bytes
+      then
+         return;
+      end if;
+
+      Find_Tx_Slot (Drv, HTTP_Conn, Stream_ID, Found, Q_Idx);
+      if not Found or else Drv.Queries (Q_Idx).Waiting_Reply then
+         return;
+      end if;
+
+      Drv.Queries (Q_Idx).Query_Tag     := Query_Tag;
+      Drv.Queries (Q_Idx).Head_Only     := Head_Only;
+      Drv.Queries (Q_Idx).Req_Buf (1 .. Req_Len) :=
+        Wire_Req (Wire_Req'First .. Wire_Req'First + Req_Len - 1);
+      Drv.Queries (Q_Idx).Req_Len       := Req_Len;
+      Drv.Queries (Q_Idx).Req_Offset    := 0;
+      Drv.Queries (Q_Idx).Resp_Len      := 0;
+      Drv.Queries (Q_Idx).Resp_Overflow := False;
+      Drv.Queries (Q_Idx).Waiting_Reply := True;
+
+      Accepted := True;
+      Pump_Client_Frames (Drv, Q_Idx);
+   end Submit_Tx_Query;
+
+   procedure Submit_Tx_Control
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      SQL_Cmd   : String;
+      Accepted  : out Boolean);
+
+   procedure Submit_Tx_Control
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      SQL_Cmd   : String;
+      Accepted  : out Boolean)
+   is
+      Cmd_Buf : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
+      Last    : PG_Wire.Types.Byte_Count;
+      W_Stat  : PG_Wire.Types.Wire_Status;
+   begin
+      Accepted := False;
+      PG_Wire.Frontend.Encode_Query
+        (PG_Wire.Types.From_String (SQL_Cmd), Cmd_Buf, Last, W_Stat);
+      if not PG_Wire.Types.Is_OK (W_Stat) or else Last = 0 then
+         return;
+      end if;
+      Submit_Tx_Query
+        (Drv, HTTP_Conn, Stream_ID, Query_Tag, Head_Only,
+         Cmd_Buf, Last, Accepted);
+   end Submit_Tx_Control;
+
+   procedure Submit_Tx_Commit
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean)
+   is
+   begin
+      Submit_Tx_Control
+        (Drv, HTTP_Conn, Stream_ID, Query_Tag, Head_Only, "COMMIT", Accepted);
+   end Submit_Tx_Commit;
+
+   procedure Submit_Tx_Rollback
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
+      Query_Tag : Query_Tag_Type;
+      Head_Only : Boolean;
+      Accepted  : out Boolean)
+   is
+   begin
+      Submit_Tx_Control
+        (Drv, HTTP_Conn, Stream_ID, Query_Tag, Head_Only,
+         "ROLLBACK", Accepted);
+   end Submit_Tx_Rollback;
+
+   procedure Abort_Tx_For_Stream
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID)
+   is
+      Found : Boolean;
+      Q_Idx : Positive;
+   begin
+      if Drv = null or else not Drv.Enabled then
+         return;
+      end if;
+      Find_Tx_Slot (Drv, HTTP_Conn, Stream_ID, Found, Q_Idx);
+      if Found then
+         Free_Query_Slot (Drv, Q_Idx);
+      end if;
+   end Abort_Tx_For_Stream;
 
    procedure Cancel_For_HTTP_Connection
      (Drv       : Driver_Access;
@@ -1036,6 +1304,31 @@ is
       Drv.Reply_Count := Drv.Reply_Count - 1;
       Found := True;
    end Take_Completed_Reply;
+
+   procedure Peek_Completed_Reply
+     (Drv   : Driver_Access;
+      Found : out Boolean;
+      Reply : out Completed_Reply_Access)
+   is
+   begin
+      if Drv = null or else Drv.Reply_Count = 0 then
+         Found := False;
+         Reply := null;
+         return;
+      end if;
+      Reply := Drv.Replies (Drv.Reply_Head)'Access;
+      Found := True;
+   end Peek_Completed_Reply;
+
+   procedure Consume_Completed_Reply (Drv : Driver_Access) is
+   begin
+      if Drv = null or else Drv.Reply_Count = 0 then
+         return;
+      end if;
+      Drv.Reply_Head := (if Drv.Reply_Head = Max_Reply_Cap
+                         then 1 else Drv.Reply_Head + 1);
+      Drv.Reply_Count := Drv.Reply_Count - 1;
+   end Consume_Completed_Reply;
 
    procedure Append_Poll_FDs
      (Drv     : Driver_Access;

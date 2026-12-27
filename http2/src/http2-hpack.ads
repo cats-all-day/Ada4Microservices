@@ -11,14 +11,18 @@ is
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_32;
 
-   Max_Field_Name_Len  : constant := 256;
-   Max_Field_Value_Len : constant := 4_096;
-   Max_Header_Fields   : constant := 64;
+   Max_Field_Name_Len    : constant := 256;
+   Max_Field_Value_Len   : constant := 4_096;
+   Max_Header_Fields     : constant := 64;
+   Max_Field_Arena_Bytes : constant := 16_384;
 
    subtype Field_Name_Length is Natural range 0 .. Max_Field_Name_Len;
    subtype Field_Value_Length is Natural range 0 .. Max_Field_Value_Len;
    subtype Field_Name_Buffer is Octet_Array (1 .. Max_Field_Name_Len);
    subtype Field_Value_Buffer is Octet_Array (1 .. Max_Field_Value_Len);
+   subtype Arena_Length_Type is Natural range 0 .. Max_Field_Arena_Bytes;
+   subtype Arena_Index_Type is Positive range 1 .. Max_Field_Arena_Bytes;
+   subtype Arena_Buffer is Octet_Array (Arena_Index_Type);
 
    type Field_Line is record
       Name      : Field_Name_Buffer  := [others => 0];
@@ -35,21 +39,213 @@ is
 
    subtype Field_Index is Positive range 1 .. Max_Header_Fields;
    subtype Field_Count is Natural range 0 .. Max_Header_Fields;
-   type Field_Array is array (Field_Index) of Field_Line;
 
+   type Field_Span is record
+      Name_Offset  : Arena_Length_Type  := 0;
+      Name_Len     : Field_Name_Length  := 0;
+      Value_Offset : Arena_Length_Type  := 0;
+      Value_Len    : Field_Value_Length := 0;
+   end record;
+
+   Empty_Field_Span : constant Field_Span :=
+     (Name_Offset  => 0,
+      Name_Len     => 0,
+      Value_Offset => 0,
+      Value_Len    => 0);
+
+   type Field_Span_Array is array (Field_Index) of Field_Span;
+
+   --  Compact single-buffer header arena (~17 KB vs ~278 KB per-field array).
    type Field_List is record
-      Items : Field_Array := [others => Empty_Field];
-      Count : Field_Count := 0;
+      Spans     : Field_Span_Array  := [others => Empty_Field_Span];
+      Count     : Field_Count       := 0;
+      Arena     : Arena_Buffer      := [others => 0];
+      Arena_Len : Arena_Length_Type := 0;
    end record;
 
    Empty_Field_List : constant Field_List :=
-     (Items =>
+     (Spans     =>
         [others =>
-           (Name      => [others => 0],
-            Name_Len  => 0,
-            Value     => [others => 0],
-            Value_Len => 0)],
-      Count => 0);
+           (Name_Offset  => 0,
+            Name_Len     => 0,
+            Value_Offset => 0,
+            Value_Len    => 0)],
+      Count     => 0,
+      Arena     => [others => 0],
+      Arena_Len => 0);
+
+   function Span_Valid
+     (S         : Field_Span;
+      Arena_Len : Arena_Length_Type) return Boolean
+   is (S.Name_Offset <= Arena_Len
+       and then S.Name_Len <= Arena_Len - S.Name_Offset
+       and then S.Value_Offset <= Arena_Len
+       and then S.Value_Len <= Arena_Len - S.Value_Offset);
+
+   function Field_List_Valid (Fields : Field_List) return Boolean
+   is (for all I in 1 .. Fields.Count =>
+         Span_Valid (Fields.Spans (I), Fields.Arena_Len));
+
+   function Can_Append
+     (Fields    : Field_List;
+      Name_Len  : Natural;
+      Value_Len : Natural) return Boolean
+   is (Fields.Count < Max_Header_Fields
+       and then Name_Len <= Max_Field_Name_Len
+       and then Value_Len <= Max_Field_Value_Len
+       and then Name_Len + Value_Len <=
+                  Max_Field_Arena_Bytes - Fields.Arena_Len);
+
+   function Field_Name_Len
+     (Fields : Field_List;
+      Index  : Field_Index) return Field_Name_Length
+   is (if Index <= Fields.Count
+       and then Span_Valid (Fields.Spans (Index), Fields.Arena_Len)
+       then Fields.Spans (Index).Name_Len
+       else 0);
+
+   function Field_Value_Len
+     (Fields : Field_List;
+      Index  : Field_Index) return Field_Value_Length
+   is (if Index <= Fields.Count
+       and then Span_Valid (Fields.Spans (Index), Fields.Arena_Len)
+       then Fields.Spans (Index).Value_Len
+       else 0);
+
+   function Field_Name
+     (Fields : Field_List;
+      Index  : Field_Index) return Octet_Array
+   is (if Index <= Fields.Count
+       and then Span_Valid (Fields.Spans (Index), Fields.Arena_Len)
+       then Fields.Arena
+              (Fields.Spans (Index).Name_Offset + 1 ..
+               Fields.Spans (Index).Name_Offset +
+                 Fields.Spans (Index).Name_Len)
+       else Octet_Array'(1 .. 0 => 0))
+     with Post =>
+       Field_Name'Result'Length = Field_Name_Len (Fields, Index);
+
+   function Field_Value
+     (Fields : Field_List;
+      Index  : Field_Index) return Octet_Array
+   is (if Index <= Fields.Count
+       and then Span_Valid (Fields.Spans (Index), Fields.Arena_Len)
+       then Fields.Arena
+              (Fields.Spans (Index).Value_Offset + 1 ..
+               Fields.Spans (Index).Value_Offset +
+                 Fields.Spans (Index).Value_Len)
+       else Octet_Array'(1 .. 0 => 0))
+     with Post =>
+       Field_Value'Result'Length = Field_Value_Len (Fields, Index);
+
+   function Get_Field_Line
+     (Fields : Field_List;
+      Index  : Field_Index) return Field_Line
+     with Post =>
+       Get_Field_Line'Result.Name_Len = Field_Name_Len (Fields, Index)
+       and then
+         Get_Field_Line'Result.Value_Len = Field_Value_Len (Fields, Index);
+
+   procedure Append_Field
+     (Fields : in out Field_List;
+      Name   : Octet_Array;
+      Value  : Octet_Array)
+     with Pre  => Can_Append (Fields, Name'Length, Value'Length),
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len + Name'Length + Value'Length
+                  and then Span_Valid
+                             (Fields.Spans (Fields.Count), Fields.Arena_Len)
+                  and then (if Field_List_Valid (Fields'Old) then
+                              Field_List_Valid (Fields));
+
+   procedure Try_Append_Field
+     (Fields : in out Field_List;
+      Name   : Octet_Array;
+      Value  : Octet_Array;
+      OK     : out Boolean)
+     with Post =>
+       (if Can_Append (Fields'Old, Name'Length, Value'Length) then
+          OK
+          and then Fields.Count = Fields'Old.Count + 1
+          and then Fields.Arena_Len =
+                     Fields'Old.Arena_Len + Name'Length + Value'Length
+          and then Span_Valid (Fields.Spans (Fields.Count), Fields.Arena_Len)
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields))
+        else
+          not OK
+          and then Fields.Count = Fields'Old.Count
+          and then Fields.Arena_Len = Fields'Old.Arena_Len
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields)));
+
+   procedure Append_Field_String
+     (Fields : in out Field_List;
+      Name   : String;
+      Value  : String)
+     with Pre  => Can_Append (Fields, Name'Length, Value'Length),
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len + Name'Length + Value'Length
+                  and then Span_Valid
+                             (Fields.Spans (Fields.Count), Fields.Arena_Len)
+                  and then (if Field_List_Valid (Fields'Old) then
+                              Field_List_Valid (Fields));
+
+   procedure Try_Append_Field_String
+     (Fields : in out Field_List;
+      Name   : String;
+      Value  : String;
+      OK     : out Boolean)
+     with Post =>
+       (if Can_Append (Fields'Old, Name'Length, Value'Length) then
+          OK
+          and then Fields.Count = Fields'Old.Count + 1
+          and then Fields.Arena_Len =
+                     Fields'Old.Arena_Len + Name'Length + Value'Length
+          and then Span_Valid (Fields.Spans (Fields.Count), Fields.Arena_Len)
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields))
+        else
+          not OK
+          and then Fields.Count = Fields'Old.Count
+          and then Fields.Arena_Len = Fields'Old.Arena_Len
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields)));
+
+   procedure Append_Field_Line
+     (Fields : in out Field_List;
+      Item   : Field_Line)
+     with Pre  => Can_Append (Fields, Item.Name_Len, Item.Value_Len),
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len
+                             + Item.Name_Len + Item.Value_Len
+                  and then Span_Valid
+                             (Fields.Spans (Fields.Count), Fields.Arena_Len)
+                  and then (if Field_List_Valid (Fields'Old) then
+                              Field_List_Valid (Fields));
+
+   procedure Try_Append_Field_Line
+     (Fields : in out Field_List;
+      Item   : Field_Line;
+      OK     : out Boolean)
+     with Post =>
+       (if Can_Append (Fields'Old, Item.Name_Len, Item.Value_Len) then
+          OK
+          and then Fields.Count = Fields'Old.Count + 1
+          and then Fields.Arena_Len =
+                     Fields'Old.Arena_Len + Item.Name_Len + Item.Value_Len
+          and then Span_Valid (Fields.Spans (Fields.Count), Fields.Arena_Len)
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields))
+        else
+          not OK
+          and then Fields.Count = Fields'Old.Count
+          and then Fields.Arena_Len = Fields'Old.Arena_Len
+          and then (if Field_List_Valid (Fields'Old) then
+                      Field_List_Valid (Fields)));
 
    function Make_Field_Line
      (Name  : Octet_Array;
@@ -102,26 +298,49 @@ is
      (Index      : Static_Index;
       Entry_Item : out Field_Line);
 
-   --  RFC 7541 Section 4: Bounded Dynamic Table.
-   Entry_Overhead      : constant := 32;
-   Max_Dynamic_Entries : constant := 128;
+   --  RFC 7541 Section 4: Compact Bounded Dynamic Table (~10.3 KB vs ~558 KB).
+   Entry_Overhead          : constant := 32;
+   Max_Dynamic_Entries     : constant := 128;
+   Max_Dynamic_Arena_Bytes : constant := 8_192;
+
    subtype Dynamic_Slot_Index is Positive range 1 .. Max_Dynamic_Entries;
    subtype Dynamic_Count_Type is Natural range 0 .. Max_Dynamic_Entries;
    subtype Ring_Head_Type is Natural range 0 .. Max_Dynamic_Entries - 1;
-   type Dynamic_Entry_Array is array (Dynamic_Slot_Index) of Field_Line;
+   subtype Dynamic_Arena_Offset is
+     Natural range 0 .. Max_Dynamic_Arena_Bytes - 1;
+   subtype Dynamic_Arena_Length is Natural range 0 .. Max_Dynamic_Arena_Bytes;
+   subtype Dynamic_Arena_Buffer is Octet_Array (Dynamic_Arena_Offset);
+
+   type Dynamic_Span is record
+      Name_Offset  : Dynamic_Arena_Offset := 0;
+      Name_Len     : Field_Name_Length    := 0;
+      Value_Offset : Dynamic_Arena_Offset := 0;
+      Value_Len    : Field_Value_Length   := 0;
+   end record;
+
+   Empty_Dynamic_Span : constant Dynamic_Span :=
+     (Name_Offset  => 0,
+      Name_Len     => 0,
+      Value_Offset => 0,
+      Value_Len    => 0);
+
+   type Dynamic_Entry_Array is array (Dynamic_Slot_Index) of Dynamic_Span;
 
    type HPACK_Context is record
-      Entries                    : Dynamic_Entry_Array :=
-        [others => Empty_Field];
-      Head_0                     : Ring_Head_Type      := 0;
-      Count                      : Dynamic_Count_Type  := 0;
-      Current_Size               : UInt32              := 0;
-      Max_Size                   : UInt32              :=
+      Entries                    : Dynamic_Entry_Array  :=
+        [others => Empty_Dynamic_Span];
+      Arena                      : Dynamic_Arena_Buffer := [others => 0];
+      Arena_Head                 : Dynamic_Arena_Offset := 0;
+      Arena_Used                 : Dynamic_Arena_Length := 0;
+      Head_0                     : Ring_Head_Type       := 0;
+      Count                      : Dynamic_Count_Type   := 0;
+      Current_Size               : UInt32               := 0;
+      Max_Size                   : UInt32               :=
         Default_Header_Table_Size;
-      Protocol_Max_Size          : UInt32              :=
+      Protocol_Max_Size          : UInt32               :=
         Default_Header_Table_Size;
-      Pending_Size_Update_Req    : Boolean             := False;
-      Pending_Min_Max_Size       : UInt32              :=
+      Pending_Size_Update_Req    : Boolean              := False;
+      Pending_Min_Max_Size       : UInt32               :=
         Default_Header_Table_Size;
    end record;
 
@@ -178,6 +397,7 @@ is
      with Pre  => Context_Valid (Ctx)
                   and then Input'Length <= Natural (Max_Max_Frame_Size),
           Post => Context_Valid (Ctx)
+                  and then Field_List_Valid (Fields)
                   and then (if not Is_OK (Status) then
                               Status = Make_Connection_Error
                                          (Err_Compression_Error));

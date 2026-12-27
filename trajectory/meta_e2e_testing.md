@@ -333,3 +333,30 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
 - Updated `demo_app` to use `One_Time_Code_PG.Store.Encode_Find_Latest_By_Subject`, `App_Session_Management.Cookies.Append_Set_Cookie_Header` (`Always_Terminates`), `HTTP2_Router.Types.Request_Head.Query`, split-phase `HTTP2_Router.Pipeline.Runner` (`Execute_Before_Auth` -> async PG lookup -> `Resume_From_Auth`), and `Get_Current_Request_Headers`.
 - **Build & GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**8,525 / 8,525 checks proved**).
 - **Live E2E (`python -u meta_e2e_testing/test_demo_e2e.py`):** PASS (`Exit Code: 0`, `61s`, including `GET /api/me?source=e2e&verbose=1` query check and real `stop` + `start` DNS cache invalidation recovery on `vault_enrichment`).
+
+---
+
+## v3 Roadmap — `Vault_DTO` / `Vault_Tables` Codegen, Compact `Field_List`, CRUD Params, & DB Transactions
+
+### Iteration 1 (v3) — `Vault_Handlers.Write_Session_Auth_Response` & `Write_Logout_Response`
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `medium: precondition might fail, cannot prove Name_Len + Value_Len <= Max_Field_Arena_Bytes - Fields.Arena_Len` at `vault_handlers.adb:862` and `905` (`Append_Set_Cookie_Header (Headers, Set_Cookie)`).
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Finalize_JSON_Response` (and `HTTP2_Webserver.App.Build_Service_Error_Response`) only advertised `Headers.Count = 4` without the `Headers.Arena_Len <= 128` bound from `Build_JSON_Response_Headers`, leaving `Headers.Arena_Len` unconstrained before `Append_Set_Cookie_Header`.
+- **Fix / Diff Summary:** Added `and then Headers.Arena_Len <= 128` to the postconditions of `HTTP2_Webserver.App.Build_Service_Error_Response` / `Build_Error_JSON` and `Vault_Handlers.Finalize_JSON_Response`.
+- **Outcome:** Re-running `demo_app` build & `gnatprove`, and running the live PG 19 + Mailpit Compose E2E suites.
+
+### Milestone (v3) — Full-Stack & PG 19 E2E Suites + Codegen Verification (PASS)
+- **Codegen (`tools/ada4m_gen.py --check`):** PASS (`vault_tables.ads`, `vault_dto.ads`, `vault_dto.adb` in sync with `vault_spec.json`)
+- **`e2e_app`:** `build` PASS, `gnatprove` PASS (**10,240 / 10,240 checks proved**, 0 unproved)
+- **`demo_app` (`vault_api` + `vault_enrichment`):** `build` PASS, `gnatprove` PASS (**11,850 / 11,850 checks proved**, 0 unproved)
+- **`test_pg19_e2e.py`:** PASS (`ALL PG 19 E2E CHECKS PASSED`, TCP + `AF_UNIX`, `SCRAM-SHA-256`, `PG_POOL_SIZE=1`, `SIGTERM` drain)
+- **`test_demo_e2e.py`:** PASS (`ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED`, Phases 1–8 including Phase 7b: `GET /api/items/:id` path params, `GET /api/items?min_risk=...&limit=...` query params, `POST /api/items/batch` multi-statement `BEGIN`/`COMMIT`/`ROLLBACK` DB transactions, and persistent multiplexed outbound `h2c` connection reuse)
+
+---
+
+## Re-Verification After Compact `HPACK_Context` Arena & Hot-Path Zero-Copy Optimizations (PASS)
+- **`e2e_app`:** `alr -n build -- -gnatwae -gnatyg -gnat2022` PASS (24.48 s)
+- **`demo_app` (`vault_api` + `vault_enrichment`):** `alr -n build -- -gnatwae -gnatyg -gnat2022` PASS (28.90 s)
+- **`test_pg19_e2e.py`:** PASS (`ALL PG 19 E2E CHECKS PASSED`)
+- **`test_demo_e2e.py`:** PASS (`ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED`, Phases 1–8 + Phase 7b, clean teardown)

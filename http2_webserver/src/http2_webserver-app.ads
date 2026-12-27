@@ -114,6 +114,7 @@ is
                   and then Code'Length <= 64,
           Post => Body_Len <= Body_Buf'Length
                   and then Headers.Count = 4
+                  and then Headers.Arena_Len <= 128
                   and then (if Head_Only then Body_Len = 0);
 
 end HTTP2_Webserver.App;

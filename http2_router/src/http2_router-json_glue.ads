@@ -109,7 +109,7 @@ is
      (Status   : HTTP_Status_Code;
       Body_Len : Interfaces.Unsigned_64;
       Fields   : out HTTP2.HPACK.Field_List)
-     with Post => Fields.Count = 4;
+     with Post => Fields.Count = 4 and then Fields.Arena_Len <= 128;
 
    Max_JSON_Error_Body_Size : constant := 128;
 
@@ -128,6 +128,7 @@ is
           Post => Body_Len <= Body_Buf'Length
                   and then Body_Len <= Max_JSON_Error_Body_Size
                   and then Headers.Count = 4
+                  and then Headers.Arena_Len <= 128
                   and then (if Head_Only then Body_Len = 0);
 
    --  Generic typed JSON response encoder for endpoints without a JSON request
@@ -153,6 +154,7 @@ is
      with Pre  => Response_Body'Length >= Max_JSON_Error_Body_Size,
           Post => Response_Body_Len <= Response_Body'Length
                   and then Response_Headers.Count = 4
+                  and then Response_Headers.Arena_Len <= 128
                   and then (if Head_Only then Response_Body_Len = 0);
 
    --  Appends extra response headers (e.g. Set-Cookie, Cache-Control) to a
@@ -162,7 +164,12 @@ is
      (Target : in out HTTP2.HPACK.Field_List;
       Extra  : HTTP2.HPACK.Field_List)
      with Always_Terminates,
-          Pre  => Target.Count + Extra.Count <= HTTP2.HPACK.Max_Header_Fields,
-          Post => Target.Count = Target'Old.Count + Extra.Count;
+          Pre  => Target.Count + Extra.Count <= HTTP2.HPACK.Max_Header_Fields
+                  and then Target.Arena_Len <=
+                             HTTP2.HPACK.Max_Field_Arena_Bytes
+                             - Extra.Arena_Len,
+          Post => Target.Count = Target'Old.Count + Extra.Count
+                  and then Target.Arena_Len =
+                             Target'Old.Arena_Len + Extra.Arena_Len;
 
 end HTTP2_Router.JSON_Glue;

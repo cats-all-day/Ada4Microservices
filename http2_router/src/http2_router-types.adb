@@ -164,9 +164,8 @@ is
 
       for I in 1 .. Fields.Count loop
          declare
-            F    : Field_Line renames Fields.Items (I);
-            Name : Octet_Array renames F.Name (1 .. F.Name_Len);
-            Val  : Octet_Array renames F.Value (1 .. F.Value_Len);
+            Name : constant Octet_Array := Field_Name (Fields, I);
+            Val  : constant Octet_Array := Field_Value (Fields, I);
          begin
             if Octets_Equal_String (Name, ":method") then
                Head.Method := Parse_Method (Val);
@@ -306,8 +305,7 @@ is
       Value  : String)
    is
    begin
-      Fields.Count := Fields.Count + 1;
-      Fields.Items (Fields.Count) := Make_Field_From_String (Name, Value);
+      Append_Field_String (Fields, Name, Value);
    end Append_Header;
 
    procedure Append_Header_Octets
@@ -318,8 +316,7 @@ is
       Name_Octets : Octet_Array (1 .. Name'Length);
    begin
       Copy_String_To_HTTP2 (Name, Name_Octets);
-      Fields.Count := Fields.Count + 1;
-      Fields.Items (Fields.Count) := Make_Field_Line (Name_Octets, Value);
+      Append_Field (Fields, Name_Octets, Value);
    end Append_Header_Octets;
 
    procedure Build_Basic_Response_Headers

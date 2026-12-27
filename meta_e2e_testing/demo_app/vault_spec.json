@@ -1,0 +1,173 @@
+{
+  "schema_package": "Vault_Tables",
+  "tables": [
+    {
+      "schema": "public",
+      "name": "vault_items",
+      "ada_name": "Vault_Items_Table",
+      "columns": [
+        { "name": "id", "oid": "int8", "nullable": false },
+        { "name": "owner", "oid": "text", "nullable": false },
+        { "name": "title", "oid": "text", "nullable": false },
+        { "name": "body", "oid": "text", "nullable": false },
+        { "name": "enrichment_tag", "oid": "text", "nullable": false },
+        { "name": "risk_score", "oid": "int4", "nullable": false },
+        { "name": "created_at", "oid": "timestamptz", "nullable": false }
+      ]
+    }
+  ],
+  "dto_package": "Vault_DTO",
+  "string_types": [
+    { "name": "Email", "max_len": 128 },
+    { "name": "Code", "max_len": 64 },
+    { "name": "Title", "max_len": 128 },
+    { "name": "Body", "max_len": 512 },
+    { "name": "Tag", "max_len": 32 }
+  ],
+  "dtos": [
+    {
+      "name": "OTP_Request_DTO",
+      "encode": false,
+      "fields": [
+        {
+          "ada_name": "Email",
+          "json_key": "email",
+          "type": "string",
+          "string_type": "Email",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "OTP_Verify_DTO",
+      "encode": false,
+      "fields": [
+        {
+          "ada_name": "Email",
+          "json_key": "email",
+          "type": "string",
+          "string_type": "Email",
+          "required": true
+        },
+        {
+          "ada_name": "Code",
+          "json_key": "code",
+          "type": "string",
+          "string_type": "Code",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Create_Item_DTO",
+      "encode": false,
+      "fields": [
+        {
+          "ada_name": "Title",
+          "json_key": "title",
+          "type": "string",
+          "string_type": "Title",
+          "required": true
+        },
+        {
+          "ada_name": "Body_Text",
+          "json_key": "body",
+          "type": "string",
+          "string_type": "Body",
+          "required": true
+        },
+        {
+          "ada_name": "Priority",
+          "json_key": "priority",
+          "type": "int64",
+          "default": 3,
+          "min": 1,
+          "max": 5,
+          "required": false
+        },
+        {
+          "ada_name": "Simulate_Upstream_Error",
+          "json_key": "simulate_upstream_error",
+          "type": "bool",
+          "default": false,
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Enrich_Result_DTO",
+      "encode": false,
+      "fields": [
+        {
+          "ada_name": "Served_By",
+          "json_key": "served_by",
+          "type": "string",
+          "string_type": "Tag",
+          "required": true
+        },
+        {
+          "ada_name": "Subject",
+          "json_key": "subject",
+          "type": "string",
+          "string_type": "Email",
+          "required": true
+        },
+        {
+          "ada_name": "Title",
+          "json_key": "title",
+          "type": "string",
+          "string_type": "Title",
+          "required": true
+        },
+        {
+          "ada_name": "Enrichment_Tag",
+          "json_key": "enrichment_tag",
+          "type": "string",
+          "string_type": "Tag",
+          "required": true
+        },
+        {
+          "ada_name": "Risk_Score",
+          "json_key": "risk_score",
+          "type": "int64",
+          "default": 0,
+          "required": true
+        },
+        {
+          "ada_name": "Word_Count",
+          "json_key": "word_count",
+          "type": "int64",
+          "default": 0,
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Batch_Items_DTO",
+      "encode": false,
+      "fields": [
+        {
+          "ada_name": "First_Title",
+          "json_key": "first_title",
+          "type": "string",
+          "string_type": "Title",
+          "required": true
+        },
+        {
+          "ada_name": "Second_Title",
+          "json_key": "second_title",
+          "type": "string",
+          "string_type": "Title",
+          "required": true
+        },
+        {
+          "ada_name": "Simulate_Rollback",
+          "json_key": "simulate_rollback",
+          "type": "bool",
+          "default": false,
+          "required": false
+        }
+      ]
+    }
+  ]
+}

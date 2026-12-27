@@ -235,19 +235,19 @@ is
      (Fields : in out HTTP2.HPACK.Field_List;
       Name   : String;
       Value  : String)
-     with Pre  => Fields.Count < HTTP2.HPACK.Max_Header_Fields
-                  and then Name'Length <= HTTP2.HPACK.Max_Field_Name_Len
-                  and then Value'Length <= HTTP2.HPACK.Max_Field_Value_Len,
-          Post => Fields.Count = Fields'Old.Count + 1;
+     with Pre  => HTTP2.HPACK.Can_Append (Fields, Name'Length, Value'Length),
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len + Name'Length + Value'Length;
 
    procedure Append_Header_Octets
      (Fields : in out HTTP2.HPACK.Field_List;
       Name   : String;
       Value  : HTTP2.Types.Octet_Array)
-     with Pre  => Fields.Count < HTTP2.HPACK.Max_Header_Fields
-                  and then Name'Length <= HTTP2.HPACK.Max_Field_Name_Len
-                  and then Value'Length <= HTTP2.HPACK.Max_Field_Value_Len,
-          Post => Fields.Count = Fields'Old.Count + 1;
+     with Pre  => HTTP2.HPACK.Can_Append (Fields, Name'Length, Value'Length),
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len + Name'Length + Value'Length;
 
    procedure Build_Basic_Response_Headers
      (Status       : HTTP_Status_Code;
@@ -255,7 +255,8 @@ is
       Body_Len     : Interfaces.Unsigned_64;
       Fields       : out HTTP2.HPACK.Field_List)
      with Pre  => Content_Type'Length <= HTTP2.HPACK.Max_Field_Value_Len,
-          Post => Fields.Count = 4;
+          Post => Fields.Count = 4
+                  and then Fields.Arena_Len <= 80 + Content_Type'Length;
 
    procedure Build_Method_Not_Allowed_Headers
      (Allowed      : Method_Set;
@@ -263,6 +264,7 @@ is
       Body_Len     : Interfaces.Unsigned_64;
       Fields       : out HTTP2.HPACK.Field_List)
      with Pre  => Content_Type'Length <= HTTP2.HPACK.Max_Field_Value_Len,
-          Post => Fields.Count = 5;
+          Post => Fields.Count = 5
+                  and then Fields.Arena_Len <= 149 + Content_Type'Length;
 
 end HTTP2_Router.Types;

@@ -18,6 +18,7 @@ is
                   and then Code'Length <= 64,
           Post => Body_Len <= Body_Buf'Length
                   and then Headers.Count = 4
+                  and then Headers.Arena_Len <= 128
                   and then (if Head_Only then Body_Len = 0);
 
    procedure Build_Error_JSON
@@ -157,9 +158,10 @@ is
 
       for I in 1 .. Fields.Count loop
          declare
-            F    : HTTP2.HPACK.Field_Line renames Fields.Items (I);
-            Name : HTTP2.Types.Octet_Array renames F.Name (1 .. F.Name_Len);
-            Val  : HTTP2.Types.Octet_Array renames F.Value (1 .. F.Value_Len);
+            Name : constant HTTP2.Types.Octet_Array :=
+              HTTP2.HPACK.Field_Name (Fields, I);
+            Val  : constant HTTP2.Types.Octet_Array :=
+              HTTP2.HPACK.Field_Value (Fields, I);
          begin
             if HTTP2.Fields.Octets_Equal_String (Name, ":method") then
                Copy_To_Header_Text (Val, Meta.Raw_Method);

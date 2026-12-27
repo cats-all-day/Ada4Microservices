@@ -6,12 +6,31 @@ with PG_Wire.Types;
 with PG_Data.Types;
 with PG_Data.Schema;
 with PG_Data.Query;
+with Vault_DTO;
 
 package Vault_Schema
   with SPARK_Mode => On
 is
    use type PG_Wire.Types.Octet;
    use type PG_Data.Types.Data_Status;
+
+   type Vault_Item_Row is record
+      ID             : Interfaces.Integer_64 := 0;
+      Owner          : Vault_DTO.Email_Strings.Bounded_String :=
+        Vault_DTO.Email_Strings.Empty_String;
+      Title          : Vault_DTO.Title_Strings.Bounded_String :=
+        Vault_DTO.Title_Strings.Empty_String;
+      Enrichment_Tag : Vault_DTO.Tag_Strings.Bounded_String :=
+        Vault_DTO.Tag_Strings.Empty_String;
+      Risk_Score     : Interfaces.Integer_32 := 0;
+   end record;
+
+   Default_Vault_Item_Row : constant Vault_Item_Row :=
+     (ID             => 0,
+      Owner          => Vault_DTO.Email_Strings.Empty_String,
+      Title          => Vault_DTO.Title_Strings.Empty_String,
+      Enrichment_Tag => Vault_DTO.Tag_Strings.Empty_String,
+      Risk_Score     => 0);
 
    function Make_Ident (S : String) return PG_Data.Types.Bounded_Ident
      with Pre  => S'Length in 1 .. PG_Data.Types.Max_Ident_Length,
@@ -40,6 +59,18 @@ is
       Default_Row => 0,
       Map_Row     => Map_Int64_Row);
 
+   procedure Map_Vault_Item_Row
+     (Row    : PG_Data.Types.Row_View;
+      Data   : PG_Wire.Types.Octet_Array;
+      Item   : out Vault_Item_Row;
+      Status : out PG_Data.Types.Data_Status)
+     with Pre => PG_Data.Types.Row_Spans_In_Bounds (Row, Data);
+
+   package Vault_Item_Single_Query is new PG_Data.Query.Single_Query
+     (Row_Type    => Vault_Item_Row,
+      Default_Row => Default_Vault_Item_Row,
+      Map_Row     => Map_Vault_Item_Row);
+
    procedure Encode_Insert_Vault_Item
      (Owner          : String;
       Title          : String;
@@ -49,6 +80,29 @@ is
       Output         : in out PG_Wire.Types.Octet_Array;
       Last           : out PG_Wire.Types.Byte_Count;
       Status         : out PG_Data.Types.Data_Status)
+     with Post =>
+       (if Status = PG_Data.Types.Data_OK then
+          Last >= 41 and then Last <= Output'Length
+        else
+          Last = 0);
+
+   procedure Encode_Find_Vault_Item_By_ID
+     (Item_ID : Interfaces.Integer_64;
+      Output  : in out PG_Wire.Types.Octet_Array;
+      Last    : out PG_Wire.Types.Byte_Count;
+      Status  : out PG_Data.Types.Data_Status)
+     with Post =>
+       (if Status = PG_Data.Types.Data_OK then
+          Last >= 41 and then Last <= Output'Length
+        else
+          Last = 0);
+
+   procedure Encode_Count_Items_Filtered
+     (Owner    : String;
+      Min_Risk : Interfaces.Integer_32;
+      Output   : in out PG_Wire.Types.Octet_Array;
+      Last     : out PG_Wire.Types.Byte_Count;
+      Status   : out PG_Data.Types.Data_Status)
      with Post =>
        (if Status = PG_Data.Types.Data_OK then
           Last >= 41 and then Last <= Output'Length

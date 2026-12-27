@@ -274,9 +274,12 @@ is
       for I in 1 .. Req.Headers.Count loop
          pragma Loop_Invariant (Pos <= Out_Buf'Length);
          declare
-            F : constant HTTP2.HPACK.Field_Line := Req.Headers.Items (I);
+            Name : constant Octet_Array :=
+              HTTP2.HPACK.Field_Name (Req.Headers, I);
+            Val  : constant Octet_Array :=
+              HTTP2.HPACK.Field_Value (Req.Headers, I);
          begin
-            Append_Octets (Out_Buf, Pos, F.Name (1 .. F.Name_Len), OK);
+            Append_Octets (Out_Buf, Pos, Name, OK);
             if not OK then
                Status := Status_Buffer_Too_Small;
                return;
@@ -286,7 +289,7 @@ is
                Status := Status_Buffer_Too_Small;
                return;
             end if;
-            Append_Octets (Out_Buf, Pos, F.Value (1 .. F.Value_Len), OK);
+            Append_Octets (Out_Buf, Pos, Val, OK);
             if not OK then
                Status := Status_Buffer_Too_Small;
                return;
@@ -661,8 +664,15 @@ is
       end if;
       Line_Item.Value_Len := Val_Len;
 
-      P.Resp.Headers.Count := P.Resp.Headers.Count + 1;
-      P.Resp.Headers.Items (P.Resp.Headers.Count) := Line_Item;
+      declare
+         Add_OK : Boolean;
+      begin
+         HTTP2.HPACK.Try_Append_Field_Line (P.Resp.Headers, Line_Item, Add_OK);
+         if not Add_OK then
+            Fail_Parser (P, Status_Header_Too_Large);
+            return;
+         end if;
+      end;
    end Parse_Header_Line;
 
    procedure Finalize_Headers (P : in out HTTP1_Parser) is
