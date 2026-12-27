@@ -6,7 +6,6 @@ with Interfaces;
 with HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP_Client.Types;
-with JSON_Binder.Bounded_Strings;
 with App_Auth.Types;
 with App_Session_Management.Types;
 with HTTP2_Router.Types;    use HTTP2_Router.Types;
@@ -14,6 +13,8 @@ with HTTP2_Router.Dispatch; use HTTP2_Router.Dispatch;
 with HTTP2_Router.Pipeline; use HTTP2_Router.Pipeline;
 with HTTP2_Webserver.App;
 with HTTP2_Webserver.Config;
+with Vault_DTO;
+with Vault_Schema;
 
 package Vault_Handlers
   with SPARK_Mode => On
@@ -26,6 +27,9 @@ is
    Handler_Create_Item     : constant Handler_ID := 6;
    Handler_Admin_Audit     : constant Handler_ID := 7;
    Handler_Bookend_Blocked : constant Handler_ID := 8;
+   Handler_Get_Item        : constant Handler_ID := 9;
+   Handler_List_Items      : constant Handler_ID := 10;
+   Handler_Batch_Items     : constant Handler_ID := 11;
 
    Path_Schema_Validate : constant String := "/api/schema/validate";
    Path_OTP_Request     : constant String := "/api/auth/otp/request";
@@ -33,82 +37,38 @@ is
    Path_Logout          : constant String := "/api/auth/logout";
    Path_Me              : constant String := "/api/me";
    Path_Items           : constant String := "/api/items";
+   Path_Item_By_ID      : constant String := "/api/items/:id";
+   Path_Items_Batch     : constant String := "/api/items/batch";
    Path_Admin_Audit     : constant String := "/api/admin/audit";
    Path_Bookend_Blocked : constant String := "/api/blocked-by-bookend";
 
    Max_Demo_Body_Bytes : constant := 2_048;
-   Max_Email_Len       : constant := 128;
-   Max_Code_Len        : constant := 64;
-   Max_Title_Len       : constant := 128;
-   Max_Item_Body_Len   : constant := 512;
-   Max_Tag_Len         : constant := 32;
 
-   package Email_Strings is new JSON_Binder.Bounded_Strings
-     (Max_Length => Max_Email_Len);
+   package Email_Strings renames Vault_DTO.Email_Strings;
+   package Code_Strings renames Vault_DTO.Code_Strings;
+   package Title_Strings renames Vault_DTO.Title_Strings;
+   package Body_Strings renames Vault_DTO.Body_Strings;
+   package Tag_Strings renames Vault_DTO.Tag_Strings;
 
-   package Code_Strings is new JSON_Binder.Bounded_Strings
-     (Max_Length => Max_Code_Len);
+   subtype OTP_Request_DTO is Vault_DTO.OTP_Request_DTO;
+   Default_OTP_Request : OTP_Request_DTO renames
+     Vault_DTO.Default_OTP_Request_DTO;
 
-   package Title_Strings is new JSON_Binder.Bounded_Strings
-     (Max_Length => Max_Title_Len);
+   subtype OTP_Verify_DTO is Vault_DTO.OTP_Verify_DTO;
+   Default_OTP_Verify : OTP_Verify_DTO renames
+     Vault_DTO.Default_OTP_Verify_DTO;
 
-   package Body_Strings is new JSON_Binder.Bounded_Strings
-     (Max_Length => Max_Item_Body_Len);
+   subtype Create_Item_DTO is Vault_DTO.Create_Item_DTO;
+   Default_Create_Item : Create_Item_DTO renames
+     Vault_DTO.Default_Create_Item_DTO;
 
-   package Tag_Strings is new JSON_Binder.Bounded_Strings
-     (Max_Length => Max_Tag_Len);
+   subtype Enrich_Result_DTO is Vault_DTO.Enrich_Result_DTO;
+   Default_Enrich_Result : Enrich_Result_DTO renames
+     Vault_DTO.Default_Enrich_Result_DTO;
 
-   type OTP_Request_DTO is record
-      Email : Email_Strings.Bounded_String := Email_Strings.Empty_String;
-   end record;
-
-   Default_OTP_Request : constant OTP_Request_DTO :=
-     (Email => Email_Strings.Empty_String);
-
-   type OTP_Verify_DTO is record
-      Email : Email_Strings.Bounded_String := Email_Strings.Empty_String;
-      Code  : Code_Strings.Bounded_String  := Code_Strings.Empty_String;
-   end record;
-
-   Default_OTP_Verify : constant OTP_Verify_DTO :=
-     (Email => Email_Strings.Empty_String,
-      Code  => Code_Strings.Empty_String);
-
-   type Create_Item_DTO is record
-      Title                   : Title_Strings.Bounded_String :=
-        Title_Strings.Empty_String;
-      Body_Text               : Body_Strings.Bounded_String  :=
-        Body_Strings.Empty_String;
-      Priority                : Interfaces.Integer_64        := 3;
-      Simulate_Upstream_Error : Boolean                      := False;
-   end record;
-
-   Default_Create_Item : constant Create_Item_DTO :=
-     (Title                   => Title_Strings.Empty_String,
-      Body_Text               => Body_Strings.Empty_String,
-      Priority                => 3,
-      Simulate_Upstream_Error => False);
-
-   type Enrich_Result_DTO is record
-      Served_By      : Tag_Strings.Bounded_String   :=
-        Tag_Strings.Empty_String;
-      Subject        : Email_Strings.Bounded_String :=
-        Email_Strings.Empty_String;
-      Title          : Title_Strings.Bounded_String :=
-        Title_Strings.Empty_String;
-      Enrichment_Tag : Tag_Strings.Bounded_String   :=
-        Tag_Strings.Empty_String;
-      Risk_Score     : Interfaces.Integer_64        := 0;
-      Word_Count     : Interfaces.Integer_64        := 0;
-   end record;
-
-   Default_Enrich_Result : constant Enrich_Result_DTO :=
-     (Served_By      => Tag_Strings.Empty_String,
-      Subject        => Email_Strings.Empty_String,
-      Title          => Title_Strings.Empty_String,
-      Enrichment_Tag => Tag_Strings.Empty_String,
-      Risk_Score     => 0,
-      Word_Count     => 0);
+   subtype Batch_Items_DTO is Vault_DTO.Batch_Items_DTO;
+   Default_Batch_Items : Batch_Items_DTO renames
+     Vault_DTO.Default_Batch_Items_DTO;
 
    procedure Build_Vault_Routes (Table : out Route_Table);
 
@@ -243,6 +203,53 @@ is
       Item        : Create_Item_DTO;
       Enriched    : Enrich_Result_DTO;
       Trace       : Execution_Trace;
+      Head_Only   : Boolean;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code)
+     with Pre  => Body_Buf'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
+          Post => Body_Len <= Body_Buf'Length;
+
+   procedure Parse_Batch_Items
+     (Head            : Request_Head;
+      Request_Body    : HTTP2.Types.Octet_Array;
+      Body_Overflowed : Boolean;
+      DTO             : out Batch_Items_DTO;
+      OK              : out Boolean;
+      Err_Headers     : out HTTP2.HPACK.Field_List;
+      Err_Body        : out HTTP2.Types.Octet_Array;
+      Err_Body_Len    : out Natural;
+      HTTP_Status     : out HTTP_Status_Code)
+     with Pre  => Err_Body'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
+          Post => Err_Body_Len <= Err_Body'Length;
+
+   procedure Write_Item_Found_Response
+     (Row         : Vault_Schema.Vault_Item_Row;
+      Head_Only   : Boolean;
+      Headers     : out HTTP2.HPACK.Field_List;
+      Body_Buf    : out HTTP2.Types.Octet_Array;
+      Body_Len    : out Natural;
+      HTTP_Status : out HTTP_Status_Code)
+     with Pre  => Body_Buf'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
+          Post => Body_Len <= Body_Buf'Length;
+
+   procedure Write_Items_Query_Response
+     (Min_Risk       : Interfaces.Integer_32;
+      Limit_Val      : Interfaces.Integer_64;
+      Matching_Count : Interfaces.Integer_64;
+      Head_Only      : Boolean;
+      Headers        : out HTTP2.HPACK.Field_List;
+      Body_Buf       : out HTTP2.Types.Octet_Array;
+      Body_Len       : out Natural;
+      HTTP_Status    : out HTTP_Status_Code)
+     with Pre  => Body_Buf'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
+          Post => Body_Len <= Body_Buf'Length;
+
+   procedure Write_Batch_Items_Response
+     (Committed   : Boolean;
+      First_ID    : Interfaces.Integer_64;
+      Second_ID   : Interfaces.Integer_64;
       Head_Only   : Boolean;
       Headers     : out HTTP2.HPACK.Field_List;
       Body_Buf    : out HTTP2.Types.Octet_Array;

@@ -238,9 +238,8 @@ is
 
       for I in 1 .. Fields.Count loop
          declare
-            F    : Field_Line renames Fields.Items (I);
-            Name : Octet_Array renames F.Name (1 .. F.Name_Len);
-            Val  : Octet_Array renames F.Value (1 .. F.Value_Len);
+            Name : constant Octet_Array := Field_Name (Fields, I);
+            Val  : constant Octet_Array := Field_Value (Fields, I);
          begin
             if not Is_Valid_Field_Name (Name, Allow_Leading_Colon => True)
               or else not Is_Valid_Field_Value (Val)
@@ -250,7 +249,7 @@ is
                return;
             end if;
 
-            if Name (1) = 16#3A# then
+            if Name (Name'First) = 16#3A# then
                if Seen_Regular then
                   Status := Make_Stream_Error (Stream, Err_Protocol_Error);
                   return;
@@ -314,9 +313,7 @@ is
                elsif Octets_Equal_String (Name, "host") then
                   if Seen_Host
                     and then not Octets_Equal_Ignore_ASCII_Case
-                                   (Fields.Items (Host_Idx).Value
-                                      (1 .. Fields.Items (Host_Idx).Value_Len),
-                                    Val)
+                                   (Field_Value (Fields, Host_Idx), Val)
                   then
                      Status := Make_Stream_Error (Stream, Err_Protocol_Error);
                      return;
@@ -346,7 +343,7 @@ is
          if Seen_Scheme
            or else Seen_Path
            or else not Seen_Authority
-           or else Fields.Items (Auth_Idx).Value_Len = 0
+           or else Field_Value_Len (Fields, Auth_Idx) = 0
          then
             Status := Make_Stream_Error (Stream, Err_Protocol_Error);
             return;
@@ -354,7 +351,7 @@ is
       else
          if not Seen_Scheme
            or else not Seen_Path
-           or else Fields.Items (Path_Idx).Value_Len = 0
+           or else Field_Value_Len (Fields, Path_Idx) = 0
          then
             Status := Make_Stream_Error (Stream, Err_Protocol_Error);
             return;
@@ -363,10 +360,9 @@ is
          if Is_HTTP_Scheme then
             declare
                Path_Val : constant Octet_Array :=
-                 Fields.Items (Path_Idx).Value
-                   (1 .. Fields.Items (Path_Idx).Value_Len);
+                 Field_Value (Fields, Path_Idx);
             begin
-               if Path_Val (1) /= 16#2F#
+               if Path_Val (Path_Val'First) /= 16#2F#
                  and then not (Is_Options
                                and then Octets_Equal_String (Path_Val, "*"))
                then
@@ -376,9 +372,7 @@ is
             end;
 
             if Seen_Authority
-              and then Contains_At_Sign
-                         (Fields.Items (Auth_Idx).Value
-                            (1 .. Fields.Items (Auth_Idx).Value_Len))
+              and then Contains_At_Sign (Field_Value (Fields, Auth_Idx))
             then
                Status := Make_Stream_Error (Stream, Err_Protocol_Error);
                return;
@@ -388,10 +382,8 @@ is
 
       if Seen_Authority and then Seen_Host then
          if not Octets_Equal_Ignore_ASCII_Case
-                  (Fields.Items (Auth_Idx).Value
-                     (1 .. Fields.Items (Auth_Idx).Value_Len),
-                   Fields.Items (Host_Idx).Value
-                     (1 .. Fields.Items (Host_Idx).Value_Len))
+                  (Field_Value (Fields, Auth_Idx),
+                   Field_Value (Fields, Host_Idx))
          then
             Status := Make_Stream_Error (Stream, Err_Protocol_Error);
             return;
@@ -431,9 +423,8 @@ is
 
       for I in 1 .. Fields.Count loop
          declare
-            F    : Field_Line renames Fields.Items (I);
-            Name : Octet_Array renames F.Name (1 .. F.Name_Len);
-            Val  : Octet_Array renames F.Value (1 .. F.Value_Len);
+            Name : constant Octet_Array := Field_Name (Fields, I);
+            Val  : constant Octet_Array := Field_Value (Fields, I);
          begin
             if not Is_Valid_Field_Name (Name, Allow_Leading_Colon => True)
               or else not Is_Valid_Field_Value (Val)
@@ -443,7 +434,7 @@ is
                return;
             end if;
 
-            if Name (1) = 16#3A# then
+            if Name (Name'First) = 16#3A# then
                if Seen_Regular
                  or else Seen_Status
                  or else not Octets_Equal_String (Name, ":status")
@@ -507,9 +498,8 @@ is
 
       for I in 1 .. Fields.Count loop
          declare
-            F    : Field_Line renames Fields.Items (I);
-            Name : Octet_Array renames F.Name (1 .. F.Name_Len);
-            Val  : Octet_Array renames F.Value (1 .. F.Value_Len);
+            Name : constant Octet_Array := Field_Name (Fields, I);
+            Val  : constant Octet_Array := Field_Value (Fields, I);
          begin
             if not Is_Valid_Field_Name (Name, Allow_Leading_Colon => False)
               or else not Is_Valid_Field_Value (Val)
@@ -539,8 +529,8 @@ is
       for I in 1 .. Fields.Count loop
          pragma Loop_Invariant (Pos <= Output'Length);
          declare
-            F    : Field_Line renames Fields.Items (I);
-            Name : Octet_Array renames F.Name (1 .. F.Name_Len);
+            Name : constant Octet_Array := Field_Name (Fields, I);
+            Val  : constant Octet_Array := Field_Value (Fields, I);
          begin
             if Octets_Equal_String (Name, "cookie") then
                if Have_First then
@@ -553,14 +543,14 @@ is
                   Pos := Pos + 2;
                end if;
 
-               if Output'Length - Pos < F.Value_Len then
+               if Output'Length - Pos < Val'Length then
                   OK := False;
                   return;
                end if;
-               for J in 1 .. F.Value_Len loop
-                  Output (Output'First + Pos + J - 1) := F.Value (J);
+               for J in 0 .. Val'Length - 1 loop
+                  Output (Output'First + Pos + J) := Val (Val'First + J);
                end loop;
-               Pos        := Pos + F.Value_Len;
+               Pos        := Pos + Val'Length;
                Have_First := True;
             end if;
          end;

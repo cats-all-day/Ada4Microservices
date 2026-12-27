@@ -192,12 +192,32 @@ is
      (Target : in out HTTP2.HPACK.Field_List;
       Extra  : HTTP2.HPACK.Field_List)
    is
+      Base : constant HTTP2.HPACK.Arena_Length_Type := Target.Arena_Len;
    begin
+      for I in 1 .. Extra.Arena_Len loop
+         Target.Arena (Base + I) := Extra.Arena (I);
+      end loop;
+      Target.Arena_Len := Base + Extra.Arena_Len;
+
       for I in 1 .. Extra.Count loop
          pragma Loop_Invariant
            (Target.Count = Target'Loop_Entry.Count + I - 1);
+         pragma Loop_Invariant
+           (Target.Arena_Len = Base + Extra.Arena_Len);
          Target.Count := Target.Count + 1;
-         Target.Items (Target.Count) := Extra.Items (I);
+         declare
+            S : HTTP2.HPACK.Field_Span renames Extra.Spans (I);
+         begin
+            if HTTP2.HPACK.Span_Valid (S, Extra.Arena_Len) then
+               Target.Spans (Target.Count) :=
+                 (Name_Offset  => Base + S.Name_Offset,
+                  Name_Len     => S.Name_Len,
+                  Value_Offset => Base + S.Value_Offset,
+                  Value_Len    => S.Value_Len);
+            else
+               Target.Spans (Target.Count) := HTTP2.HPACK.Empty_Field_Span;
+            end if;
+         end;
       end loop;
    end Append_Extra_Headers;
 

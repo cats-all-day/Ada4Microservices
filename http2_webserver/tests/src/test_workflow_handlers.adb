@@ -36,12 +36,10 @@ is
       Next.Kind        := Action_Respond;
       Next.HTTP_Status := Status_Code;
       Next.Resp_Headers := HTTP2.HPACK.Empty_Field_List;
-      Next.Resp_Headers.Count := 2;
-      Next.Resp_Headers.Items (1) :=
-        HTTP2.HPACK.Make_Field_From_String
-          (":status", Img (Img'First + 1 .. Img'Last));
-      Next.Resp_Headers.Items (2) :=
-        HTTP2.HPACK.Make_Field_From_String ("content-type", "text/plain");
+      HTTP2.HPACK.Append_Field_String
+        (Next.Resp_Headers, ":status", Img (Img'First + 1 .. Img'Last));
+      HTTP2.HPACK.Append_Field_String
+        (Next.Resp_Headers, "content-type", "text/plain");
       Resp_Body := [others => 0];
       for I in 0 .. Text'Length - 1 loop
          Resp_Body (Resp_Body'First + I) :=

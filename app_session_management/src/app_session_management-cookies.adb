@@ -42,20 +42,20 @@ is
    end Name_Matches_Slice;
 
    function Is_Cookie_Header_Name
-     (Item : HTTP2.HPACK.Field_Line) return Boolean;
+     (Name : HTTP2.Types.Octet_Array) return Boolean;
 
    function Is_Cookie_Header_Name
-     (Item : HTTP2.HPACK.Field_Line) return Boolean
+     (Name : HTTP2.Types.Octet_Array) return Boolean
    is
       Cookie_Name : constant String := "cookie";
    begin
-      if Item.Name_Len /= Cookie_Name'Length then
+      if Name'Length /= Cookie_Name'Length then
          return False;
       end if;
 
-      for I in 1 .. Cookie_Name'Length loop
-         if Item.Name (I) /=
-           HTTP2.Types.Octet (Character'Pos (Cookie_Name (I)))
+      for I in 0 .. Cookie_Name'Length - 1 loop
+         if Name (Name'First + I) /=
+           HTTP2.Types.Octet (Character'Pos (Cookie_Name (1 + I)))
          then
             return False;
          end if;
@@ -506,18 +506,18 @@ is
             else
               Found_Tok.Length = 0);
 
-         if Is_Cookie_Header_Name (Fields.Items (I)) then
+         if Is_Cookie_Header_Name (HTTP2.HPACK.Field_Name (Fields, I)) then
             declare
-               V_Len  : constant HTTP2.HPACK.Field_Value_Length :=
-                 Fields.Items (I).Value_Len;
+               Val    : constant HTTP2.Types.Octet_Array :=
+                 HTTP2.HPACK.Field_Value (Fields, I);
+               V_Len  : constant HTTP2.HPACK.Field_Value_Length := Val'Length;
                PG_Val : Crypto.Types.Octet_Array (1 .. V_Len) :=
                  [others => 0];
                Cur_T  : Bounded_Token;
                Cur_S  : Session_Status;
             begin
                if V_Len > 0 then
-                  Copy_HTTP2_To_Crypto
-                    (Fields.Items (I).Value (1 .. V_Len), PG_Val, V_Len);
+                  Copy_HTTP2_To_Crypto (Val, PG_Val, V_Len);
                end if;
 
                Parse_Cookie_Header (PG_Val, Target_Name, Cur_T, Cur_S);
@@ -661,10 +661,8 @@ is
          H2_Name (I) := HTTP2.Types.Octet (Character'Pos (Name_Str (I)));
       end loop;
       Copy_Crypto_To_HTTP2 (Header.Data (1 .. Header.Length), H2_Val,
-                        Header.Length);
-      Fields.Count := Fields.Count + 1;
-      Fields.Items (Fields.Count) :=
-        HTTP2.HPACK.Make_Field_Line (H2_Name, H2_Val);
+                            Header.Length);
+      HTTP2.HPACK.Append_Field (Fields, H2_Name, H2_Val);
    end Append_Set_Cookie_Header;
 
 end App_Session_Management.Cookies;

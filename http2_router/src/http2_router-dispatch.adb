@@ -41,7 +41,8 @@ is
          Max_Body_Bytes  => Max_Request_Body_Size,
          Allowed_Methods => No_Methods,
          Auth_Policy     => Default_Deny_Policy,
-         Pipeline        => Default_Route_Pipeline);
+         Pipeline        => Default_Route_Pipeline,
+         Params          => Empty_Path_Params);
 
       if Path_Too_Long then
          Result.Outcome     := Match_URI_Too_Long;
@@ -77,16 +78,26 @@ is
                Path_Hit := True;
                Allowed  := Union_Methods (Allowed, Item.Methods);
                if Allows_Method (Item.Methods, Method) then
-                  Result :=
-                    (Outcome         => Match_OK,
-                     HTTP_Status     => Status_200_OK,
-                     Matched_Index   => I,
-                     Target          => Item.Target,
-                     Handler         => Item.Handler,
-                     Max_Body_Bytes  => Item.Max_Body_Bytes,
-                     Allowed_Methods => Item.Methods,
-                     Auth_Policy     => Item.Auth_Policy,
-                     Pipeline        => Item.Pipeline);
+                  declare
+                     Extracted : Path_Params := Empty_Path_Params;
+                     Ignored   : Boolean;
+                  begin
+                     if Item.Match_Kind = Match_Template then
+                        Extract_Path_Params
+                          (Item.Pattern, Path, Extracted, Ignored);
+                     end if;
+                     Result :=
+                       (Outcome         => Match_OK,
+                        HTTP_Status     => Status_200_OK,
+                        Matched_Index   => I,
+                        Target          => Item.Target,
+                        Handler         => Item.Handler,
+                        Max_Body_Bytes  => Item.Max_Body_Bytes,
+                        Allowed_Methods => Item.Methods,
+                        Auth_Policy     => Item.Auth_Policy,
+                        Pipeline        => Item.Pipeline,
+                        Params          => Extracted);
+                  end;
                   return;
                end if;
             end if;
@@ -103,7 +114,8 @@ is
             Max_Body_Bytes  => Max_Request_Body_Size,
             Allowed_Methods => Allowed,
             Auth_Policy     => Default_Deny_Policy,
-            Pipeline        => Default_Route_Pipeline);
+            Pipeline        => Default_Route_Pipeline,
+            Params          => Empty_Path_Params);
       end if;
    end Match_Route;
 

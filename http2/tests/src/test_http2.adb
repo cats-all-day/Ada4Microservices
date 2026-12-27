@@ -573,33 +573,81 @@ procedure Test_HTTP2 is
       begin
          Decode_Field_Block (Dec_Ctx, C41, Out_List, Stat);
          Assert (Is_OK (Stat) and then Out_List.Count = 4
-                 and then Field_Equals (Out_List.Items (1), ":method", "GET")
+                 and then Field_List_Valid (Out_List)
                  and then Field_Equals
-                            (Out_List.Items (4), ":authority",
+                            (Get_Field_Line (Out_List, 1), ":method", "GET")
+                 and then Field_Equals
+                            (Get_Field_Line (Out_List, 4), ":authority",
                              "www.example.com")
                  and then Dec_Ctx.Count = 1
                  and then Dec_Ctx.Current_Size = 57,
                  "HPACK decoded C.4.1 + inserted dynamic entry (57 bytes)");
       end;
 
+      --  Compact arena footprints & overflow guard
+      Assert (Field_List'Size / 8 <= 20_480,
+              "Compact Field_List fits in <= 20 KB (was ~278 KB)");
+      Assert (HPACK_Context'Size / 8 <= 12_288,
+              "Compact HPACK_Context fits in <= 12 KB (was ~558 KB)");
+      Assert (Connection'Size / 8 <= 96_000,
+              "Compact HTTP2.Connection fits in <= 96 KB (was ~1.17 MB)");
+
+      --  HPACK dynamic table circular arena wrap-around & eviction test
+      declare
+         Wrap_Ctx : HPACK_Context := Init_Context;
+         Hit_Item : Field_Line;
+         Val_Str  : String (1 .. 500) := [others => 'z'];
+      begin
+         for K in 1 .. 30 loop
+            Val_Str (1) := Character'Val (Character'Pos ('a') + (K mod 26));
+            Insert_Dynamic
+              (Wrap_Ctx, Make_Field_From_String ("x-wrap-hdr", Val_Str));
+         end loop;
+         --  30 * 510 = 15,300 raw bytes inserted (nearly 2x 8 KB ring wrap)
+         Lookup_Indexed (Wrap_Ctx, UInt32 (Static_Table_Size + 1),
+                         Hit_Item, Stat);
+         Val_Str (1) := Character'Val (Character'Pos ('a') + (30 mod 26));
+         Assert (Is_OK (Stat)
+                 and then Field_Equals (Hit_Item, "x-wrap-hdr", Val_Str),
+                 "HPACK dynamic ring buffer wrap-around preserves latest");
+      end;
+      declare
+         Arena_FL  : Field_List := Empty_Field_List;
+         Big_Val   : constant Octet_Array (1 .. Max_Field_Value_Len) :=
+           [others => 16#61#];
+         Name_Octs : constant Octet_Array (1 .. 6) :=
+           [16#78#, 16#2D#, 16#62#, 16#69#, 16#67#, 16#31#];
+         Add_OK    : Boolean;
+      begin
+         for K in 1 .. 3 loop
+            Try_Append_Field (Arena_FL, Name_Octs, Big_Val, Add_OK);
+            Assert (Add_OK, "Arena accepts 4KB field " & K'Image);
+         end loop;
+         --  3 * 4102 = 12306 used; 4102 left -> 4th fits (16408 > 16384 -> no)
+         Try_Append_Field (Arena_FL, Name_Octs, Big_Val, Add_OK);
+         Assert (not Add_OK and then Arena_FL.Count = 3
+                 and then Field_List_Valid (Arena_FL),
+                 "Arena rejects field exceeding 16 KB arena budget");
+      end;
+
       --  Round-trip encode -> decode with dynamic table reuse
-      Req_List.Count := 5;
-      Req_List.Items (1) := Make_Field_From_String (":method", "GET");
-      Req_List.Items (2) := Make_Field_From_String (":scheme", "https");
-      Req_List.Items (3) := Make_Field_From_String (":path", "/hello");
-      Req_List.Items (4) :=
-        Make_Field_From_String (":authority", "spark.example.com");
-      Req_List.Items (5) :=
-        Make_Field_From_String ("x-custom", "verified-value");
+      Req_List := Empty_Field_List;
+      Append_Field_String (Req_List, ":method", "GET");
+      Append_Field_String (Req_List, ":scheme", "https");
+      Append_Field_String (Req_List, ":path", "/hello");
+      Append_Field_String (Req_List, ":authority", "spark.example.com");
+      Append_Field_String (Req_List, "x-custom", "verified-value");
 
       Dec_Ctx := Init_Context;
       Encode_Field_Block (Enc_Ctx, Req_List, True, Buf, Out_Len, OK);
       Assert (OK and then Out_Len > 0, "HPACK encoded request");
       Decode_Field_Block (Dec_Ctx, Buf (0 .. Out_Len - 1), Out_List, Stat);
       Assert (Is_OK (Stat) and then Out_List.Count = 5
-              and then Field_Equals (Out_List.Items (3), ":path", "/hello")
               and then Field_Equals
-                         (Out_List.Items (5), "x-custom", "verified-value"),
+                         (Get_Field_Line (Out_List, 3), ":path", "/hello")
+              and then Field_Equals
+                         (Get_Field_Line (Out_List, 5), "x-custom",
+                          "verified-value"),
               "HPACK encode->decode round-trip");
 
       --  RFC 9113 Section 4.3.1: mandatory Dynamic Table Size Update
@@ -627,57 +675,82 @@ procedure Test_HTTP2 is
       OK       : Boolean;
    begin
       --  Valid GET request (Section 8.8.1)
-      FL.Count := 5;
-      FL.Items (1) := Make_Field_From_String (":method", "GET");
-      FL.Items (2) := Make_Field_From_String (":scheme", "https");
-      FL.Items (3) := Make_Field_From_String (":authority", "example.org");
-      FL.Items (4) := Make_Field_From_String (":path", "/resource");
-      FL.Items (5) := Make_Field_From_String ("host", "Example.ORG");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "host", "Example.ORG");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Is_OK (Stat) and then not Req_Info.Is_Connect,
               "Valid GET with case-insensitive matching Host");
 
       --  Host vs :authority mismatch rejected
-      FL.Items (5) := Make_Field_From_String ("host", "other.org");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "host", "other.org");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "Host differing from :authority rejected");
 
       --  Uppercase header name & connection-specific headers rejected
-      FL.Items (5) := Make_Field_From_String ("X-Bad", "1");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "X-Bad", "1");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "Uppercase field name rejected");
 
-      FL.Items (5) := Make_Field_From_String ("connection", "keep-alive");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "connection", "keep-alive");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "Connection header rejected");
 
-      FL.Items (5) := Make_Field_From_String ("te", "gzip");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "te", "gzip");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "TE other than trailers rejected");
 
-      FL.Items (5) := Make_Field_From_String ("te", "trailers");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, ":authority", "example.org");
+      Append_Field_String (FL, ":path", "/resource");
+      Append_Field_String (FL, "te", "trailers");
       Validate_Request_Headers (FL, False, 1, Req_Info, Stat);
       Assert (Is_OK (Stat), "TE: trailers allowed");
 
       --  Pseudo-header after regular field rejected
-      FL.Count := 5;
-      FL.Items (1) := Make_Field_From_String (":method", "GET");
-      FL.Items (2) := Make_Field_From_String (":scheme", "https");
-      FL.Items (3) := Make_Field_From_String ("accept", "*/*");
-      FL.Items (4) := Make_Field_From_String (":path", "/");
-      FL.Items (5) := Make_Field_From_String (":authority", "example.org");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "GET");
+      Append_Field_String (FL, ":scheme", "https");
+      Append_Field_String (FL, "accept", "*/*");
+      Append_Field_String (FL, ":path", "/");
+      Append_Field_String (FL, ":authority", "example.org");
       Validate_Request_Headers (FL, False, 3, Req_Info, Stat);
       Assert (Stat = Make_Stream_Error (3, Err_Protocol_Error),
               "Pseudo-header after regular header rejected");
 
       --  CONNECT method rules (Section 8.5)
-      FL.Count := 2;
-      FL.Items (1) := Make_Field_From_String (":method", "CONNECT");
-      FL.Items (2) := Make_Field_From_String (":authority", "proxy:443");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":method", "CONNECT");
+      Append_Field_String (FL, ":authority", "proxy:443");
       Validate_Request_Headers (FL, False, 5, Req_Info, Stat);
       Assert (Is_OK (Stat) and then Req_Info.Is_Connect,
               "Valid CONNECT request accepted");
@@ -686,8 +759,8 @@ procedure Test_HTTP2 is
               "PUSH_PROMISE with CONNECT rejected");
 
       --  Response validation: 100, 101, 204, 200
-      FL.Count := 1;
-      FL.Items (1) := Make_Field_From_String (":status", "100");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":status", "100");
       Validate_Response_Headers (FL, False, 1, Rsp_Info, Stat);
       Assert (Is_OK (Stat) and then Rsp_Info.Is_Informational,
               "100 Continue without END_STREAM accepted");
@@ -695,19 +768,21 @@ procedure Test_HTTP2 is
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "100 Continue with END_STREAM rejected");
 
-      FL.Items (1) := Make_Field_From_String (":status", "101");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":status", "101");
       Validate_Response_Headers (FL, False, 1, Rsp_Info, Stat);
       Assert (Stat = Make_Stream_Error (1, Err_Protocol_Error),
               "101 Switching Protocols rejected");
 
-      FL.Items (1) := Make_Field_From_String (":status", "204");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, ":status", "204");
       Validate_Response_Headers (FL, True, 1, Rsp_Info, Stat);
       Assert (Is_OK (Stat) and then Rsp_Info.No_Content_Status,
               "204 sets No_Content_Status");
 
       --  Trailers validation (Section 8.1)
-      FL.Count := 1;
-      FL.Items (1) := Make_Field_From_String ("foo", "bar");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, "foo", "bar");
       Validate_Trailers (FL, True, 1, Stat);
       Assert (Is_OK (Stat), "Valid trailer with END_STREAM accepted");
       Validate_Trailers (FL, False, 1, Stat);
@@ -715,10 +790,10 @@ procedure Test_HTTP2 is
               "Trailer without END_STREAM rejected");
 
       --  Cookie recombination (Section 8.2.3)
-      FL.Count := 3;
-      FL.Items (1) := Make_Field_From_String ("cookie", "a=b");
-      FL.Items (2) := Make_Field_From_String ("cookie", "c=d");
-      FL.Items (3) := Make_Field_From_String ("cookie", "e=f");
+      FL := Empty_Field_List;
+      Append_Field_String (FL, "cookie", "a=b");
+      Append_Field_String (FL, "cookie", "c=d");
+      Append_Field_String (FL, "cookie", "e=f");
       Combine_Cookie_Headers (FL, Cookies, Out_Len, OK);
       Assert (OK and then Out_Len = 13
               and then Octets_Equal_String
@@ -855,11 +930,11 @@ procedure Test_HTTP2 is
       Assert (Saw = Event_Settings_Ack, "Server received client SETTINGS ACK");
 
       --  2. GET request + 100 Continue + 200 OK with Content-Length + DATA
-      Req.Count := 4;
-      Req.Items (1) := Make_Field_From_String (":method", "GET");
-      Req.Items (2) := Make_Field_From_String (":scheme", "https");
-      Req.Items (3) := Make_Field_From_String (":authority", "example.org");
-      Req.Items (4) := Make_Field_From_String (":path", "/hello");
+      Req := Empty_Field_List;
+      Append_Field_String (Req, ":method", "GET");
+      Append_Field_String (Req, ":scheme", "https");
+      Append_Field_String (Req, ":authority", "example.org");
+      Append_Field_String (Req, ":path", "/hello");
       Queue_Request_Headers (Cli, 1, Req, True, True, Stat);
       Assert (Is_OK (Stat), "Client queued GET on stream 1");
       Pump_All (Cli, Srv, 0, Saw);
@@ -868,8 +943,8 @@ procedure Test_HTTP2 is
               "Server decoded GET on stream 1");
 
       --  Interim 100 Continue
-      Rsp.Count := 1;
-      Rsp.Items (1) := Make_Field_From_String (":status", "100");
+      Rsp := Empty_Field_List;
+      Append_Field_String (Rsp, ":status", "100");
       Queue_Response_Headers (Srv, 1, Rsp, False, True, Stat);
       Assert (Is_OK (Stat), "Server queued 100 Continue");
       Pump_All (Srv, Cli, 0, Saw);
@@ -877,9 +952,9 @@ procedure Test_HTTP2 is
               "Client received 100 Continue");
 
       --  Final 200 OK + DATA (5 bytes)
-      Rsp.Count := 2;
-      Rsp.Items (1) := Make_Field_From_String (":status", "200");
-      Rsp.Items (2) := Make_Field_From_String ("content-length", "5");
+      Rsp := Empty_Field_List;
+      Append_Field_String (Rsp, ":status", "200");
+      Append_Field_String (Rsp, "content-length", "5");
       Queue_Response_Headers (Srv, 1, Rsp, False, True, Stat);
       Assert (Is_OK (Stat), "Server queued 200 OK");
       Queue_Data (Srv, 1, Body_Data, True, Stat);
@@ -906,12 +981,11 @@ procedure Test_HTTP2 is
       Pump_All (Cli, Srv, 0, Saw);
       Assert (Saw = Event_Headers_Received, "Server received stream 3");
 
-      Push_Req.Count := 4;
-      Push_Req.Items (1) := Make_Field_From_String (":method", "GET");
-      Push_Req.Items (2) := Make_Field_From_String (":scheme", "https");
-      Push_Req.Items (3) :=
-        Make_Field_From_String (":authority", "example.org");
-      Push_Req.Items (4) := Make_Field_From_String (":path", "/style.css");
+      Push_Req := Empty_Field_List;
+      Append_Field_String (Push_Req, ":method", "GET");
+      Append_Field_String (Push_Req, ":scheme", "https");
+      Append_Field_String (Push_Req, ":authority", "example.org");
+      Append_Field_String (Push_Req, ":path", "/style.css");
       Queue_Push_Promise (Srv, 3, 2, Push_Req, True, Stat);
       Assert (Is_OK (Stat), "Server queued PUSH_PROMISE for stream 2");
       Pump_All (Srv, Cli, 0, Saw);

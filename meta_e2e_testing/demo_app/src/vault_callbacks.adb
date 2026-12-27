@@ -3,6 +3,7 @@
 with Ada.Environment_Variables;
 with HTTP_Client.Types;
 with HTTP2_Router.Auth;
+with HTTP2_Router.Params;
 with PG_Data.Types;
 with App_Auth.Principal;
 with App_Session_Management.Tokens;
@@ -40,6 +41,13 @@ is
    Tag_Session_Revoke  : constant Interfaces.Unsigned_32 := 8;
    Tag_Item_Insert     : constant Interfaces.Unsigned_32 := 9;
    Tag_Admin_Count     : constant Interfaces.Unsigned_32 := 10;
+   Tag_Item_Get        : constant Interfaces.Unsigned_32 := 11;
+   Tag_Items_List      : constant Interfaces.Unsigned_32 := 12;
+   Tag_Tx_Begin        : constant Interfaces.Unsigned_32 := 13;
+   Tag_Tx_Insert_1     : constant Interfaces.Unsigned_32 := 14;
+   Tag_Tx_Insert_2     : constant Interfaces.Unsigned_32 := 15;
+   Tag_Tx_Commit       : constant Interfaces.Unsigned_32 := 16;
+   Tag_Tx_Rollback     : constant Interfaces.Unsigned_32 := 17;
 
    HTTP_Tag_Mailpit    : constant Interfaces.Unsigned_32 := 101;
    HTTP_Tag_Enrichment : constant Interfaces.Unsigned_32 := 102;
@@ -315,6 +323,80 @@ is
          Next.Proto_Pref  := Force_HTTP_2;
          Next.Timeout_Ms  := 3_000;
          Next.Request_Tag := HTTP_Tag_Enrichment;
+      elsif Ctx.Match.Handler = Vault_Handlers.Handler_Get_Item then
+         declare
+            Item_ID : Interfaces.Integer_64;
+            Found   : Boolean;
+            Valid   : Boolean;
+         begin
+            HTTP2_Router.Params.Parse_Path_Param_Int64
+              (Ctx.Match.Params, "id", Item_ID, Found, Valid);
+            if not Found or else not Valid or else Item_ID <= 0 then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_400_Bad_Request,
+                  "invalid_item_id", Head_Only, Next, Resp_Body);
+               return;
+            end if;
+            Vault_Schema.Encode_Find_Vault_Item_By_ID
+              (Item_ID, PG_Query, Next.PG_Query_Len, D_Stat);
+            if D_Stat /= PG_Data.Types.Data_OK then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+                  "db_encode_failed", Head_Only, Next, Resp_Body);
+               return;
+            end if;
+            Next.Kind      := Action_Query_DB;
+            Next.Query_Tag := Tag_Item_Get;
+         end;
+      elsif Ctx.Match.Handler = Vault_Handlers.Handler_List_Items then
+         declare
+            QP        : HTTP2_Router.Params.Query_Params;
+            Trunc     : Boolean;
+            Val_64    : Interfaces.Integer_64;
+            Found     : Boolean;
+            Valid     : Boolean;
+         begin
+            Ctx.Query_Min_Risk := 0;
+            Ctx.Query_Limit    := 20;
+            HTTP2_Router.Params.Parse_Request_Query (Ctx.Head, QP, Trunc);
+            pragma Unreferenced (Trunc);
+            HTTP2_Router.Params.Find_Query_Int64
+              (QP, "min_risk", Val_64, Found, Valid);
+            if Found then
+               if not Valid or else Val_64 < 0 or else Val_64 > 1_000 then
+                  Fail_JSON
+                    (HTTP2_Router.Types.Status_400_Bad_Request,
+                     "invalid_min_risk", Head_Only, Next, Resp_Body);
+                  return;
+               end if;
+               Ctx.Query_Min_Risk := Interfaces.Integer_32 (Val_64);
+            end if;
+            HTTP2_Router.Params.Find_Query_Int64
+              (QP, "limit", Val_64, Found, Valid);
+            if Found then
+               if not Valid or else Val_64 < 1 or else Val_64 > 100 then
+                  Fail_JSON
+                    (HTTP2_Router.Types.Status_400_Bad_Request,
+                     "invalid_limit", Head_Only, Next, Resp_Body);
+                  return;
+               end if;
+               Ctx.Query_Limit := Val_64;
+            end if;
+            Vault_Schema.Encode_Count_Items_Filtered
+              (Subject_To_String (Ctx.Principal_Subject),
+               Ctx.Query_Min_Risk, PG_Query, Next.PG_Query_Len, D_Stat);
+            if D_Stat /= PG_Data.Types.Data_OK then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+                  "db_encode_failed", Head_Only, Next, Resp_Body);
+               return;
+            end if;
+            Next.Kind      := Action_Query_DB;
+            Next.Query_Tag := Tag_Items_List;
+         end;
+      elsif Ctx.Match.Handler = Vault_Handlers.Handler_Batch_Items then
+         Next.Kind      := Action_Tx_Begin;
+         Next.Query_Tag := Tag_Tx_Begin;
       else
          Fail_JSON
            (HTTP2_Router.Types.Status_404_Not_Found,
@@ -475,6 +557,25 @@ is
          begin
             Vault_Handlers.Parse_Create_Item
               (Head, Request_Body, Body_Overflowed, Ctx.Item_Req, OK,
+               Ctx.Precheck_Headers, Err_Buf, Err_Len, Ctx.Precheck_Status);
+            Ctx.Item_Precheck_OK := OK;
+            if not OK then
+               Ctx.Precheck_Body_Len :=
+                 Natural'Min (Err_Len, Ctx.Precheck_Body'Length);
+               if Ctx.Precheck_Body_Len > 0 then
+                  Ctx.Precheck_Body (1 .. Ctx.Precheck_Body_Len) :=
+                    Err_Buf (1 .. Ctx.Precheck_Body_Len);
+               end if;
+            end if;
+         end;
+      elsif Match.Handler = Vault_Handlers.Handler_Batch_Items then
+         declare
+            Err_Buf : HTTP2.Types.Octet_Array
+              (1 .. HTTP2_Webserver.App.Max_JSON_Resp_Bytes) := [others => 0];
+            Err_Len : Natural := 0;
+         begin
+            Vault_Handlers.Parse_Batch_Items
+              (Head, Request_Body, Body_Overflowed, Ctx.Batch_Req, OK,
                Ctx.Precheck_Headers, Err_Buf, Err_Len, Ctx.Precheck_Status);
             Ctx.Item_Precheck_OK := OK;
             if not OK then
@@ -949,6 +1050,160 @@ is
                Body_Len    => Next.Resp_Body_Len,
                HTTP_Status => Next.HTTP_Status);
          end;
+
+      elsif Query_Tag = Tag_Item_Get then
+         declare
+            Res : Vault_Schema.Vault_Item_Single_Query.Single_Result;
+         begin
+            Vault_Schema.Vault_Item_Single_Query.Decode_Response
+              (PG_Bytes, Res, Consumed, Expect_Describe => True);
+            if Res.Outcome = PG_Data.Types.Outcome_Not_Found then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_404_Not_Found,
+                  "item_not_found", Head_Only, Next, Resp_Body);
+               return;
+            elsif Res.Outcome /= PG_Data.Types.Outcome_OK then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+                  "item_get_failed", Head_Only, Next, Resp_Body);
+               return;
+            end if;
+            Vault_Handlers.Write_Item_Found_Response
+              (Row         => Res.Item,
+               Head_Only   => Head_Only,
+               Headers     => Next.Resp_Headers,
+               Body_Buf    => Resp_Body,
+               Body_Len    => Next.Resp_Body_Len,
+               HTTP_Status => Next.HTTP_Status);
+         end;
+
+      elsif Query_Tag = Tag_Items_List then
+         declare
+            Res : Vault_Schema.Int64_Single_Query.Single_Result;
+         begin
+            Vault_Schema.Int64_Single_Query.Decode_Response
+              (PG_Bytes, Res, Consumed, Expect_Describe => True);
+            if Res.Outcome /= PG_Data.Types.Outcome_OK then
+               Fail_JSON
+                 (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+                  "items_list_failed", Head_Only, Next, Resp_Body);
+               return;
+            end if;
+            Vault_Handlers.Write_Items_Query_Response
+              (Min_Risk       => Ctx.Query_Min_Risk,
+               Limit_Val      => Ctx.Query_Limit,
+               Matching_Count => Res.Item,
+               Head_Only      => Head_Only,
+               Headers        => Next.Resp_Headers,
+               Body_Buf       => Resp_Body,
+               Body_Len       => Next.Resp_Body_Len,
+               HTTP_Status    => Next.HTTP_Status);
+         end;
+
+      elsif Query_Tag = Tag_Tx_Begin then
+         if not Outcome.In_Transaction or else Outcome.Tx_Failed then
+            Fail_JSON
+              (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+               "tx_begin_failed", Head_Only, Next, Resp_Body);
+            return;
+         end if;
+         Vault_Schema.Encode_Insert_Vault_Item
+           (Owner          => Subject_To_String (Ctx.Principal_Subject),
+            Title          =>
+              Vault_Handlers.Title_Strings.To_String
+                (Ctx.Batch_Req.First_Title),
+            Body_Text      => "batch-item-1",
+            Enrichment_Tag => "batch-tx",
+            Risk_Score     => 10,
+            Output         => PG_Query,
+            Last           => Next.PG_Query_Len,
+            Status         => D_Stat);
+         if D_Stat /= PG_Data.Types.Data_OK then
+            Next.Kind      := Action_Tx_Rollback;
+            Next.Query_Tag := Tag_Tx_Rollback;
+            return;
+         end if;
+         Next.Kind      := Action_Tx_Query;
+         Next.Query_Tag := Tag_Tx_Insert_1;
+
+      elsif Query_Tag = Tag_Tx_Insert_1 then
+         declare
+            Res : Vault_Schema.Int64_Single_Query.Single_Result;
+         begin
+            Vault_Schema.Int64_Single_Query.Decode_Response
+              (PG_Bytes, Res, Consumed, Expect_Describe => True);
+            if Res.Outcome /= PG_Data.Types.Outcome_OK
+              or else Outcome.Tx_Failed
+            then
+               Next.Kind      := Action_Tx_Rollback;
+               Next.Query_Tag := Tag_Tx_Rollback;
+               return;
+            end if;
+            Ctx.Batch_First_ID := Res.Item;
+            Vault_Schema.Encode_Insert_Vault_Item
+              (Owner          => Subject_To_String (Ctx.Principal_Subject),
+               Title          =>
+                 Vault_Handlers.Title_Strings.To_String
+                   (Ctx.Batch_Req.Second_Title),
+               Body_Text      => "batch-item-2",
+               Enrichment_Tag => "batch-tx",
+               Risk_Score     => 20,
+               Output         => PG_Query,
+               Last           => Next.PG_Query_Len,
+               Status         => D_Stat);
+            if D_Stat /= PG_Data.Types.Data_OK then
+               Next.Kind      := Action_Tx_Rollback;
+               Next.Query_Tag := Tag_Tx_Rollback;
+               return;
+            end if;
+            Next.Kind      := Action_Tx_Query;
+            Next.Query_Tag := Tag_Tx_Insert_2;
+         end;
+
+      elsif Query_Tag = Tag_Tx_Insert_2 then
+         declare
+            Res : Vault_Schema.Int64_Single_Query.Single_Result;
+         begin
+            Vault_Schema.Int64_Single_Query.Decode_Response
+              (PG_Bytes, Res, Consumed, Expect_Describe => True);
+            if Res.Outcome /= PG_Data.Types.Outcome_OK
+              or else Outcome.Tx_Failed
+            then
+               Next.Kind      := Action_Tx_Rollback;
+               Next.Query_Tag := Tag_Tx_Rollback;
+               return;
+            end if;
+            Ctx.Batch_Second_ID := Res.Item;
+            if Ctx.Batch_Req.Simulate_Rollback then
+               Next.Kind      := Action_Tx_Rollback;
+               Next.Query_Tag := Tag_Tx_Rollback;
+            else
+               Next.Kind      := Action_Tx_Commit;
+               Next.Query_Tag := Tag_Tx_Commit;
+            end if;
+         end;
+
+      elsif Query_Tag = Tag_Tx_Commit then
+         Vault_Handlers.Write_Batch_Items_Response
+           (Committed   => True,
+            First_ID    => Ctx.Batch_First_ID,
+            Second_ID   => Ctx.Batch_Second_ID,
+            Head_Only   => Head_Only,
+            Headers     => Next.Resp_Headers,
+            Body_Buf    => Resp_Body,
+            Body_Len    => Next.Resp_Body_Len,
+            HTTP_Status => Next.HTTP_Status);
+
+      elsif Query_Tag = Tag_Tx_Rollback then
+         Vault_Handlers.Write_Batch_Items_Response
+           (Committed   => False,
+            First_ID    => Ctx.Batch_First_ID,
+            Second_ID   => Ctx.Batch_Second_ID,
+            Head_Only   => Head_Only,
+            Headers     => Next.Resp_Headers,
+            Body_Buf    => Resp_Body,
+            Body_Len    => Next.Resp_Body_Len,
+            HTTP_Status => Next.HTTP_Status);
 
       else
          Fail_JSON

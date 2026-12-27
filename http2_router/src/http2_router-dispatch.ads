@@ -7,6 +7,7 @@ with HTTP2.Types;
 with HTTP2.HPACK;
 with App_Auth.Principal; use App_Auth.Principal;
 with HTTP2_Router.Types;    use HTTP2_Router.Types;
+with HTTP2_Router.Params;   use HTTP2_Router.Params;
 with HTTP2_Router.Auth;     use HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline; use HTTP2_Router.Pipeline;
 
@@ -28,7 +29,8 @@ is
 
    type Route_Match_Kind is
      (Match_Exact,
-      Match_Prefix);
+      Match_Prefix,
+      Match_Template);
 
    type Route_Entry is record
       Pattern        : Bounded_Path            := Empty_Path;
@@ -149,7 +151,9 @@ is
             and then
               (Path.Length = Pattern.Length
                or else Pattern.Data (Pattern.Length) = Character'Pos ('/')
-               or else Path.Data (Pattern.Length + 1) = Character'Pos ('/')));
+               or else Path.Data (Pattern.Length + 1) = Character'Pos ('/')),
+         when Match_Template =>
+            Path_Matches_Template (Pattern, Path));
 
    function Route_Matches_Request
      (Item   : Route_Entry;
@@ -197,6 +201,7 @@ is
       Allowed_Methods : Method_Set             := No_Methods;
       Auth_Policy     : Route_Auth_Policy      := Default_Deny_Policy;
       Pipeline        : Route_Pipeline         := Default_Route_Pipeline;
+      Params          : Path_Params            := Empty_Path_Params;
    end record;
 
    procedure Match_Route

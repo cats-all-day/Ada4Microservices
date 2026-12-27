@@ -180,3 +180,13 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors)
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**547/547 checks proved**, 0 unproved, 0 warnings)
 - **Test (`alr -n test`):** PASS (`ALL TESTS PASSED` — `Test_Types`, `Test_Tokens`, `Test_Lifecycle`, `Test_Cookies`, `Test_Flow`)
+
+---
+
+## v3 Roadmap — Compact `HTTP2.HPACK.Field_List` Arena Adaptation
+
+### Milestone (v3) — Cookie Header Arena Adaptation (PASS)
+- **Changes:** Updated `App_Session_Management.Cookies` (`Extract_Session_Cookie_From_Headers`, `Append_Set_Cookie_Header`) and tests to use `HTTP2.HPACK.Field_Name`, `Field_Value`, `Can_Append`, and `Append_Field`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**2,392 / 2,392 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS

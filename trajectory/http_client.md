@@ -73,3 +73,20 @@
 - **Build:** `alr -n build -- -gnatwae -gnatyg -gnat2022` — PASS.
 - **Prove:** `alr -n gnatprove -- --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on` — **696 / 696 checks proved**, 0 unproved, 0 justified.
 - **Test:** `alr -n test` — **126 passed, 0 failed**.
+
+---
+
+## v3 Roadmap — Compact `HTTP2.HPACK.Field_List` Arena Adaptation
+
+### Iteration 1 (v3) — `HTTP_Client.HTTP2_Adapter.Process_One_Frame`
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `warning: "Add_OK" is set by "Try_Append_Field" but not used after the call` (`http_client-http2_adapter.adb:358:67`)
+- **Counterexample (if any):** N/A (all proof checks proved)
+- **Diagnosis:** `Try_Append_Field` wrote `Add_OK`, which was intentionally ignored for best-effort response header capture, triggering SPARK flow warning under `--warnings=error`.
+- **Fix / Diff Summary:** Checked `HTTP2.HPACK.Can_Append (Exch.Resp.Headers, Name'Length, Val'Length)` directly and called `HTTP2.HPACK.Append_Field`.
+- **Outcome:** Re-running `build`, `gnatprove`, and `test`.
+
+### Milestone (v3) — Compact `Field_List` Arena Adaptation (PASS)
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**2,534 / 2,534 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS

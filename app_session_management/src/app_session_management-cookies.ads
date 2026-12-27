@@ -236,9 +236,11 @@ is
      (Fields : in out HTTP2.HPACK.Field_List;
       Header : Bounded_Set_Cookie)
      with Always_Terminates,
-          Pre  => Fields.Count < HTTP2.HPACK.Max_Header_Fields
+          Pre  => HTTP2.HPACK.Can_Append (Fields, 10, Header.Length)
                   and then Header.Length in 1 .. Max_Set_Cookie_Length
                   and then Is_Header_Safe_Bytes (Header),
-          Post => Fields.Count = Fields'Old.Count + 1;
+          Post => Fields.Count = Fields'Old.Count + 1
+                  and then Fields.Arena_Len =
+                             Fields'Old.Arena_Len + 10 + Header.Length;
 
 end App_Session_Management.Cookies;

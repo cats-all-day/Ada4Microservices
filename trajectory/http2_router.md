@@ -295,3 +295,44 @@ is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS.
 - **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):** PASS (**1,885 / 1,885 checks proved**).
 - **Test (`alr -n test`):** PASS.
+
+---
+
+## v3 Roadmap — Compact `Field_List` Arena & `HTTP2_Router.Params` (Path/Query Parameters)
+
+### Iteration 18 — `HTTP2_Router.Session` & `HTTP2_Router.Params`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_router-session.ads:53:09, 100:09: error: no value supplied for component "Params"`
+  - `http2_router-params.adb:26:18: error: function cannot have parameter of mode "out" or "in out" in SPARK [E0015]`
+  - `http2_router-params.adb:48, 105, 162, 246: (style) subprogram body has no previous spec [-gnatys]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Adding `Params : Path_Params` to `Match_Result` requires updating `Match_Result` aggregates in `http2_router-session.ads`. In `http2_router-params.adb`, `Hex_Digit_Value` used a SPARK-illegal `out` parameter on a function, and local helpers lacked forward declarations under `-gnatys`.
+- **Fix / Diff Summary:** Added `Params => Empty_Path_Params` in `http2_router-session.ads`, split `Hex_Digit_Value` into pure `Is_Hex_Digit` + `Hex_Digit_Value`, and added forward declarations for all local helpers in `http2_router-params.adb`.
+- **Outcome:** Re-running `build`, `gnatprove`, and `test`.
+
+### Iteration 19 — `HTTP2_Router.Types.Build_Basic_Response_Headers` & `Build_Method_Not_Allowed_Headers`
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_router-types.ads:259:28: medium: postcondition might fail, cannot prove Fields.Arena_Len <= 68 + Content_Type'Length`
+  - `http2_router-types.ads:268:28: medium: postcondition might fail, cannot prove Fields.Arena_Len <= 137 + Content_Type'Length`
+- **Counterexample (if any):** Exact byte sum is `(":status":7+3) + ("content-type":12+Content_Type'Length) + ("content-length":14+<=20) + ("server":6+18) = 80 + Content_Type'Length` (and `+ ("allow":5+<=64) = 149 + Content_Type'Length`).
+- **Diagnosis:** Initial upper bound omitted the 12-byte `"content-type"` header name length (`68` instead of `80`, and `137` instead of `149`).
+- **Fix / Diff Summary:** Corrected exact postcondition bounds to `80 + Content_Type'Length` and `149 + Content_Type'Length` in `http2_router-types.ads`.
+- **Outcome:** Re-running `build`, `gnatprove`, and `test`.
+
+### Iteration 20 — `HTTP2_Router.Params.Match_And_Extract` (flow warnings)
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_router-params.adb:252, 253: warning: initialization of "Pat_Pos"/"Req_Pos" has no effect`
+  - `http2_router-params.adb:301..340: warning: unused assignment / statement has no effect, in call inlined at http2_router-params.adb:360`
+- **Counterexample (if any):** N/A (0 unproved checks across all `http2_router` units)
+- **Diagnosis:** `Pat_Pos`/`Req_Pos` were initialized to `1` then overwritten with `2`. `Match_And_Extract` lacked a contract so GNATprove inlined it into `Path_Matches_Template` where `Ignored` was unused.
+- **Fix / Diff Summary:** Removed redundant initializers on `Pat_Pos`/`Req_Pos`, added `Post => (if not Matched then Params.Count = 0)` on `Match_And_Extract` for modular analysis, and checked `Ignored.Count <= Max_Path_Params` in `Path_Matches_Template`.
+- **Outcome:** Re-running `build`, `gnatprove`, and `test`.
+
+### Milestone (v3) — Compact `Field_List` Arena + `HTTP2_Router.Params` (Path & Query Parameters) (PASS)
+- **Changes:** Adapted `HTTP2_Router.Types` and `JSON_Glue` (zero-copy arena slice append in `Append_Extra_Headers` and exact `Arena_Len` postconditions) to the compact 16 KB `Field_List` arena. Added pure SPARK Gold `HTTP2_Router.Params` (`Match_Template` `/api/items/:id` path-parameter extraction and `key=value` `%XX` query-parameter parsing on `Request_Head.Query`) integrated into `HTTP2_Router.Dispatch.Match_Route`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**4,022 / 4,022 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS (including `Test_Path_And_Query_Params`)

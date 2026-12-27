@@ -485,18 +485,13 @@ procedure Test_App_Session_Management is
       Check (Fields.Count = 1, "Append_Set_Cookie_Header count");
 
       Fields := HTTP2.HPACK.Empty_Field_List;
-      Fields.Items (1) :=
-        HTTP2.HPACK.Make_Field_From_String ("cookie", "a=1");
-      Fields.Items (2) :=
-        HTTP2.HPACK.Make_Field_From_String ("cookie", "session=" & Raw_Tok);
-      Fields.Count := 2;
+      HTTP2.HPACK.Append_Field_String (Fields, "cookie", "a=1");
+      HTTP2.HPACK.Append_Field_String (Fields, "cookie", "session=" & Raw_Tok);
       Extract_Session_Cookie_From_Headers (Fields, Cfg.Name, Tok, S);
       Check (S = Status_OK and then Tok = Make_Token (Raw_Tok),
              "Extract_Session_Cookie_From_Headers multi-header");
 
-      Fields.Items (3) :=
-        HTTP2.HPACK.Make_Field_From_String ("cookie", "session=" & Raw_Tok);
-      Fields.Count := 3;
+      HTTP2.HPACK.Append_Field_String (Fields, "cookie", "session=" & Raw_Tok);
       Extract_Session_Cookie_From_Headers (Fields, Cfg.Name, Tok, S);
       Check (S = Status_Cookie_Duplicate,
              "cross-header duplicate cookie rejected");
@@ -539,9 +534,7 @@ procedure Test_App_Session_Management is
       for I in 1 .. Token_Text_Length loop
          Cookie_V (15 + I) := Character'Val (Tok.Data (I));
       end loop;
-      Req_Hdrs.Items (1) :=
-        HTTP2.HPACK.Make_Field_From_String ("cookie", Cookie_V);
-      Req_Hdrs.Count := 1;
+      HTTP2.HPACK.Append_Field_String (Req_Hdrs, "cookie", Cookie_V);
 
       Prepare_Lookup_From_Headers (Req_Hdrs, Cfg, Parsed_T, Hash, S);
       Check (S = Status_OK and then Parsed_T = Tok

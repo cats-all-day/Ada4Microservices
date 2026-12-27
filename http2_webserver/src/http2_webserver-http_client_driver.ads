@@ -6,6 +6,7 @@
 with Ada.Real_Time;
 with Interfaces;
 with HTTP2.Types;
+with HTTP2.Connection;
 with HTTP_Client.Types;
 with HTTP_Client.Session;
 with TLS_Client.Types;
@@ -32,6 +33,8 @@ is
       Resp_Body_Len : Natural                             := 0;
    end record;
 
+   type Completed_HTTP_Reply_Access is access constant Completed_HTTP_Reply;
+
    type Driver_State is limited private;
    type Driver_Access is access Driver_State;
 
@@ -43,6 +46,12 @@ is
    function In_Flight_Count (Drv : Driver_Access) return Natural;
 
    function DNS_Cache_Count (Drv : Driver_Access) return Natural;
+
+   function H2_Pool_Active_Count (Drv : Driver_Access) return Natural;
+
+   function H2_Pool_Reuse_Count (Drv : Driver_Access) return Natural;
+
+   function Idle_Pool_Count (Drv : Driver_Access) return Natural;
 
    procedure Submit_Request
      (Drv          : Driver_Access;
@@ -68,6 +77,14 @@ is
      (Drv   : Driver_Access;
       Found : out Boolean;
       Reply : out Completed_HTTP_Reply);
+
+   --  Zero-copy peek + consume for the server event loop hot path.
+   procedure Peek_Completed_Reply
+     (Drv   : Driver_Access;
+      Found : out Boolean;
+      Reply : out Completed_HTTP_Reply_Access);
+
+   procedure Consume_Completed_Reply (Drv : Driver_Access);
 
    procedure Append_Poll_FDs
      (Drv     : Driver_Access;
@@ -100,23 +117,94 @@ private
       Slot_TLS_Handshaking,
       Slot_Exchanging);
 
-   Max_Slots     : constant Positive :=
+   Max_Slots      : constant Positive :=
      HTTP2_Webserver.Config.Max_Outbound_HTTP_Requests;
-   Max_Reply_Cap : constant Positive := Max_Slots * 2;
-   Max_CA_Len    : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
-   Max_Idle_Pool : constant Positive := 8;
-   Idle_TTL_S    : constant Interfaces.Integer_64 := 30;
+   Max_Reply_Cap  : constant Positive := Max_Slots * 4;
+   Max_CA_Len     : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
+   Max_Idle_Pool  : constant Positive := 8;
+   Max_H2_Pool    : constant Positive := 8;
+   Max_H2_Streams : constant Positive := 8;
+   H2_Map_Base    : constant Positive := 128;
+   Idle_TTL_S     : constant Interfaces.Integer_64 := 30;
 
    type Idle_Conn_Entry is record
       Occupied  : Boolean                        := False;
       FD        : POSIX.FD_Type                  := POSIX.Invalid_FD;
+      Use_TLS   : Boolean                        := False;
+      TLS_Sess  : TLS_Client.Session.Client_Session;
       Host      : HTTP_Client.Types.Bounded_Host :=
         HTTP_Client.Types.Empty_Host;
       Port      : HTTP_Client.Types.Port_Number  := 80;
+      CA_File   : String (1 .. Max_CA_Len)       := [others => ' '];
+      CA_Len    : Natural                        := 0;
       Last_Used : Interfaces.Integer_64          := 0;
    end record;
 
    type Idle_Conn_Array is array (1 .. Max_Idle_Pool) of Idle_Conn_Entry;
+
+   type H2_Conn_State is
+     (H2C_Unused,
+      H2C_Connecting,
+      H2C_TLS_Handshaking,
+      H2C_Open,
+      H2C_Draining);
+
+   type H2_Stream_Entry is record
+      Active        : Boolean                        := False;
+      Queued        : Boolean                        := False;
+      H2_Stream     : HTTP2.Types.Non_Zero_Stream_ID := 1;
+      HTTP_Conn     : Positive                       := 1;
+      Req_Stream_ID : HTTP2.Types.Non_Zero_Stream_ID := 1;
+      Request_Tag   : Request_Tag_Type               := 0;
+      Head_Only     : Boolean                        := False;
+      Reused_Conn   : Boolean                        := False;
+      Got_Headers   : Boolean                        := False;
+      Interim_Count : Natural                        := 0;
+      Req           : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Req_Body      : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
+        [others => 0];
+      Req_Body_Len  : Natural                        := 0;
+      Resp_Head     : HTTP_Client.Types.Response_Head :=
+        HTTP_Client.Types.Empty_Response_Head;
+      Resp_Body     : HTTP2.Types.Octet_Array
+        (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
+        [others => 0];
+      Resp_Body_Len : Natural                        := 0;
+      Deadline      : Ada.Real_Time.Time             :=
+        Ada.Real_Time.Time_Last;
+   end record;
+
+   type H2_Stream_Array is array (1 .. Max_H2_Streams) of H2_Stream_Entry;
+
+   type H2_Conn_Slot is record
+      State          : H2_Conn_State                  := H2C_Unused;
+      Host           : HTTP_Client.Types.Bounded_Host :=
+        HTTP_Client.Types.Empty_Host;
+      Port           : HTTP_Client.Types.Port_Number  := 80;
+      Use_TLS        : Boolean                        := False;
+      CA_File        : String (1 .. Max_CA_Len)       := [others => ' '];
+      CA_Len         : Natural                        := 0;
+      Addrs          : HTTP2_Webserver.POSIX.DNS_Address_List :=
+        HTTP2_Webserver.POSIX.Empty_DNS_List;
+      Addr_Idx       : Positive                       := 1;
+      FD             : POSIX.FD_Type                  := POSIX.Invalid_FD;
+      TLS_Sess       : TLS_Client.Session.Client_Session;
+      TLS_Want_Read  : Boolean                        := False;
+      TLS_Want_Write : Boolean                        := False;
+      Conn           : HTTP2.Connection.Connection;
+      Next_Stream_ID : HTTP2.Types.Non_Zero_Stream_ID := 1;
+      Last_Used      : Interfaces.Integer_64          := 0;
+      Rx_Buf         : HTTP2.Types.Octet_Array (1 .. 32_768) := [others => 0];
+      Rx_Len         : Natural                        := 0;
+      Tx_Buf         : HTTP2.Types.Octet_Array (1 .. 65_536) := [others => 0];
+      Tx_Len         : Natural                        := 0;
+      Tx_Sent        : Natural                        := 0;
+      Streams        : H2_Stream_Array;
+   end record;
+
+   type H2_Conn_Array is array (1 .. Max_H2_Pool) of H2_Conn_Slot;
 
    type Outbound_Slot is record
       State          : Slot_State := Slot_Unused;
@@ -151,23 +239,27 @@ private
         (1 .. HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes) :=
         [others => 0];
       Resp_Body_Len    : Natural := 0;
+      Actual_Proto     : HTTP_Client.Types.Protocol_Version :=
+        HTTP_Client.Types.Proto_HTTP_1_1;
       Reused_Idle_Conn : Boolean := False;
       Deadline         : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
    end record;
 
    type Outbound_Slot_Array is array (1 .. Max_Slots) of Outbound_Slot;
    type Reply_Queue_Array is array (1 .. Max_Reply_Cap) of
-     Completed_HTTP_Reply;
+     aliased Completed_HTTP_Reply;
 
    type Driver_State is limited record
-      DNS_TTL_S   : Positive :=
+      DNS_TTL_S    : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S;
-      DNS_Cache   : DNS_Cache_Table.Cache_Table;
-      Slots       : Outbound_Slot_Array;
-      Idle_Pool   : Idle_Conn_Array;
-      Replies     : Reply_Queue_Array;
-      Reply_Head  : Positive := 1;
-      Reply_Count : Natural  := 0;
+      DNS_Cache    : DNS_Cache_Table.Cache_Table;
+      Slots        : Outbound_Slot_Array;
+      Idle_Pool    : Idle_Conn_Array;
+      H2_Pool      : H2_Conn_Array;
+      H2_Reuse_Cnt : Natural  := 0;
+      Replies      : Reply_Queue_Array;
+      Reply_Head   : Positive := 1;
+      Reply_Count  : Natural  := 0;
    end record;
 
 end HTTP2_Webserver.HTTP_Client_Driver;

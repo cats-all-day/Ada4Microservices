@@ -404,3 +404,27 @@ is recorded here before modifying code.
 - **Follow-up (stack optimization under `-gnata`):** Replaced `Conn'Old.Role` with `Conn.Role'Old` in `http2-connection.ads` and `.adb` so runtime assertion checks snapshot only the 1-byte `Endpoint_Role` instead of the full `Connection` record.
 - **Follow-up (`Queue_Settings` stack frame):** Guarded `Entries'Length > (Max_Outbound_Buffer_Size - Frame_Header_Size) / Setting_Entry_Size` before declaring a 32 KB `Payload` buffer in `Queue_Settings` (`http2-connection.adb`), eliminating the 16.7 MB `Max_Max_Frame_Size` stack allocation that triggered `STORAGE_ERROR` on 8 MB stacks.
 - **Follow-up (`Max_Field_Value_Len` for `h2spec 6.10/1` & stack optimization):** Increased `HTTP2.HPACK.Max_Field_Value_Len` from `2_048` to `4_096` in `http2-hpack.ads` to accept 4,000-byte Huffman-encoded header values sent across `CONTINUATION` frames by `h2spec --strict` (`http2/6.10/1`). Eliminated full-record `-gnata` stack snapshots (`Ctx'Old.<field>` -> `Ctx.<field>'Old` in `http2-hpack.ads`/`.adb`), eliminated `Init_Base`'s full `Connection` aggregate temporary (`http2-connection.adb`), and extracted `Test_Initialize_With_Settings` in `tests/src/test_http2.adb`.
+
+---
+
+## v3 Roadmap — Compact Header Arena (`HTTP2.HPACK.Field_List`)
+
+### Milestone (v3) — Compact 16 KB Single-Buffer Header Arena (PASS)
+- **Changes:** Replaced `Field_Array` (`64 × (256 + 4096)` = ~278 KB per `Field_List`) with a compact single-buffer `Arena_Buffer (1 .. 16_384)` + 64-entry `Field_Span_Array` (~17 KB per `Field_List`, ~16x RAM reduction). Added `Span_Valid`, `Field_List_Valid`, `Can_Append`, `Field_Name`, `Field_Value`, `Get_Field_Line`, `Append_Field*`, and `Try_Append_Field*`, plus unit tests verifying `Field_List'Size / 8 <= 20_480` and 16 KB arena overflow rejection.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**1,841 / 1,841 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS
+
+---
+
+## Compact `HPACK_Context` Dynamic Table Ring Arena
+
+### Milestone — Compact 8 KB Circular Ring Arena for `HPACK_Context` (PASS)
+- **Changes:**
+  - Replaced `Dynamic_Entry_Array` (`128 × Field_Line` ≈ 558 KB per `HPACK_Context`, ~1.17 MB per `HTTP2.Connection`) in `http2/src/http2-hpack.ads` with a 128-slot `Dynamic_Span_Array` (`Name_Offset`, `Name_Len`, `Value_Offset`, `Value_Len`) backed by a circular byte ring `Dynamic_Arena_Buffer (0 .. 8_191)` (`Max_Dynamic_Arena_Bytes = 8_192`, `Arena_Head`, `Arena_Used`).
+  - Shrinks `HPACK_Context` from ~558 KB to ~10.3 KB (~54x reduction) and `HTTP2.Connection` from ~1.17 MB to ~75 KB (~15.6x reduction) with zero public API changes.
+  - Updated `Evict_Oldest`, `Resize_Dynamic_Table`, `Insert_Dynamic`, `Lookup_Indexed`, and `Find_Best_Match` in `http2/src/http2-hpack.adb` to use modular wrap-around indexing `(Offset + I) mod Max_Dynamic_Arena_Bytes` via `Span_Entry_Size` and `Read_Dynamic_Entry`.
+  - Added footprint assertions (`HPACK_Context'Size / 8 <= 12_288`, `Connection'Size / 8 <= 96_000`) and a 30-entry (~15.3 KB, ~2x wrap-around) ring buffer eviction & wrap-around test in `http2/tests/src/test_http2.adb`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (2.28 s, 0 warnings/errors)
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**1,868 / 1,868 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **Test (`alr -n test`):** PASS (plus downstream `http_client` and `http2_router` `alr -n test` PASS)

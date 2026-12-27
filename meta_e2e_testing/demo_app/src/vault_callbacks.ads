@@ -51,6 +51,12 @@ is
       Precheck_Body_Len : Natural := 0;
       Item_Req          : Vault_Handlers.Create_Item_DTO :=
         Vault_Handlers.Default_Create_Item;
+      Batch_Req         : Vault_Handlers.Batch_Items_DTO :=
+        Vault_Handlers.Default_Batch_Items;
+      Batch_First_ID    : Interfaces.Integer_64 := 0;
+      Batch_Second_ID   : Interfaces.Integer_64 := 0;
+      Query_Min_Risk    : Interfaces.Integer_32 := 0;
+      Query_Limit       : Interfaces.Integer_64 := 20;
       Enrich_Res        : Vault_Handlers.Enrich_Result_DTO :=
         Vault_Handlers.Default_Enrich_Result;
       Principal_Subject : App_Auth.Types.Bounded_Subject :=

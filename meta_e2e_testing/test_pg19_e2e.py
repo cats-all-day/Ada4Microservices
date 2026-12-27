@@ -683,10 +683,14 @@ class ComposeRunner:
         return self._run([self.engine, *args], check=check, capture=capture, timeout=timeout)
 
     def container_id(self, service: str) -> str:
-        res = self.compose("ps", "-q", service)
-        cid = res.stdout.strip().splitlines()[0].strip()
-        assert cid, f"No container ID for service {service}"
-        return cid
+        res = self.engine_cmd(
+            "ps", "-a", "-q",
+            "--filter", f"label=com.docker.compose.project={self.project}",
+            "--filter", f"label=com.docker.compose.service={service}",
+        )
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        assert lines, f"No container ID for service {service}"
+        return lines[0]
 
     def inspect(self, cid: str, fmt: str) -> str:
         return self.engine_cmd("inspect", "--format", fmt, cid).stdout.strip()

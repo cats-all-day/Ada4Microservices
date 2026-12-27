@@ -1,15 +1,19 @@
---  Pure SPARK Gold implementation of Vault_Schema.
+--  Pure SPARK Gold implementation of Vault_Schema using generated
+--  Vault_Tables.Vault_Items_Table.
 
+with JSON_Binder.Types;
 with PG_Data.Values;
 with PG_Data.CRUD_SQL;
 with App_Session_Management_PG.Store;
 with One_Time_Code_PG.Store;
+with Vault_Tables;
 
 package body Vault_Schema
   with SPARK_Mode => On
 is
    use type PG_Data.Types.Bounded_Ident;
    use type PG_Wire.Types.OID;
+
    function Make_Ident (S : String) return PG_Data.Types.Bounded_Ident is
       Res : PG_Data.Types.Bounded_Ident := PG_Data.Types.Empty_Ident;
    begin
@@ -57,105 +61,6 @@ is
       return T;
    end From_CRUD_Meta;
 
-   Col_Id : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 2,
-      Data   => [1 => Character'Pos ('i'), 2 => Character'Pos ('d'),
-                 others => 0]);
-
-   Col_Owner : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 5,
-      Data   =>
-        [1 => Character'Pos ('o'), 2 => Character'Pos ('w'),
-         3 => Character'Pos ('n'), 4 => Character'Pos ('e'),
-         5 => Character'Pos ('r'), others => 0]);
-
-   Col_Title : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 5,
-      Data   =>
-        [1 => Character'Pos ('t'), 2 => Character'Pos ('i'),
-         3 => Character'Pos ('t'), 4 => Character'Pos ('l'),
-         5 => Character'Pos ('e'), others => 0]);
-
-   Col_Body : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 4,
-      Data   =>
-        [1 => Character'Pos ('b'), 2 => Character'Pos ('o'),
-         3 => Character'Pos ('d'), 4 => Character'Pos ('y'),
-         others => 0]);
-
-   Col_Enrichment_Tag : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 14,
-      Data   =>
-        [1  => Character'Pos ('e'), 2  => Character'Pos ('n'),
-         3  => Character'Pos ('r'), 4  => Character'Pos ('i'),
-         5  => Character'Pos ('c'), 6  => Character'Pos ('h'),
-         7  => Character'Pos ('m'), 8  => Character'Pos ('e'),
-         9  => Character'Pos ('n'), 10 => Character'Pos ('t'),
-         11 => Character'Pos ('_'), 12 => Character'Pos ('t'),
-         13 => Character'Pos ('a'), 14 => Character'Pos ('g'),
-         others => 0]);
-
-   Col_Risk_Score : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 10,
-      Data   =>
-        [1  => Character'Pos ('r'), 2  => Character'Pos ('i'),
-         3  => Character'Pos ('s'), 4  => Character'Pos ('k'),
-         5  => Character'Pos ('_'), 6  => Character'Pos ('s'),
-         7  => Character'Pos ('c'), 8  => Character'Pos ('o'),
-         9  => Character'Pos ('r'), 10 => Character'Pos ('e'),
-         others => 0]);
-
-   Col_Created_At : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 10,
-      Data   =>
-        [1  => Character'Pos ('c'), 2  => Character'Pos ('r'),
-         3  => Character'Pos ('e'), 4  => Character'Pos ('a'),
-         5  => Character'Pos ('t'), 6  => Character'Pos ('e'),
-         7  => Character'Pos ('d'), 8  => Character'Pos ('_'),
-         9  => Character'Pos ('a'), 10 => Character'Pos ('t'),
-         others => 0]);
-
-   Table_Vault_Items : constant PG_Data.Types.Bounded_Ident :=
-     (Length => 11,
-      Data   =>
-        [1  => Character'Pos ('v'), 2  => Character'Pos ('a'),
-         3  => Character'Pos ('u'), 4  => Character'Pos ('l'),
-         5  => Character'Pos ('t'), 6  => Character'Pos ('_'),
-         7  => Character'Pos ('i'), 8  => Character'Pos ('t'),
-         9  => Character'Pos ('e'), 10 => Character'Pos ('m'),
-         11 => Character'Pos ('s'), others => 0]);
-
-   Vault_Items_Table : constant PG_Data.Schema.Expected_Table :=
-     (Schema_Name  => App_Session_Management_PG.Store.Default_Schema_Name,
-      Table_Name   => Table_Vault_Items,
-      Column_Count => 7,
-      Columns      =>
-        [1 => (Name         => Col_Id,
-               Expected_OID => PG_Wire.Types.OID_Int8,
-               Nullable     => False),
-         2 => (Name         => Col_Owner,
-               Expected_OID => PG_Wire.Types.OID_Text,
-               Nullable     => False),
-         3 => (Name         => Col_Title,
-               Expected_OID => PG_Wire.Types.OID_Text,
-               Nullable     => False),
-         4 => (Name         => Col_Body,
-               Expected_OID => PG_Wire.Types.OID_Text,
-               Nullable     => False),
-         5 => (Name         => Col_Enrichment_Tag,
-               Expected_OID => PG_Wire.Types.OID_Text,
-               Nullable     => False),
-         6 => (Name         => Col_Risk_Score,
-               Expected_OID => PG_Wire.Types.OID_Int4,
-               Nullable     => False),
-         7 => (Name         => Col_Created_At,
-               Expected_OID => PG_Wire.Types.OID_Timestamptz,
-               Nullable     => False),
-         others =>
-           (Name         => PG_Data.Types.Empty_Ident,
-            Expected_OID => PG_Wire.Types.OID_Unspecified,
-            Nullable     => False)]);
-
    function Build_Demo_Expected_Schema return PG_Data.Schema.Expected_Schema is
       S : PG_Data.Schema.Expected_Schema;
    begin
@@ -165,7 +70,7 @@ is
           (App_Session_Management_PG.Store.Session_Table_Metadata);
       S.Tables (2)  :=
         From_CRUD_Meta (One_Time_Code_PG.Store.Challenge_Table_Metadata);
-      S.Tables (3)  := Vault_Items_Table;
+      S.Tables (3)  := Vault_Tables.Vault_Items_Table;
       return S;
    end Build_Demo_Expected_Schema;
 
@@ -185,6 +90,91 @@ is
          Item   := 0;
       end if;
    end Map_Int64_Row;
+
+   procedure Map_Vault_Item_Row
+     (Row    : PG_Data.Types.Row_View;
+      Data   : PG_Wire.Types.Octet_Array;
+      Item   : out Vault_Item_Row;
+      Status : out PG_Data.Types.Data_Status)
+   is
+      Is_Null   : Boolean;
+      Owner_Buf : String (1 .. Vault_DTO.Max_Email_Len);
+      Owner_Len : Natural;
+      Title_Buf : String (1 .. Vault_DTO.Max_Title_Len);
+      Title_Len : Natural;
+      Tag_Buf   : String (1 .. Vault_DTO.Max_Tag_Len);
+      Tag_Len   : Natural;
+      B_Stat    : JSON_Binder.Types.Bind_Status;
+   begin
+      Item := Default_Vault_Item_Row;
+      PG_Data.Values.Read_Int64
+        (Row, Data, 1, Allow_Null => False,
+         Value => Item.ID, Is_Null => Is_Null, Status => Status);
+      if Status /= PG_Data.Types.Data_OK or else Is_Null then
+         if Status = PG_Data.Types.Data_OK then
+            Status := PG_Data.Types.Data_Unexpected_Null;
+         end if;
+         return;
+      end if;
+
+      PG_Data.Values.Read_Text
+        (Row, Data, 2, Allow_Null => False,
+         Dest => Owner_Buf, Len => Owner_Len,
+         Is_Null => Is_Null, Status => Status);
+      if Status /= PG_Data.Types.Data_OK or else Is_Null then
+         if Status = PG_Data.Types.Data_OK then
+            Status := PG_Data.Types.Data_Unexpected_Null;
+         end if;
+         return;
+      end if;
+      Vault_DTO.Email_Strings.From_String
+        (Owner_Buf (1 .. Owner_Len), Item.Owner, B_Stat);
+      if not JSON_Binder.Types.Is_OK (B_Stat) then
+         Status := PG_Data.Types.Data_Buffer_Overflow;
+         return;
+      end if;
+
+      PG_Data.Values.Read_Text
+        (Row, Data, 3, Allow_Null => False,
+         Dest => Title_Buf, Len => Title_Len,
+         Is_Null => Is_Null, Status => Status);
+      if Status /= PG_Data.Types.Data_OK or else Is_Null then
+         if Status = PG_Data.Types.Data_OK then
+            Status := PG_Data.Types.Data_Unexpected_Null;
+         end if;
+         return;
+      end if;
+      Vault_DTO.Title_Strings.From_String
+        (Title_Buf (1 .. Title_Len), Item.Title, B_Stat);
+      if not JSON_Binder.Types.Is_OK (B_Stat) then
+         Status := PG_Data.Types.Data_Buffer_Overflow;
+         return;
+      end if;
+
+      PG_Data.Values.Read_Text
+        (Row, Data, 4, Allow_Null => False,
+         Dest => Tag_Buf, Len => Tag_Len,
+         Is_Null => Is_Null, Status => Status);
+      if Status /= PG_Data.Types.Data_OK or else Is_Null then
+         if Status = PG_Data.Types.Data_OK then
+            Status := PG_Data.Types.Data_Unexpected_Null;
+         end if;
+         return;
+      end if;
+      Vault_DTO.Tag_Strings.From_String
+        (Tag_Buf (1 .. Tag_Len), Item.Enrichment_Tag, B_Stat);
+      if not JSON_Binder.Types.Is_OK (B_Stat) then
+         Status := PG_Data.Types.Data_Buffer_Overflow;
+         return;
+      end if;
+
+      PG_Data.Values.Read_Int32
+        (Row, Data, 5, Allow_Null => False,
+         Value => Item.Risk_Score, Is_Null => Is_Null, Status => Status);
+      if Status = PG_Data.Types.Data_OK and then Is_Null then
+         Status := PG_Data.Types.Data_Unexpected_Null;
+      end if;
+   end Map_Vault_Item_Row;
 
    procedure Encode_Insert_Vault_Item
      (Owner          : String;
@@ -233,6 +223,66 @@ is
          Status        => Status,
          Result_Format => PG_Wire.Types.Format_Binary);
    end Encode_Insert_Vault_Item;
+
+   procedure Encode_Find_Vault_Item_By_ID
+     (Item_ID : Interfaces.Integer_64;
+      Output  : in out PG_Wire.Types.Octet_Array;
+      Last    : out PG_Wire.Types.Byte_Count;
+      Status  : out PG_Data.Types.Data_Status)
+   is
+      SQL_Str : constant PG_Wire.Types.Octet_Array :=
+        PG_Wire.Types.From_String
+          ("SELECT ""id""::int8,""owner""::text,""title""::text,"
+           & """enrichment_tag""::text,""risk_score""::int4 "
+           & "FROM ""public"".""vault_items"" WHERE ""id"" = $1");
+      Params  : PG_Data.Values.Param_List;
+   begin
+      Last := 0;
+      PG_Data.Values.Clear (Params);
+      PG_Data.Values.Bind_Int64 (Params, Item_ID, Status);
+      if Status /= PG_Data.Types.Data_OK then
+         return;
+      end if;
+      PG_Data.Query.Encode_Query
+        (SQL           => SQL_Str,
+         Params        => Params,
+         Output        => Output,
+         Last          => Last,
+         Status        => Status,
+         Result_Format => PG_Wire.Types.Format_Binary);
+   end Encode_Find_Vault_Item_By_ID;
+
+   procedure Encode_Count_Items_Filtered
+     (Owner    : String;
+      Min_Risk : Interfaces.Integer_32;
+      Output   : in out PG_Wire.Types.Octet_Array;
+      Last     : out PG_Wire.Types.Byte_Count;
+      Status   : out PG_Data.Types.Data_Status)
+   is
+      SQL_Str : constant PG_Wire.Types.Octet_Array :=
+        PG_Wire.Types.From_String
+          ("SELECT COUNT(*)::int8 FROM ""public"".""vault_items"" "
+           & "WHERE ""owner"" = $1 AND ""risk_score"" >= $2");
+      Params  : PG_Data.Values.Param_List;
+   begin
+      Last := 0;
+      PG_Data.Values.Clear (Params);
+      PG_Data.Values.Bind_String (Params, Owner, Status);
+      if Status /= PG_Data.Types.Data_OK then
+         return;
+      end if;
+      PG_Data.Values.Bind_Int32 (Params, Min_Risk, Status);
+      if Status /= PG_Data.Types.Data_OK then
+         return;
+      end if;
+      PG_Data.Query.Encode_Query
+        (SQL           => SQL_Str,
+         Params        => Params,
+         Output        => Output,
+         Last          => Last,
+         Status        => Status,
+         Result_Format => PG_Wire.Types.Format_Binary);
+   end Encode_Count_Items_Filtered;
 
    procedure Encode_Count_Vault_Items
      (Output : in out PG_Wire.Types.Octet_Array;

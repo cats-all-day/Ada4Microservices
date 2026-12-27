@@ -372,11 +372,10 @@ procedure Test_HTTP_Client is
              Got_Req_Hdr and then Got_Req_Dat);
 
       --  Server queues 200 OK response + DATA
-      Resp_Fields.Count := 2;
-      Resp_Fields.Items (1) :=
-        HTTP2.HPACK.Make_Field_From_String (":status", "200");
-      Resp_Fields.Items (2) :=
-        HTTP2.HPACK.Make_Field_From_String ("content-type", "text/plain");
+      Resp_Fields := HTTP2.HPACK.Empty_Field_List;
+      HTTP2.HPACK.Append_Field_String (Resp_Fields, ":status", "200");
+      HTTP2.HPACK.Append_Field_String
+        (Resp_Fields, "content-type", "text/plain");
       HTTP2.Connection.Queue_Response_Headers
         (Srv_Conn, 1, Resp_Fields, False, True, H2_St);
       Check ("server queued H2 response headers", HTTP2.Types.Is_OK (H2_St));

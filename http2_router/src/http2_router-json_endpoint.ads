@@ -53,6 +53,7 @@ is
      with Pre  => Response_Body'Length >= Max_JSON_Error_Body_Size,
           Post => Response_Body_Len <= Response_Body'Length
                   and then Response_Headers.Count = 4
+                  and then Response_Headers.Arena_Len <= 128
                   and then (if Head.Method = Method_HEAD then
                               Response_Body_Len = 0);
 
@@ -72,6 +73,7 @@ is
       Map_Schema_To_400  : Boolean := True)
      with Pre  => Response_Body'Length >= Max_JSON_Error_Body_Size,
           Post => Response_Body_Len <= Response_Body'Length
-                  and then Response_Headers.Count = 4;
+                  and then Response_Headers.Count = 4
+                  and then Response_Headers.Arena_Len <= 128;
 
 end HTTP2_Router.JSON_Endpoint;
