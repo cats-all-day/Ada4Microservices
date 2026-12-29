@@ -1,7 +1,7 @@
 --  Implementation of E2E_Callbacks (SPARK_Mode => Off).
 
+with HTTP2.HPACK;
 with PG_Data.Types;
-with HTTP2_Webserver.App;
 with E2E_Handlers;
 
 package body E2E_Callbacks
@@ -30,40 +30,37 @@ is
       Head_Only : constant Boolean :=
         (Head.Method = HTTP2_Router.Types.Method_HEAD);
       D_Stat    : PG_Data.Types.Data_Status;
+      Q_Len     : PG_Wire.Types.Byte_Count;
+      Hdrs      : HTTP2.HPACK.Field_List;
+      Body_Len  : Natural;
+      Status    : HTTP2_Router.Types.HTTP_Status_Code;
       Ready_DB  : Boolean;
    begin
-      Next             := Default_Next_Action;
-      Next.Kind        := Action_Respond;
-      Next.HTTP_Status := HTTP2_Router.Types.Status_404_Not_Found;
-      Resp_Body        := [others => 0];
+      Resp_Body := [others => 0];
 
       if Match.Handler = E2E_Handlers.Handler_DB_Ping then
-         E2E_Handlers.Encode_DB_Ping_Query
-           (PG_Query, Next.PG_Query_Len, D_Stat);
+         E2E_Handlers.Encode_DB_Ping_Query (PG_Query, Q_Len, D_Stat);
          if D_Stat = PG_Data.Types.Data_OK then
-            Next.Kind      := Action_Query_DB;
-            Next.Query_Tag := Tag_DB_Ping;
+            Emit_DB_Query (Tag_DB_Ping, Q_Len, Next);
          else
-            Next.HTTP_Status :=
-              HTTP2_Router.Types.Status_500_Internal_Server_Error;
-            HTTP2_Webserver.App.Build_Service_Error_Response
-              (Next.HTTP_Status, "db_encode_failed", Head_Only,
-               Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
+            Emit_Error_Response
+              (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+               "db_encode_failed", Head_Only, Next, Resp_Body);
          end if;
       elsif Match.Handler = E2E_Handlers.Handler_DB_Echo then
          E2E_Handlers.Prepare_DB_Echo_Query
            (Head, Request_Body, Body_Overflowed,
-            PG_Query, Next.PG_Query_Len, Ready_DB,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
-            Next.HTTP_Status);
+            PG_Query, Q_Len, Ready_DB,
+            Hdrs, Resp_Body, Body_Len, Status);
          if Ready_DB then
-            Next.Kind      := Action_Query_DB;
-            Next.Query_Tag := Tag_DB_Echo;
+            Emit_DB_Query (Tag_DB_Echo, Q_Len, Next);
+         else
+            Emit_JSON_Response (Status, Hdrs, Body_Len, Next);
          end if;
       else
-         HTTP2_Webserver.App.Build_Service_Error_Response
-           (Next.HTTP_Status, "not_found", Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
+         Emit_Error_Response
+           (HTTP2_Router.Types.Status_404_Not_Found,
+            "not_found", Head_Only, Next, Resp_Body);
       end if;
    end On_Request;
 
@@ -79,36 +76,30 @@ is
       Out_Body  : in out HTTP2.Types.Octet_Array)
    is
       pragma Unreferenced (Ctx, PG_Query, Out_Body);
+      Hdrs     : HTTP2.HPACK.Field_List;
+      Body_Len : Natural;
+      Status   : HTTP2_Router.Types.HTTP_Status_Code;
    begin
-      Next      := Default_Next_Action;
-      Next.Kind := Action_Respond;
-      Resp_Body := [others => 0];
-
       if not Outcome.Succeeded then
-         Next.HTTP_Status := Outcome.HTTP_Status;
-         HTTP2_Webserver.App.Build_Service_Error_Response
+         Emit_Error_Response
            (Outcome.HTTP_Status,
             Outcome.Error_Code (1 .. Outcome.Error_Len),
-            Head_Only, Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
+            Head_Only, Next, Resp_Body);
          return;
       end if;
 
       if Query_Tag = Tag_DB_Ping then
          E2E_Handlers.Decode_DB_Ping_Response
-           (PG_Bytes, Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
-            Next.HTTP_Status);
+           (PG_Bytes, Head_Only, Hdrs, Resp_Body, Body_Len, Status);
+         Emit_JSON_Response (Status, Hdrs, Body_Len, Next);
       elsif Query_Tag = Tag_DB_Echo then
          E2E_Handlers.Decode_DB_Echo_Response
-           (PG_Bytes, Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
-            Next.HTTP_Status);
+           (PG_Bytes, Head_Only, Hdrs, Resp_Body, Body_Len, Status);
+         Emit_JSON_Response (Status, Hdrs, Body_Len, Next);
       else
-         Next.HTTP_Status :=
-           HTTP2_Router.Types.Status_500_Internal_Server_Error;
-         HTTP2_Webserver.App.Build_Service_Error_Response
-           (Next.HTTP_Status, "unknown_query_tag", Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
+         Emit_Error_Response
+           (HTTP2_Router.Types.Status_500_Internal_Server_Error,
+            "unknown_query_tag", Head_Only, Next, Resp_Body);
       end if;
    end On_DB_Reply;
 

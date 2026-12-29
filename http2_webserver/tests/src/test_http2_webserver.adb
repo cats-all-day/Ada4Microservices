@@ -57,6 +57,7 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Outer_Bookends_And_Pipeline;
    procedure Test_Non_Blocking_Outbound_HTTP;
    procedure Test_Workflow_And_Live_Continuations;
+   procedure Test_Workflow_Builders_And_Auth_Gate;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -1247,6 +1248,128 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Workflow_And_Live_Continuations");
    end Test_Workflow_And_Live_Continuations;
 
+   procedure Test_Workflow_Builders_And_Auth_Gate is
+      use HTTP2_Webserver.Workflow;
+      use Spark_Webserver_Verify;
+      use type Verified_Auth_Gate.Gate_Outcome;
+
+      Next      : Next_Action;
+      Resp_Body : HTTP2.Types.Octet_Array (1 .. Max_JSON_Resp_Bytes) :=
+        [others => 0];
+      PG_Query  : PG_Wire.Types.Octet_Array (1 .. 64) := [others => 0];
+      Out_Body  : HTTP2.Types.Octet_Array (1 .. 64) := [others => 0];
+      PG_Bytes  : constant PG_Wire.Types.Octet_Array (1 .. 4) := [others => 0];
+      Out_Req   : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Hdrs      : constant HTTP2.HPACK.Field_List :=
+        HTTP2.HPACK.Empty_Field_List;
+      Ctx       : Verify_Gate_Context;
+      Outcome   : Verified_Auth_Gate.Gate_Outcome;
+      DB_OK     : constant DB_Outcome :=
+        (Succeeded      => True,
+         In_Transaction => False,
+         Tx_Failed      => False,
+         HTTP_Status    => Status_200_OK,
+         Error_Code     => [others => ' '],
+         Error_Len      => 0);
+      DB_Fail   : constant DB_Outcome :=
+        (Succeeded      => False,
+         In_Transaction => False,
+         Tx_Failed      => False,
+         HTTP_Status    => Status_503_Service_Unavailable,
+         Error_Code     => ['p', 'o', 'o', 'l', others => ' '],
+         Error_Len      => 4);
+   begin
+      Emit_DB_Query (42, 128, Next);
+      Check (Next.Kind = Action_Query_DB and then Next.Query_Tag = 42
+             and then Next.PG_Query_Len = 128,
+             "Emit_DB_Query sets tag and length");
+
+      Emit_Tx_Step (Action_Tx_Begin, 10, 99, Next);
+      Check (Next.Kind = Action_Tx_Begin and then Next.Query_Tag = 10
+             and then Next.PG_Query_Len = 0,
+             "Emit_Tx_Step Begin zeroes PG_Query_Len");
+
+      Emit_Tx_Step (Action_Tx_Query, 11, 64, Next);
+      Check (Next.Kind = Action_Tx_Query and then Next.Query_Tag = 11
+             and then Next.PG_Query_Len = 64,
+             "Emit_Tx_Step Query keeps PG_Query_Len");
+
+      Emit_Tx_Step (Action_Tx_Rollback, 12, 0, Next);
+      Check (Next.Kind = Action_Tx_Rollback and then Next.Query_Tag = 12,
+             "Emit_Tx_Step Rollback sets kind and tag");
+
+      Out_Req.Port := 8_080;
+      Emit_HTTP_JSON (55, Out_Req, 20, Force_HTTP_2, 3_000, Next);
+      Check (Next.Kind = Action_Call_HTTP and then Next.Request_Tag = 55
+             and then Next.Out_Body_Len = 20
+             and then Next.Proto_Pref = Force_HTTP_2
+             and then Next.Timeout_Ms = 3_000,
+             "Emit_HTTP_JSON sets outbound HTTP fields");
+
+      Emit_JSON_Response (Status_201_Created, Hdrs, 12, Next);
+      Check (Next.Kind = Action_Respond
+             and then Next.HTTP_Status = Status_201_Created
+             and then Next.Resp_Body_Len = 12,
+             "Emit_JSON_Response sets status and length");
+
+      Emit_Error_Response (Status_403_Forbidden, "denied", False,
+                           Next, Resp_Body);
+      Check (Next.Kind = Action_Respond
+             and then Next.HTTP_Status = Status_403_Forbidden
+             and then Body_Contains (Resp_Body, Next.Resp_Body_Len, "denied"),
+             "Emit_Error_Response builds JSON error");
+
+      --  Auth_Gate: before_auth rejection stops before lookup or dispatch
+      Ctx := (Reject_Before => True, Has_Cookie => True, others => False);
+      Verify_Gate_Flow (Ctx, Hdrs, False, Outcome, Next, Resp_Body,
+                        PG_Query, Out_Body);
+      Check (Outcome = Verified_Auth_Gate.Gate_Rejected_Before_Auth
+             and then Next.Kind = Action_Respond
+             and then not Ctx.Dispatched,
+             "Auth_Gate before_auth rejection");
+
+      --  Auth_Gate: missing cookie fail-closes with 401
+      Ctx := (Has_Cookie => False, others => False);
+      Verify_Gate_Flow (Ctx, Hdrs, False, Outcome, Next, Resp_Body,
+                        PG_Query, Out_Body);
+      Check (Outcome = Verified_Auth_Gate.Gate_Rejected_Auth
+             and then Next.Kind = Action_Respond
+             and then Next.HTTP_Status = Status_401_Unauthorized
+             and then not Ctx.Dispatched,
+             "Auth_Gate missing cookie -> 401");
+
+      --  Auth_Gate: cookie present -> pending DB lookup -> DB error -> 503
+      Ctx := (Has_Cookie => True, Session_OK => True, others => False);
+      Verify_Gate_Flow (Ctx, Hdrs, False, Outcome, Next, Resp_Body,
+                        PG_Query, Out_Body);
+      Check (Outcome = Verified_Auth_Gate.Gate_Pending_Session_Lookup
+             and then Next.Kind = Action_Query_DB
+             and then Next.Query_Tag = Verify_Session_Lookup_Tag,
+             "Auth_Gate emits session lookup DB query");
+
+      Verified_Auth_Gate.Complete_Session_Lookup
+        (Ctx, DB_Fail, PG_Bytes, False, Outcome, Next, Resp_Body,
+         PG_Query, Out_Body);
+      Check (Outcome = Verified_Auth_Gate.Gate_DB_Error
+             and then Next.Kind = Action_Respond
+             and then Next.HTTP_Status = Status_503_Service_Unavailable
+             and then not Ctx.Dispatched,
+             "Auth_Gate DB failure -> 503");
+
+      --  Auth_Gate: valid session -> Authorized -> dispatches protected DB
+      Verified_Auth_Gate.Complete_Session_Lookup
+        (Ctx, DB_OK, PG_Bytes, False, Outcome, Next, Resp_Body,
+         PG_Query, Out_Body);
+      Check (Outcome = Verified_Auth_Gate.Gate_Authorized
+             and then Next.Kind = Action_Query_DB
+             and then Next.Query_Tag = Verify_Protected_DB_Tag
+             and then Ctx.Authorized and then Ctx.Dispatched,
+             "Auth_Gate valid session -> authorized dispatch");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Workflow_Builders_And_Auth_Gate");
+   end Test_Workflow_Builders_And_Auth_Gate;
+
 begin
    Test_Config;
    Test_App_Unit;
@@ -1256,5 +1379,6 @@ begin
    Test_Outer_Bookends_And_Pipeline;
    Test_Non_Blocking_Outbound_HTTP;
    Test_Workflow_And_Live_Continuations;
+   Test_Workflow_Builders_And_Auth_Gate;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Webserver;

@@ -169,5 +169,172 @@
         }
       ]
     }
+  ],
+  "workflow_package": "Vault_Workflows",
+  "shared_steps": [
+    {
+      "name": "Session_Lookup",
+      "event": "db",
+      "transitions": [
+        "Session_Revoke",
+        "Admin_Count",
+        "Enrich_HTTP",
+        "Item_Get",
+        "Items_List",
+        "Tx_Begin",
+        "Done"
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Schema_Validate",
+      "requires_auth": false,
+      "steps": [
+        {
+          "name": "Schema_Validate",
+          "event": "db",
+          "transitions": ["Schema_Validate", "Done"]
+        }
+      ]
+    },
+    {
+      "name": "OTP_Request",
+      "requires_auth": false,
+      "steps": [
+        {
+          "name": "OTP_Insert",
+          "event": "db",
+          "transitions": ["Mailpit_HTTP", "Done"]
+        },
+        {
+          "name": "Mailpit_HTTP",
+          "event": "http",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "OTP_Verify",
+      "requires_auth": false,
+      "steps": [
+        {
+          "name": "OTP_Lookup",
+          "event": "db",
+          "transitions": ["OTP_Update_OK", "OTP_Update_Fail", "Done"]
+        },
+        {
+          "name": "OTP_Update_OK",
+          "event": "db",
+          "transitions": ["Session_Insert", "Done"]
+        },
+        {
+          "name": "OTP_Update_Fail",
+          "event": "db",
+          "transitions": ["Done"]
+        },
+        {
+          "name": "Session_Insert",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "Me",
+      "requires_auth": true,
+      "steps": []
+    },
+    {
+      "name": "Logout",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Session_Revoke",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "Admin_Audit",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Admin_Count",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "Create_Item",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Enrich_HTTP",
+          "event": "http",
+          "transitions": ["Item_Insert", "Done"]
+        },
+        {
+          "name": "Item_Insert",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "Get_Item",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Item_Get",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "List_Items",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Items_List",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    },
+    {
+      "name": "Batch_Items",
+      "requires_auth": true,
+      "steps": [
+        {
+          "name": "Tx_Begin",
+          "event": "db",
+          "transitions": ["Tx_Insert_1", "Tx_Rollback", "Done"]
+        },
+        {
+          "name": "Tx_Insert_1",
+          "event": "db",
+          "transitions": ["Tx_Insert_2", "Tx_Rollback", "Done"]
+        },
+        {
+          "name": "Tx_Insert_2",
+          "event": "db",
+          "transitions": ["Tx_Commit", "Tx_Rollback", "Done"]
+        },
+        {
+          "name": "Tx_Commit",
+          "event": "db",
+          "transitions": ["Done"]
+        },
+        {
+          "name": "Tx_Rollback",
+          "event": "db",
+          "transitions": ["Done"]
+        }
+      ]
+    }
   ]
 }

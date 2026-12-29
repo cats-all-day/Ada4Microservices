@@ -4,6 +4,9 @@
 --  ordering together.
 
 with Interfaces;
+with HTTP2.Types;
+with HTTP2.HPACK;
+with PG_Wire.Types;
 with App_Auth.Types;            use App_Auth.Types;
 with App_Auth.Principal;        use App_Auth.Principal;
 with App_Auth.Principal.Session_Provider;
@@ -12,8 +15,11 @@ with HTTP2_Router.Auth;
 with HTTP2_Router.Pipeline;     use HTTP2_Router.Pipeline;
 with HTTP2_Router.Pipeline.Runner;
 with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
+with HTTP2_Webserver.App;
 with HTTP2_Webserver.Bookends;  use HTTP2_Webserver.Bookends;
 with HTTP2_Webserver.Bookends.Lifecycle;
+with HTTP2_Webserver.Workflow;
+with HTTP2_Webserver.Workflow.Auth_Gate;
 
 package Spark_Webserver_Verify
   with SPARK_Mode => On
@@ -157,5 +163,120 @@ is
       Trace : out Bookend_Lifecycle_Trace)
      with Pre  => Match.Outcome = Match_OK,
           Post => Bookend_Lifecycle_Valid (Trace);
+
+   --  Concrete SPARK Gold verification instantiation of
+   --  HTTP2_Webserver.Workflow.Auth_Gate.
+   Verify_Session_Lookup_Tag : constant Interfaces.Unsigned_32 := 77;
+   Verify_Protected_DB_Tag   : constant Interfaces.Unsigned_32 := 88;
+
+   type Verify_Gate_Context is record
+      Reject_Before   : Boolean := False;
+      Has_Cookie      : Boolean := False;
+      Encode_Fail     : Boolean := False;
+      Session_OK      : Boolean := False;
+      Before_Ran      : Boolean := False;
+      Lookup_Prepared : Boolean := False;
+      Reply_Resolved  : Boolean := False;
+      Authorized      : Boolean := False;
+      Dispatched      : Boolean := False;
+   end record;
+
+   function Gate_Context_Valid (Ctx : Verify_Gate_Context) return Boolean is
+     (if Ctx.Dispatched then Ctx.Authorized);
+
+   function Gate_Is_Authorized (Ctx : Verify_Gate_Context) return Boolean is
+     (Ctx.Authorized);
+
+   procedure Gate_Before_Auth
+     (Ctx             : in out Verify_Gate_Context;
+      Should_Continue : out Boolean;
+      Err_Status      : out HTTP_Status_Code;
+      Err_Headers     : out HTTP2.HPACK.Field_List;
+      Err_Body        : out HTTP2.Types.Octet_Array;
+      Err_Body_Len    : out Natural)
+     with Pre  => Gate_Context_Valid (Ctx),
+          Post => Gate_Context_Valid (Ctx);
+
+   procedure Gate_Prepare_Lookup
+     (Ctx           : in out Verify_Gate_Context;
+      Headers       : HTTP2.HPACK.Field_List;
+      PG_Query      : in out PG_Wire.Types.Octet_Array;
+      PG_Query_Len  : out PG_Wire.Types.Byte_Count;
+      Needs_Lookup  : out Boolean;
+      Encode_Failed : out Boolean)
+     with Pre  => Gate_Context_Valid (Ctx),
+          Post => Gate_Context_Valid (Ctx);
+
+   procedure Gate_Resolve_Reply
+     (Ctx               : in out Verify_Gate_Context;
+      PG_Bytes          : PG_Wire.Types.Octet_Array;
+      Has_Valid_Session : out Boolean)
+     with Pre  => Gate_Context_Valid (Ctx),
+          Post => Gate_Context_Valid (Ctx);
+
+   procedure Gate_Authorize
+     (Ctx               : in out Verify_Gate_Context;
+      Has_Valid_Session : Boolean;
+      Head_Only         : Boolean;
+      Authorized        : out Boolean;
+      Err_Status        : out HTTP_Status_Code;
+      Err_Headers       : out HTTP2.HPACK.Field_List;
+      Err_Body          : out HTTP2.Types.Octet_Array;
+      Err_Body_Len      : out Natural)
+     with Pre  => Gate_Context_Valid (Ctx),
+          Post => Gate_Context_Valid (Ctx)
+                  and then (if Authorized then Ctx.Authorized);
+
+   procedure Gate_Dispatch
+     (Ctx       : in out Verify_Gate_Context;
+      Head_Only : Boolean;
+      Next      : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array;
+      PG_Query  : in out PG_Wire.Types.Octet_Array;
+      Out_Body  : in out HTTP2.Types.Octet_Array)
+     with Pre  => Gate_Context_Valid (Ctx),
+          Post => Gate_Context_Valid (Ctx)
+                  and then Ctx.Authorized = Ctx'Old.Authorized
+                  and then HTTP2_Webserver.Workflow."="
+                    (Next.Kind, HTTP2_Webserver.Workflow.Action_Query_DB);
+
+   package Verified_Auth_Gate is new HTTP2_Webserver.Workflow.Auth_Gate
+     (Workflow_Context       => Verify_Gate_Context,
+      Session_Lookup_Tag     => Verify_Session_Lookup_Tag,
+      Context_Valid          => Gate_Context_Valid,
+      Is_Authorized          => Gate_Is_Authorized,
+      Run_Before_Auth        => Gate_Before_Auth,
+      Prepare_Session_Lookup => Gate_Prepare_Lookup,
+      Resolve_Session_Reply  => Gate_Resolve_Reply,
+      Authorize_Request      => Gate_Authorize,
+      Dispatch_Authorized    => Gate_Dispatch);
+
+   use type Verified_Auth_Gate.Gate_Outcome;
+
+   procedure Verify_Gate_Flow
+     (Ctx       : in out Verify_Gate_Context;
+      Headers   : HTTP2.HPACK.Field_List;
+      Head_Only : Boolean;
+      Outcome   : out Verified_Auth_Gate.Gate_Outcome;
+      Next      : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array;
+      PG_Query  : in out PG_Wire.Types.Octet_Array;
+      Out_Body  : in out HTTP2.Types.Octet_Array)
+     with Pre  => Gate_Context_Valid (Ctx)
+                  and then Resp_Body'Length >=
+                             HTTP2_Webserver.App.Max_JSON_Resp_Bytes,
+          Post =>
+            Gate_Context_Valid (Ctx)
+            and then
+              (if Outcome =
+                    Verified_Auth_Gate.Gate_Pending_Session_Lookup
+               then
+                 HTTP2_Webserver.Workflow."="
+                   (Next.Kind, HTTP2_Webserver.Workflow.Action_Query_DB)
+                 and then Interfaces."="
+                   (Next.Query_Tag, Verify_Session_Lookup_Tag)
+               elsif Outcome /= Verified_Auth_Gate.Gate_Authorized then
+                 HTTP2_Webserver.Workflow."="
+                   (Next.Kind, HTTP2_Webserver.Workflow.Action_Respond));
 
 end Spark_Webserver_Verify;

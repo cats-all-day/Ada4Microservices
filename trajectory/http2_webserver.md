@@ -615,3 +615,83 @@ fix cycle is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (7.59 s, 0 warnings/errors)
 - **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**8,655 / 8,655 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
 - **Test (`alr -n test`):** PASS
+
+
+---
+
+## Roadmap v4 — Composable Workflow Action Builders & `Auth_Gate`
+
+### Iteration 1 — `HTTP2_Webserver.Workflow.Emit_JSON_Response`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-workflow.ads:139:35: error: operator for type "Field_List" defined at http2-hpack.ads:59 is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** The postcondition `Next.Resp_Headers = Headers` on `Emit_JSON_Response` compares `HTTP2.HPACK.Field_List` without `use type HTTP2.HPACK.Field_List;` visibility in `http2_webserver-workflow.ads`.
+- **Fix / Diff Summary:** Added `use type HTTP2.HPACK.Field_List;` to `HTTP2_Webserver.Workflow`.
+- **Outcome:** Re-running `http2_webserver` build, prove, and test.
+
+### Iteration 2 — `HTTP2_Webserver.Workflow`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-workflow.ads:18:04: warning: use clause for type "Byte_Count" defined at pg_wire-types.ads:30 has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Wire.Types.Byte_Count` is a subtype of `Standard.Natural`, so its equality operator is already directly visible and `use type` triggers `-gnatwu` under `-gnatwae`.
+- **Fix / Diff Summary:** Removed `use type PG_Wire.Types.Byte_Count;` from `http2_webserver-workflow.ads`.
+- **Outcome:** Re-running `http2_webserver` build, prove, and test.
+
+### Iteration 3 — `HTTP2_Webserver.Workflow.Emit_Error_Response`
+- **Gate:** `gnatprove`
+- **Check / Message:** `http2_webserver-workflow.adb:85:24: warning: unused assignment` (`Resp_Body := [others => 0];`) under `--warnings=error`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `HTTP2_Webserver.App.Build_Service_Error_Response` takes `Body_Buf : out HTTP2.Types.Octet_Array` and unconditionally writes it, making the preceding `Resp_Body := [others => 0];` dead under GNATprove flow analysis. Likewise, in `Auth_Gate.Begin_Auth` and `Complete_Session_Lookup`, `Next` and `Resp_Body` are unconditionally overwritten on every path by `out` parameters.
+- **Fix / Diff Summary:** Removed redundant dead pre-assignments to `Resp_Body` (and `Next` where overwritten on all paths) in `http2_webserver-workflow.adb` and `http2_webserver-workflow-auth_gate.adb`.
+- **Outcome:** Re-running `http2_webserver` build, prove, and test.
+
+### Iteration 4 — `Spark_Webserver_Verify.Verify_Gate_Flow`
+- **Gate:** `gnatprove` (`tests/http2_webserver_tests.gpr`)
+- **Check / Message:** `spark_webserver_verify.ads:240, 245: error: operator for type "Gate_Outcome" ... is not directly visible`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** The postcondition of `Verify_Gate_Flow` compared `Outcome = Verified_Auth_Gate.Gate_Pending_Session_Lookup` without `use type Verified_Auth_Gate.Gate_Outcome;` visibility in `spark_webserver_verify.ads`.
+- **Fix / Diff Summary:** Added `use type Verified_Auth_Gate.Gate_Outcome;` in `http2_webserver/tests/src/spark_webserver_verify.ads`.
+- **Outcome:** Re-running `spark_webserver_verify` GNATprove and `alr -n test`.
+
+### Iteration 5 — `Spark_Webserver_Verify` (`Gate_*` flow warnings)
+- **Gate:** `gnatprove` (`tests/http2_webserver_tests.gpr`)
+- **Check / Message:** `spark_webserver_verify.ads:182, 190, 198: warning: "Ctx" is not modified, could be IN` under `--warnings=error`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** The dummy `Gate_Before_Auth`, `Gate_Prepare_Lookup`, and `Gate_Resolve_Reply` formal implementations took `Ctx : in out Verify_Gate_Context` (required by `Auth_Gate`'s formal signature) without writing any field on `Ctx`.
+- **Fix / Diff Summary:** Added `Before_Ran`, `Lookup_Prepared`, and `Reply_Resolved` trace booleans to `Verify_Gate_Context` and set them in `Gate_Before_Auth`, `Gate_Prepare_Lookup`, and `Gate_Resolve_Reply`.
+- **Outcome:** Re-running `spark_webserver_verify` GNATprove and `alr -n test`.
+
+### Iteration 6 — `Test_HTTP2_Webserver.Test_Workflow_Builders_And_Auth_Gate`
+- **Gate:** `test` (`tests/http2_webserver_tests.gpr`)
+- **Check / Message:** `test_http2_webserver.adb:1255:07: warning: use clause for type "Byte_Count" defined at pg_wire-types.ads:30 has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `PG_Wire.Types.Byte_Count` is a subtype of `Natural`, so `use type` is redundant under `-gnatwae`.
+- **Fix / Diff Summary:** Removed `use type PG_Wire.Types.Byte_Count;` from `Test_Workflow_Builders_And_Auth_Gate` in `http2_webserver/tests/src/test_http2_webserver.adb`.
+- **Outcome:** Re-running `alr -n test`.
+
+### Milestone (v4) — Composable `HTTP2_Webserver.Workflow` Builders & `Auth_Gate` (PASS)
+- **Changes:**
+  - `HTTP2_Webserver.Workflow`: Added `Tx_Action_Kind` subtype and pure SPARK one-liner builders `Emit_DB_Query`, `Emit_Tx_Step`, `Emit_HTTP_JSON`, `Emit_JSON_Response`, and `Emit_Error_Response` with formal postconditions on action kind, tag, length, and header/body bounds.
+  - `HTTP2_Webserver.Workflow.Auth_Gate`: Added generic pure SPARK auth-before-workflow wrapper (`Begin_Auth`, `Complete_Session_Lookup`) proving fail-closed auth gating and response bounds without assuming contracts on generic formals.
+  - `Spark_Webserver_Verify` & `Test_HTTP2_Webserver`: Added concrete SPARK verification instantiation (`Verified_Auth_Gate`) and unit tests (`Test_Workflow_Builders_And_Auth_Gate`).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove lib (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**8,669 / 8,669 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **GNATprove verify (`tests/http2_webserver_tests.gpr -u spark_webserver_verify`):** PASS (**8,822 / 8,822 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS (all tests including `Test_Workflow_Builders_And_Auth_Gate`)
+
+### Iteration 7 — `Spark_Webserver_Verify` (`Gate_Context_Valid` contracts on `Auth_Gate` formals)
+- **Gate:** `gnatprove` (`tests/http2_webserver_tests.gpr`)
+- **Check / Message:** `http2_webserver-workflow-auth_gate.ads:80, 103` (in instantiation at `spark_webserver_verify.ads:226`): `medium: postcondition might fail, cannot prove Context_Valid (Ctx)`
+- **Counterexample (if any):** N/A (public formal procedures `Gate_*` lacked explicit `Post => Gate_Context_Valid (Ctx)` contracts).
+- **Diagnosis:** After strengthening `HTTP2_Webserver.Workflow.Auth_Gate` with a `Context_Valid` formal predicate (`Pre`/`Post` on `Begin_Auth` and `Complete_Session_Lookup`), the public verification harness procedures `Gate_Before_Auth`, `Gate_Prepare_Lookup`, `Gate_Resolve_Reply`, `Gate_Authorize`, and `Gate_Dispatch` in `Spark_Webserver_Verify` needed explicit `Post => Gate_Context_Valid (Ctx)` contracts.
+- **Fix / Diff Summary:** Added `Pre`/`Post` preserving `Gate_Context_Valid (Ctx)` on `Gate_*` in `spark_webserver_verify.ads` (and guarded `if Ctx.Authorized` in `Gate_Dispatch`).
+- **Outcome:** Re-running `http2_webserver` gates and `demo_app` GNATprove.
+
+### Milestone (v4 Final) — `Auth_Gate` Invariant Threading (`Context_Valid` + `Is_Authorized`) (PASS)
+- **Changes:**
+  - Strengthened `HTTP2_Webserver.Workflow.Auth_Gate` with generic formal predicates `Context_Valid` and `Is_Authorized`, proving `Context_Valid (Ctx)` preservation across `Begin_Auth` and `Complete_Session_Lookup`, `if Outcome = Gate_Authorized then Is_Authorized (Ctx)`, and response header/body bounds on all `Action_Respond` paths.
+  - Updated `Spark_Webserver_Verify` with `Gate_Context_Valid` and `Gate_Is_Authorized` contracts.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors)
+- **GNATprove lib (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**10,256 / 10,256 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **GNATprove verify (`tests/http2_webserver_tests.gpr -u spark_webserver_verify`):** PASS (**10,425 / 10,425 checks proved**, 0 unproved, 0 justified)
+- **Test (`alr -n test`):** PASS (all tests including `Test_Workflow_Builders_And_Auth_Gate`)
