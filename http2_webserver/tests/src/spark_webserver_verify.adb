@@ -168,4 +168,127 @@ is
       Full_Lifecycle.Execute_Request (State, Req, Trace);
    end Execute_With_Bookends;
 
+   procedure Gate_Before_Auth
+     (Ctx             : in out Verify_Gate_Context;
+      Should_Continue : out Boolean;
+      Err_Status      : out HTTP_Status_Code;
+      Err_Headers     : out HTTP2.HPACK.Field_List;
+      Err_Body        : out HTTP2.Types.Octet_Array;
+      Err_Body_Len    : out Natural)
+   is
+   begin
+      Ctx.Before_Ran := True;
+      Err_Status     := Status_400_Bad_Request;
+      Err_Headers  := HTTP2.HPACK.Empty_Field_List;
+      Err_Body     := [others => 0];
+      Err_Body_Len := 0;
+      if Ctx.Reject_Before then
+         Should_Continue := False;
+         if Err_Body'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes then
+            HTTP2_Webserver.App.Build_Service_Error_Response
+              (Status_400_Bad_Request, "before_rejected", False,
+               Err_Headers, Err_Body, Err_Body_Len);
+         end if;
+      else
+         Should_Continue := True;
+      end if;
+   end Gate_Before_Auth;
+
+   procedure Gate_Prepare_Lookup
+     (Ctx           : in out Verify_Gate_Context;
+      Headers       : HTTP2.HPACK.Field_List;
+      PG_Query      : in out PG_Wire.Types.Octet_Array;
+      PG_Query_Len  : out PG_Wire.Types.Byte_Count;
+      Needs_Lookup  : out Boolean;
+      Encode_Failed : out Boolean)
+   is
+      pragma Unreferenced (Headers, PG_Query);
+   begin
+      Ctx.Lookup_Prepared := True;
+      PG_Query_Len        := 0;
+      Needs_Lookup  := False;
+      Encode_Failed := False;
+      if Ctx.Encode_Fail then
+         Encode_Failed := True;
+      elsif Ctx.Has_Cookie then
+         Needs_Lookup := True;
+         PG_Query_Len := 4;
+      end if;
+   end Gate_Prepare_Lookup;
+
+   procedure Gate_Resolve_Reply
+     (Ctx               : in out Verify_Gate_Context;
+      PG_Bytes          : PG_Wire.Types.Octet_Array;
+      Has_Valid_Session : out Boolean)
+   is
+      pragma Unreferenced (PG_Bytes);
+   begin
+      Ctx.Reply_Resolved := True;
+      Has_Valid_Session  := Ctx.Session_OK;
+   end Gate_Resolve_Reply;
+
+   procedure Gate_Authorize
+     (Ctx               : in out Verify_Gate_Context;
+      Has_Valid_Session : Boolean;
+      Head_Only         : Boolean;
+      Authorized        : out Boolean;
+      Err_Status        : out HTTP_Status_Code;
+      Err_Headers       : out HTTP2.HPACK.Field_List;
+      Err_Body          : out HTTP2.Types.Octet_Array;
+      Err_Body_Len      : out Natural)
+   is
+   begin
+      Err_Status   := Status_401_Unauthorized;
+      Err_Headers  := HTTP2.HPACK.Empty_Field_List;
+      Err_Body     := [others => 0];
+      Err_Body_Len := 0;
+      if Has_Valid_Session then
+         Ctx.Authorized := True;
+         Authorized     := True;
+      else
+         Ctx.Authorized := False;
+         Ctx.Dispatched := False;
+         Authorized     := False;
+         if Err_Body'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes then
+            HTTP2_Webserver.App.Build_Service_Error_Response
+              (Status_401_Unauthorized, "unauthorized", Head_Only,
+               Err_Headers, Err_Body, Err_Body_Len);
+         end if;
+      end if;
+   end Gate_Authorize;
+
+   procedure Gate_Dispatch
+     (Ctx       : in out Verify_Gate_Context;
+      Head_Only : Boolean;
+      Next      : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array;
+      PG_Query  : in out PG_Wire.Types.Octet_Array;
+      Out_Body  : in out HTTP2.Types.Octet_Array)
+   is
+      pragma Unreferenced (Head_Only, PG_Query, Out_Body);
+   begin
+      Resp_Body := [others => 0];
+      if Ctx.Authorized then
+         Ctx.Dispatched := True;
+      end if;
+      HTTP2_Webserver.Workflow.Emit_DB_Query
+        (Verify_Protected_DB_Tag, 8, Next);
+   end Gate_Dispatch;
+
+   procedure Verify_Gate_Flow
+     (Ctx       : in out Verify_Gate_Context;
+      Headers   : HTTP2.HPACK.Field_List;
+      Head_Only : Boolean;
+      Outcome   : out Verified_Auth_Gate.Gate_Outcome;
+      Next      : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array;
+      PG_Query  : in out PG_Wire.Types.Octet_Array;
+      Out_Body  : in out HTTP2.Types.Octet_Array)
+   is
+   begin
+      Verified_Auth_Gate.Begin_Auth
+        (Ctx, Headers, Head_Only, Outcome, Next, Resp_Body,
+         PG_Query, Out_Body);
+   end Verify_Gate_Flow;
+
 end Spark_Webserver_Verify;

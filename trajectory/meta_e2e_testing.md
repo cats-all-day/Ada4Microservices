@@ -360,3 +360,171 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
 - **`demo_app` (`vault_api` + `vault_enrichment`):** `alr -n build -- -gnatwae -gnatyg -gnat2022` PASS (28.90 s)
 - **`test_pg19_e2e.py`:** PASS (`ALL PG 19 E2E CHECKS PASSED`)
 - **`test_demo_e2e.py`:** PASS (`ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED`, Phases 1–8 + Phase 7b, clean teardown)
+
+
+---
+
+## v4 Roadmap — Typed `Vault_Workflows`, Discriminated `Vault_Context`, Pure SPARK `Vault_Reducer`, & `Auth_Gate`
+
+### Iteration 1 (v4) — `Vault_Reducer` (`pragma Unreferenced` placement)
+- **Gate:** `build` (`meta_e2e_testing/demo_app`, `alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `vault_reducer.adb:1029, 1076, 1273, 1306, 1356, 1505, 1542, 1571, 1601, 1628, 1659: error: pragma "Unreferenced" argument must be in same declarative part`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `pragma Unreferenced (Consumed)` and `pragma Unreferenced (S_Res, Consumed)` were placed in statement lists / inner `declare` blocks rather than the declarative part where `Consumed` / `S_Res` were declared.
+- **Fix / Diff Summary:** Moved `pragma Unreferenced` declarations into the exact declarative parts of `Consumed` and `S_Res` in `Step_Batch_DB_Reply` and `Step_DB_Reply` (and checked `Trunc`, `Persist`, `Outcome`).
+- **Outcome:** Re-running `demo_app` and `e2e_app` build & `gnatprove`.
+
+### Iteration 2 (v4) — `Vault_Reducer` (`aspect Unreferenced` & unused `use type`)
+- **Gate:** `build` (`meta_e2e_testing/demo_app`, `alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `vault_reducer.adb:108:04: warning: use clause for type "Gate_Outcome" ... has no effect [-gnatwu]`
+  - `vault_reducer.adb:1029, 1075, 1273, 1305, 1354, 1502, 1538, 1566, 1595, 1621, 1651: warning: aspect Unreferenced specified for "Consumed" / "S_Res"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Placing `pragma Unreferenced` in the declarative part before a variable is passed as an `out` actual parameter triggers GNAT's `aspect Unreferenced` warning; in Ada/GNAT, `pragma Unreferenced` for an assigned `out` local variable must appear after the call in the same block where that variable is declared.
+- **Fix / Diff Summary:** Removed unused `use type Vault_Auth_Gate.Gate_Outcome;`, declared `Consumed` locally inside each `declare` block that decodes PG wire bytes, and placed `pragma Unreferenced (Consumed)` / `pragma Unreferenced (S_Res)` after the decode call in the same block.
+- **Outcome:** Re-running `demo_app` and `e2e_app` build & `gnatprove`.
+
+### Iteration 3 (v4) — `Vault_Reducer` (discriminant checks, cross-step invariants, `Risk_Score` overflow, & flow warnings)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `--level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `vault_reducer.adb:669, 674, 704, 767, 922, 1247`: `medium: discriminant check might fail` on whole-record `Ctx := ...` assignments.
+  - `vault_reducer.adb:365`: `medium: precondition might fail, cannot prove Trace.Stopped_Phase = Phase_None` (`Resume_From_Auth`).
+  - `vault_reducer.adb:630, 1151`: `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`Context_Invariant`, prover time/memory limit due to uncontracted inlined `Gate_*` helpers).
+  - `vault_reducer.adb:787`: `medium: precondition might fail, cannot prove Subj.Length >= 1` (`Encode_Find_Latest_By_Subject`).
+  - `vault_reducer.adb:1270`: `medium: precondition might fail, cannot prove Is_Valid_Expected_Schema (B.Schema)` (`Process_Current_Response`).
+  - `vault_reducer.adb:1314`: `medium: precondition might fail, cannot prove OTP_Code'Length <= 64` (`Build_Mailpit_Request`).
+  - `vault_reducer.adb:1501`: `medium: precondition might fail, cannot prove Is_Valid_Subject (S.Subject)` (`Remaining_TTL`).
+  - `vault_reducer.adb:1823`: `medium: range check might fail, cannot prove lower bound for Ctx.Enrich_Res.Risk_Score` (`Interfaces.Integer_32` conversion of untrusted upstream `Integer_64`).
+  - Flow warnings: unused pre-assignments to `Next`, `Updated`, `Persist`, `Err_Buf`, `Err_Len`, and unused post-call values `Pipe_Ctx`, `Principal`, `Presented`.
+- **Counterexample (if any):** Prover timeout / missing cross-step invariants & missing `Integer_32` range check on upstream `Risk_Score`.
+- **Diagnosis:** Moving the workflow state machine into `SPARK_Mode => On` surfaced real missing cross-step invariants (`not Ctx'Constrained`, `Schema_Batch` validity across `Step_Schema_Validate`, `OTP_Session_Rec` invariant across `Step_Session_Insert`, `Trace.Stopped_Phase = Phase_None` guard, `Is_Valid_Subject` check, `Secret_To_String` length postcondition, and explicit `Integer_32` range validation on upstream `Risk_Score`) plus modular contracts on `Gate_*` helpers.
+- **Fix / Diff Summary:**
+  1. Added `not Ctx'Constrained` to `Pre` of `Step`, `Step_Request`, `Step_DB_Reply`, and strengthened `Context_Invariant` with `Schema_Batch` (`Batch_Valid` & not `Completed`) and `OTP_Session_Rec` (`Session_Invariant`) invariants.
+  2. Added `Post => Secret_To_String'Result'Length = S.Length`, checked `Is_Valid_Subject (Subj)`, checked `Trace.Stopped_Phase = Phase_None`, checked `Ctx.OTP_Req_Raw_Code.Length <= 64`, and added `Integer_32` bounds check on `Ctx.Enrich_Res.Risk_Score`.
+  3. Added explicit `Pre`/`Post` contracts to `Gate_Run_Before_Auth`, `Gate_Prepare_Session_Lookup`, `Gate_Resolve_Session_Reply`, `Gate_Authorize_Request`, and `Gate_Dispatch_Authorized` so GNATprove verifies them modularly.
+  4. Cleaned up dead pre-assignments and added `Is_Authenticated (Principal)` / `pragma Unreferenced` for zeroized `Presented` and `Pipe_Ctx`.
+- **Outcome:** Re-running GNATprove on `vault_reducer` and `demo_app`.
+
+### Iteration 4 (v4) — `Vault_Reducer.Step_DB_Reply` (`OTP_Req_Raw_Code.Length > 64`)
+- **Gate:** `build` (`meta_e2e_testing/demo_app`, `alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `vault_reducer.adb:1404:44: warning: condition can only be True if invalid values present [-gnatwc]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `One_Time_Code.Types.Bounded_Secret.Length` already has subtype upper bound `64`, so `> 64` is always False; adding `Post => Secret_To_String'Result'Length = S.Length` is sufficient for GNATprove to prove `OTP_Code'Length <= 64`.
+- **Fix / Diff Summary:** Removed the redundant `if Ctx.OTP_Req_Raw_Code.Length > 64` branch from `vault_reducer.adb`.
+- **Outcome:** Re-running `demo_app` build & `Vault_Reducer`/`Vault_Workflows` GNATprove.
+
+### Iteration 5 (v4) — `Vault_Reducer` & `HTTP2_Webserver.Workflow.Auth_Gate` (`Context_Valid` invariant threading & `Before_Steps_Ran` guard)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `vault_reducer.adb:435:31`: `medium: precondition might fail, cannot prove Trace.Before_Steps_Ran = Pipeline.Before_Auth.Count` (`Resume_From_Auth`).
+  - `http2_webserver-workflow-auth_gate.adb:26, 93` (in instantiation at `vault_reducer.adb:145`): `medium: precondition might fail, cannot prove Ctx.Auth_Verified`.
+  - `vault_reducer.adb:85, 128, 714, 1241`: `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (prover time/memory limit).
+- **Counterexample (if any):** Prover timeout / missing `Context_Valid` predicate on `Auth_Gate`.
+- **Diagnosis:**
+  1. `HTTP2_Webserver.Workflow.Auth_Gate` lacked a `with function Context_Valid (Ctx : Workflow_Context) return Boolean;` formal predicate (the same pattern used by `Rate_Limiter.Limiter`), so `Begin_Auth` and `Complete_Session_Lookup` could neither assume nor guarantee `Context_Invariant (GS.Ctx)` across calls.
+  2. `Gate_Authorize_Request` guarded `Trace.Stopped_Phase /= Phase_None` but did not guard `Trace.Before_Steps_Ran /= State.Ctx.Match.Pipeline.Before_Auth.Count` before calling `Resume_From_Auth`.
+  3. `Set_Auth_State` did not carry `Context_Invariant (Ctx)` in its `Pre`/`Post`, forcing provers to re-expand all 11 variants of `Vault_Context`.
+- **Fix / Diff Summary:**
+  1. Added `with function Context_Valid (Ctx : Workflow_Context) return Boolean;` with `Pre => Context_Valid (Ctx)` and `Post => Context_Valid (Ctx)` to `HTTP2_Webserver.Workflow.Auth_Gate` (and updated `Spark_Webserver_Verify`).
+  2. Passed `Gate_Context_Valid` to `Vault_Auth_Gate`, added the `Trace.Before_Steps_Ran` guard in `Gate_Authorize_Request`, and added `Context_Invariant (Ctx)` to `Set_Auth_State`'s `Pre`/`Post`.
+  3. Set `Proof_Switches ("Ada") use ("-j0")` in `demo_app.gpr`.
+- **Outcome:** Re-running `http2_webserver` gates and `demo_app` GNATprove.
+
+### Iteration 6 (v4) — `Vault_Reducer` (modular helper decomposition & full `Resume_From_Auth` trace guard)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `vault_reducer.adb:311, 369`: `medium: assertion might fail` (`pragma Assert (State.Ctx.Auth_Verified)` accidentally duplicated into `Gate_Prepare_Session_Lookup` and `Gate_Resolve_Session_Reply`).
+  - `vault_reducer.adb:446`: `medium: precondition might fail, cannot prove not Trace.Auth_Lookup_Ran` (`Resume_From_Auth`).
+  - `vault_reducer.adb:130, 726, 1253`: `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`provers reached time and memory limit` in monolithic 200-500 line `Gate_Dispatch_Authorized`, `Step_Request`, and `Step_DB_Reply` mutating 11-variant `Vault_Context`).
+- **Counterexample (if any):** Prover timeout / memory limit on large multi-branch procedures over 11-variant discriminated `Vault_Context`.
+- **Diagnosis:**
+  1. The two accidental `pragma Assert (State.Ctx.Auth_Verified)` lines ran before authentication completed.
+  2. `Resume_From_Auth` requires all 7 pre-auth `Trace` fields (`Stopped_Phase = Phase_None`, `Before_Steps_Ran = Pipeline.Before_Auth.Count`, `not Auth_Lookup_Ran`, `not During_Auth_Ran`, `After_Steps_Ran = 0`, `not Handler_Ran`, `not Completed`).
+  3. Keeping 10+ workflow branches inside monolithic `Step_Request`, `Step_DB_Reply`, and `Gate_Dispatch_Authorized` caused SMT VC explosion over the 11-variant discriminated `Vault_Context` record; splitting into small per-workflow helpers (like `Step_Batch_DB_Reply`, which already proved cleanly) isolates each variant's VC.
+- **Fix / Diff Summary:**
+  1. Removed the two misplaced `pragma Assert` lines.
+  2. Guarded all 7 `Resume_From_Auth` `Trace` preconditions in `Gate_Authorize_Request`.
+  3. Decomposed `Gate_Dispatch_Authorized`, `Step_Request`, and `Step_DB_Reply` into small per-workflow helper procedures with `Pre`/`Post => Context_Invariant (Ctx)` contracts.
+- **Outcome:** Re-running `demo_app` build and GNATprove on `Vault_Reducer` and `Vault_Workflows`.
+
+### Iteration 7 (v4) — `Vault_Reducer` (final 4 checks: `Gate_Dispatch_Authorized` unprovable `Default_Next_Action` branch + SMT hints & `Init_Auth_Gate_State` extraction)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `vault_reducer.adb:164:24`: `medium: postcondition might fail, cannot prove Next.Kind = Action_Respond` (`Gate_Dispatch_Authorized`).
+  - `vault_reducer.adb:90, 1002, 1827`: `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`Gate_Prepare_Session_Lookup`, `Step_Request`, `Step_HTTP_Reply`, prover time/memory limit).
+- **Counterexample (if any):** On `Gate_Dispatch_Authorized`'s defensive guard branch when `Resp_Body'Length < Max_JSON_Resp_Bytes`, `Next` was left at `Default_Next_Action` which has no `Post => Result.Kind = Action_Respond`.
+- **Diagnosis:**
+  1. `Gate_Dispatch_Authorized` fell through with `Default_Next_Action` instead of `Emit_JSON_Response (Status_500_Internal_Server_Error, Empty_Field_List, 0, Next)` when `Resp_Body'Length < Max_JSON_Resp_Bytes`.
+  2. `Step_Request` still combined all 7 authenticated variant initializations + 2 precheck copy loops + `Vault_Auth_Gate.Begin_Auth` in one procedure, causing SMT timeout; extracting `Init_Auth_Gate_State` decouples them cleanly.
+  3. Adding local `pragma Assert (not Is_Protected_Step (Step_Done))` / `pragma Assert (not Is_Protected_Step (Step_Session_Lookup))` hints in `Gate_Prepare_Session_Lookup` and `Step_HTTP_Reply` avoids re-expanding `Is_Protected_Step` over the 11-variant record.
+- **Fix / Diff Summary:**
+  1. Replaced the `else` fallback in `Gate_Dispatch_Authorized` with `Emit_JSON_Response (Status_500_Internal_Server_Error, HTTP2.HPACK.Empty_Field_List, 0, Next)`.
+  2. Extracted `Init_Auth_Gate_State` from `Step_Request`.
+  3. Added `pragma Assert` hints for `Is_Protected_Step` in `Gate_Prepare_Session_Lookup` and `Step_HTTP_Reply`.
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Iteration 8 (v4) — `Vault_Reducer` (`Step_Request`, `Step_HTTP_Reply` final 2 checks & dead `Next` assignment)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `vault_reducer.adb:607:17`: `warning: unused assignment` (`Next := Default_Next_Action;` in `Gate_Dispatch_Authorized`).
+  - `vault_reducer.adb:1132:19` (`Step_Request`) & `vault_reducer.adb:1857:19` (`Step_HTTP_Reply`): `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (provers reached time/memory limit on `Step_Done` paths).
+- **Counterexample (if any):** Prover timeout expanding `Is_Protected_Step (Step_Done)` across multiple early-return paths.
+- **Diagnosis:** Adding `Emit_JSON_Response` in Iteration 7 made the initial `Next := Default_Next_Action;` in `Gate_Dispatch_Authorized` dead, and the remaining `Step_Done` early-return paths in `Step_Request` and `Step_HTTP_Reply` lacked the `pragma Assert (not Is_Protected_Step (Step_Done))` hint.
+- **Fix / Diff Summary:** Removed the dead `Next := Default_Next_Action;` in `Gate_Dispatch_Authorized` and added `pragma Assert (not Is_Protected_Step (Step_Done));` at the entry of `Step_Request` and `Step_HTTP_Reply` (plus `pragma Assert (Context_Invariant (GS.Ctx));` in `Step_Request`).
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Iteration 9 (v4) — `HTTP2_Webserver.Workflow.Auth_Gate` & `Vault_Reducer` (`Is_Authorized` postcondition)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `vault_reducer.adb:1131:19` (`Step_Request`, 21/22 proved) & `vault_reducer.adb:1858:19` (`Step_DB_Reply`, 55/56 proved): `medium: postcondition might fail, cannot prove Ctx.Auth_Verified`.
+- **Counterexample (if any):** `Auth_Gate.Begin_Auth` and `Complete_Session_Lookup` had no postcondition linking `Outcome = Gate_Authorized` to `Ctx.Auth_Verified`.
+- **Diagnosis:** `Step_Request` and `Step_DB_Reply` are the only two subprograms calling `Vault_Auth_Gate.Begin_Auth` / `Complete_Session_Lookup`; because `Auth_Gate` did not advertise `if Outcome = Gate_Authorized then Is_Authorized (Ctx)` (nor `if Next.Kind = Action_Respond then ...` bounds on the `Gate_Authorized` path), callers could not prove auth-gating postconditions on the `Gate_Authorized` branch.
+- **Fix / Diff Summary:**
+  1. Added `with function Is_Authorized (Ctx : Workflow_Context) return Boolean;` to `HTTP2_Webserver.Workflow.Auth_Gate` and strengthened `Begin_Auth` / `Complete_Session_Lookup` postconditions with `(if Outcome = Gate_Authorized then Is_Authorized (Ctx))` and response header/body bounds.
+  2. Passed `Gate_Is_Authorized` in `Spark_Webserver_Verify` and `Vault_Reducer`, and added `State.Ctx.Auth_Verified = State.Ctx'Old.Auth_Verified` to `Gate_Dispatch_Authorized`'s postcondition.
+- **Outcome:** Re-running `http2_webserver` gates and `demo_app` GNATprove.
+
+### Iteration 10 (v4) — `Vault_Reducer` (`Handle_Req_Auth` & `Handle_DB_Session_Lookup` extraction to eliminate 9 MB VC memout)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `vault_reducer.adb:1137:19` (`Step_Request`, 21/22 proved) & `vault_reducer.adb:1864:19` (`Step_DB_Reply`, 55/56 proved): `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`provers reached time and memory limit`).
+- **Counterexample (if any):** `vault_reducer__step_request.gnat-json` was 9.0 MB because `Gate_State` (`Vault_Context` + `Field_List`) lived in the same subprogram as all non-auth request/DB handlers.
+- **Diagnosis:** Declaring `GS : Gate_State` and calling `Vault_Auth_Gate.Begin_Auth` / `Complete_Session_Lookup` inside the top-level dispatchers `Step_Request` and `Step_DB_Reply` merged the 11-variant `Vault_Context` + `Gate_State` theories across all branches, causing SMT memory-limit exhaustion on the postcondition.
+- **Fix / Diff Summary:** Extracted `Handle_Req_Auth` from `Step_Request` and `Handle_DB_Session_Lookup` from `Step_DB_Reply` so `Gate_State` is isolated in tiny single-purpose helpers and `Step_Request` / `Step_DB_Reply` only dispatch to contracted helpers.
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Iteration 11 (v4) — `Vault_Reducer.Step_DB_Reply` (extract `Handle_DB_Schema_Validate` & `Handle_DB_OTP_Insert` to close final 1/1 VC)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `vault_reducer.adb:1980:19` (`Step_DB_Reply`): `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`provers reached time and memory limit`).
+- **Counterexample (if any):** `Step_Request`, `Handle_Req_Auth`, and `Handle_DB_Session_Lookup` all proved 100%; only `Step_DB_Reply` remained with 1 check timed out.
+- **Diagnosis:** `Step_DB_Reply` still contained the two remaining inline `Step_Schema_Validate` and `Step_OTP_Insert` bodies alongside the 4 helper calls, pushing its VC over the SMT memory limit.
+- **Fix / Diff Summary:** Extracted `Handle_DB_Schema_Validate` and `Handle_DB_OTP_Insert` out of `Step_DB_Reply` so `Step_DB_Reply` is a pure dispatcher over contracted helpers (matching `Step_Request`).
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Iteration 12 (v4) — `Vault_Reducer.Step_DB_Reply` (`Abort_With_Error` helper)
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `vault_reducer.adb:2123:19` (`Step_DB_Reply`): `medium: postcondition might fail, cannot prove Ctx.Auth_Verified` (`provers reached time and memory limit`).
+- **Counterexample (if any):** Only 1 check left in all of `Vault_Reducer` + `Vault_Workflows`.
+- **Diagnosis:** `Step_DB_Reply` still had 4 inline `if Ctx.Kind = Workflow_Batch_Items then Ctx.Batch_In_Tx := False; end if; Ctx.Step := Step_Done;` mutations of the 11-variant `Vault_Context` record across its error branches, whereas `Step_Request` (which proved cleanly) only called contracted helpers.
+- **Fix / Diff Summary:** Extracted `Abort_With_Error` (with `Post => Context_Invariant (Ctx) and then Next.Kind = Action_Respond ...`) and replaced all 4 inline error-reset blocks in `Step_DB_Reply` with calls to `Abort_With_Error`.
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Iteration 13 (v4) — `tools/ada4m_gen.py` (`Tag_To_Step` completeness postcondition) & `Vault_Reducer.Step_DB_Reply`
+- **Gate:** `gnatprove` (`meta_e2e_testing/demo_app`, `-u vault_reducer.ads vault_reducer.adb vault_workflows.ads vault_workflows.adb --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `vault_reducer.adb:2178:24` (`Step_DB_Reply`): `medium: postcondition might fail, cannot prove Next.Kind = Action_Tx_Rollback`. (`Context_Invariant` is now 100% proved everywhere!)
+- **Counterexample (if any):** `Tag_To_Step` postcondition `(if Valid then Step_Tag (Step) = Tag else Step = Step_Idle)` did not guarantee `Valid = (Tag <= Max_Step_Tag)`, so callers could not prove `Valid = True` when `Tag = Step_Tag (Ctx'Old.Step)`.
+- **Diagnosis:** Without `Valid = (Tag <= Max_Step_Tag)` on `Tag_To_Step`, GNATprove allowed the `not Tag_Valid` branch to be taken even when `Event.Query_Tag = Step_Tag (Ctx'Old.Step)`, bypassing `Step_Batch_DB_Reply` and `Action_Tx_Rollback`.
+- **Fix / Diff Summary:** Strengthened `Tag_To_Step`'s generated postcondition in `tools/ada4m_gen.py` to `Valid = (Tag <= Max_Step_Tag) and then (if Valid then Step_Tag (Step) = Tag else Step = Step_Idle)` and regenerated `vault_workflows.ads` (`--check` verified).
+- **Outcome:** Re-running `demo_app` build and GNATprove.
+
+### Milestone (v4) — Typed Workflows, Discriminated `Vault_Context`, Pure SPARK `Vault_Reducer`, & Live E2E Verification (PASS)
+- **Codegen (`tools/ada4m_gen.py --check`):** PASS (`vault_tables.ads`, `vault_dto.ads/.adb`, `vault_workflows.ads/.adb` in sync with `vault_spec.json`, including bijective `Step_Tag`/`Tag_To_Step` with `Valid = (Tag <= Max_Step_Tag)`, `Workflow_Requires_Auth`, `Step_Workflow`, `Is_Protected_Step`, `Step_Expects_Event`, and `Is_Legal_Transition`).
+- **`demo_app` (`vault_api` + `vault_enrichment`):**
+  - Replaced monolithic `Vault_Context` with mutable discriminated variant `Vault_Context (Kind : Workflow_Kind := Workflow_None)` in pure `SPARK_Mode => On` `Vault_Reducer`.
+  - Moved all multi-step orchestration (`On_Request`, `On_DB_Reply`, `On_HTTP_Reply`) out of `SPARK_Mode => Off` `Vault_Callbacks` (shrunk from 1,303 LOC to a thin ~240-LOC I/O boundary) into `Vault_Reducer.Step` using `HTTP2_Webserver.Workflow.Auth_Gate` and `Emit_*` action builders.
+  - Formally proved `Context_Invariant`, auth gating before protected DB/HTTP/Tx actions, transaction rollback on failed queries (`Outcome.Tx_Failed`), `Integer_32` bounds on untrusted upstream `Risk_Score`, and response header/body bounds.
+  - `alr -n build -- -gnatwae -gnatyg -gnat2022`: PASS (0 warnings/errors).
+  - `alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on`: PASS (**15,202 / 15,202 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`).
+- **`e2e_app`:** Updated `E2E_Callbacks` to use `HTTP2_Webserver.Workflow` `Emit_*` builders.
+  - `alr -n build -- -gnatwae -gnatyg -gnat2022`: PASS.
+  - `alr -n gnatprove -- --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`: PASS (**10,281 / 10,281 checks proved**, 0 unproved).
+- **Live Compose E2E (`test_demo_e2e.py`):** PASS (`40s`, `=== ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED ===`, Phases 1–8 + Phase 7b, clean teardown).
+- **Live Compose E2E (`test_pg19_e2e.py`):** PASS (`27s`, `ALL PG 19 E2E CHECKS PASSED`, TCP + `AF_UNIX`, `SCRAM-SHA-256`, `PG_POOL_SIZE=1`, `SIGTERM` drain, clean teardown).

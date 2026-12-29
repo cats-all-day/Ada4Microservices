@@ -2,16 +2,21 @@
 --  reply outcomes, and Max_Steps_Per_Request guard for HTTP2_Webserver.
 
 with Interfaces;
+with HTTP2.Types;
 with HTTP2.HPACK;
 with HTTP2_Router.Types;
 with HTTP_Client.Types;
 with PG_Wire.Types;
 with TLS_Client.Types;
 with HTTP2_Webserver.Config;
+with HTTP2_Webserver.App;
 
 package HTTP2_Webserver.Workflow
   with SPARK_Mode => On
 is
+   use type Interfaces.Unsigned_32;
+   use type HTTP2.HPACK.Field_List;
+
    Max_Steps_Per_Request : constant Positive := 16;
    subtype Step_Count_Type is Natural range 0 .. Max_Steps_Per_Request;
 
@@ -26,6 +31,9 @@ is
       Action_Tx_Query,
       Action_Tx_Commit,
       Action_Tx_Rollback);
+
+   subtype Tx_Action_Kind is Action_Kind
+     range Action_Tx_Begin .. Action_Tx_Rollback;
 
    type Outbound_Protocol_Pref is
      (Prefer_Auto_ALPN,
@@ -82,6 +90,69 @@ is
    end record;
 
    function Default_Next_Action return Next_Action;
+
+   --  Pure SPARK one-liner continuation builders eliminating repetitive
+   --  Action_* record assembly across workflow handlers and reducers.
+   procedure Emit_DB_Query
+     (Query_Tag    : Interfaces.Unsigned_32;
+      PG_Query_Len : PG_Wire.Types.Byte_Count;
+      Next         : out Next_Action)
+     with Post =>
+       Next.Kind = Action_Query_DB
+       and then Next.Query_Tag = Query_Tag
+       and then Next.PG_Query_Len = PG_Query_Len;
+
+   procedure Emit_Tx_Step
+     (Kind         : Tx_Action_Kind;
+      Query_Tag    : Interfaces.Unsigned_32;
+      PG_Query_Len : PG_Wire.Types.Byte_Count := 0;
+      Next         : out Next_Action)
+     with Post =>
+       Next.Kind = Kind
+       and then Next.Query_Tag = Query_Tag
+       and then Next.PG_Query_Len =
+         (if Kind = Action_Tx_Query then PG_Query_Len else 0);
+
+   procedure Emit_HTTP_JSON
+     (Request_Tag  : Interfaces.Unsigned_32;
+      Out_Req      : HTTP_Client.Types.Request_Spec;
+      Out_Body_Len : Natural;
+      Proto_Pref   : Outbound_Protocol_Pref := Prefer_Auto_ALPN;
+      Timeout_Ms   : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
+      Next         : out Next_Action)
+     with Post =>
+       Next.Kind = Action_Call_HTTP
+       and then Next.Request_Tag = Request_Tag
+       and then Next.Out_Body_Len = Out_Body_Len
+       and then Next.Proto_Pref = Proto_Pref
+       and then Next.Timeout_Ms = Timeout_Ms;
+
+   procedure Emit_JSON_Response
+     (Status   : HTTP2_Router.Types.HTTP_Status_Code;
+      Headers  : HTTP2.HPACK.Field_List;
+      Body_Len : Natural;
+      Next     : out Next_Action)
+     with Post =>
+       Next.Kind = Action_Respond
+       and then Next.HTTP_Status = Status
+       and then Next.Resp_Headers = Headers
+       and then Next.Resp_Body_Len = Body_Len;
+
+   procedure Emit_Error_Response
+     (Status    : HTTP2_Router.Types.HTTP_Status_Code;
+      Code      : String;
+      Head_Only : Boolean;
+      Next      : out Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array)
+     with Pre  => Resp_Body'Length >= HTTP2_Webserver.App.Max_JSON_Resp_Bytes
+                  and then Code'Length <= 64,
+          Post => Next.Kind = Action_Respond
+                  and then Next.HTTP_Status = Status
+                  and then Next.Resp_Body_Len <= Resp_Body'Length
+                  and then Next.Resp_Headers.Count = 4
+                  and then Next.Resp_Headers.Arena_Len <= 128
+                  and then (if Head_Only then Next.Resp_Body_Len = 0);
 
    --  Enforces the hard static Max_Steps_Per_Request bound on non-terminal
    --  continuations. Action_Respond is always permitted.

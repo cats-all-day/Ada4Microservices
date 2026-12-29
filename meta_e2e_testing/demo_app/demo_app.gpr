@@ -34,7 +34,7 @@ project Demo_App is
    end Compiler;
 
    package Prove is
-      for Proof_Switches ("Ada") use ("-j2");
+      for Proof_Switches ("Ada") use ("-j0");
    end Prove;
 
 end Demo_App;

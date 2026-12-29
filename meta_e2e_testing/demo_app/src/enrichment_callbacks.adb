@@ -1,6 +1,6 @@
 --  Implementation of Enrichment_Callbacks (SPARK_Mode => Off).
 
-with HTTP2_Webserver.App;
+with HTTP2.HPACK;
 with HTTP2_Webserver.Logger;
 with Enrichment_Handlers;
 
@@ -61,21 +61,19 @@ is
       pragma Unreferenced (Ctx, PG_Query, Out_Body);
       Head_Only : constant Boolean :=
         (Head.Method = HTTP2_Router.Types.Method_HEAD);
+      Hdrs      : HTTP2.HPACK.Field_List;
+      Body_Len  : Natural;
+      Status    : HTTP2_Router.Types.HTTP_Status_Code;
    begin
-      Next             := Default_Next_Action;
-      Next.Kind        := Action_Respond;
-      Next.HTTP_Status := HTTP2_Router.Types.Status_404_Not_Found;
-      Resp_Body        := [others => 0];
-
       if Match.Handler = Enrichment_Handlers.Handler_Internal_Enrich then
          Enrichment_Handlers.Handle_Enrich_Request
            (Head, Request_Body, Body_Overflowed,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len,
-            Next.HTTP_Status);
+            Hdrs, Resp_Body, Body_Len, Status);
+         Emit_JSON_Response (Status, Hdrs, Body_Len, Next);
       else
-         HTTP2_Webserver.App.Build_Service_Error_Response
-           (Next.HTTP_Status, "not_found", Head_Only,
-            Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
+         Emit_Error_Response
+           (HTTP2_Router.Types.Status_404_Not_Found,
+            "not_found", Head_Only, Next, Resp_Body);
       end if;
    end On_Request;
 
