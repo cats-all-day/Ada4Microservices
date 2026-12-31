@@ -528,3 +528,15 @@ Every non-trivial compose, container, wire-protocol, or E2E test failure -> diag
   - `alr -n gnatprove -- --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`: PASS (**10,281 / 10,281 checks proved**, 0 unproved).
 - **Live Compose E2E (`test_demo_e2e.py`):** PASS (`40s`, `=== ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED ===`, Phases 1–8 + Phase 7b, clean teardown).
 - **Live Compose E2E (`test_pg19_e2e.py`):** PASS (`27s`, `ALL PG 19 E2E CHECKS PASSED`, TCP + `AF_UNIX`, `SCRAM-SHA-256`, `PG_POOL_SIZE=1`, `SIGTERM` drain, clean teardown).
+
+---
+
+## Roadmap v5 E2E Verification (`test_pg19_e2e.py` & `test_demo_e2e.py`)
+
+### Milestone (v5) — Live Compose E2E Suites (PASS)
+- **Changes:**
+  - Updated `e2e_app.adb`, `vault_api.adb`, and `vault_enrichment.adb` `App_Handlers` for `On_Stream_Chunk`.
+  - Extended `meta_e2e_testing/test_demo_e2e.py` to send a known W3C `traceparent` header to `vault_api` (`POST /api/items`) and verify cross-service `trace_id` correlation + fresh `span_id` rotation across `vault_api` and `vault_enrichment` structured JSON access logs (and valid `trace_id`/`span_id` on every access log line).
+- **Builds (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** `e2e_app` PASS (0 warnings); `demo_app` (`vault_api` + `vault_enrichment`) PASS (0 warnings).
+- **PG 19 Suite (`python3 meta_e2e_testing/test_pg19_e2e.py`):** **ALL PG 19 E2E CHECKS PASSED** (46 s, TCP + `AF_UNIX`, `SCRAM-SHA-256`, `PG_POOL_SIZE=1` contention, clean `SIGTERM` drain).
+- **Demo Suite (`python3 meta_e2e_testing/test_demo_e2e.py`):** **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (54 s, including W3C `traceparent` propagation and structured JSON access log correlation across `vault_api` -> `vault_enrichment`).

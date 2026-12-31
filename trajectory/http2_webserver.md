@@ -857,3 +857,51 @@ fix cycle is recorded here before modifying code.
 - **Live Compose E2E (`meta_e2e_testing`):**
   - `test_pg19_e2e.py`: **ALL PG 19 E2E CHECKS PASSED** (48 s; TCP PG 19 resolved non-blockingly via `dns_resolver` + `AF_UNIX` fast path verified).
   - `test_demo_e2e.py`: **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (46 s; live non-blocking DNS for `postgres`, `mailpit`, and `vault_enrichment` across all 8 phases + Phase 7b).
+
+---
+
+## Roadmap v5 — W3C `traceparent` Propagation & Streaming Chunked `DATA` Responses
+
+### Iteration 1 (v5) — `HTTP2_Webserver.Traceparent`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-traceparent.ads:108:37: error: operator for type "Octet_Array" defined at http2-types.ads:23 is not directly visible`
+  - `http2_webserver-traceparent.adb:26:04: (style) subprogram body has no previous spec [-gnatys]`
+  - `http2_webserver-traceparent.adb:142:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Make_Child`'s postcondition compared `Octet_Array` values without `use type HTTP2.Types.Octet_Array;`, internal helper `Decode_Hex_Byte` lacked a forward spec under `-gnatys`, and line 142 reached 80 columns.
+- **Fix / Diff Summary:** Added `use type HTTP2.Types.Octet_Array;` in `http2_webserver-traceparent.ads`, added a forward spec for `Decode_Hex_Byte`, and wrapped line 142 under 79 columns.
+- **Outcome:** Re-running `http2_webserver` build.
+
+### Iteration 2 (v5) — `HTTP2_Webserver.Server`
+- **Gate:** `build`
+- **Check / Message:**
+  - `http2_webserver-server.adb:639:35: (style) redundant parentheses [-gnatyz]`
+  - `http2_webserver-server.adb:1349:04: error: duplicate body for "Default_On_Stream_Chunk" declared at http2_webserver-server.ads:127`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Parentheses around `Sent + Chunk = C.Slots (I).Resp_Len` were flagged by `-gnatyz`, and `procedure Ensure_Probe_Routes` matched both its forward spec and body, inserting `Default_On_Stream_Chunk` twice.
+- **Fix / Diff Summary:** Removed redundant parentheses on line 639 and removed the duplicate `Default_On_Stream_Chunk` body.
+- **Outcome:** Re-running `http2_webserver` build.
+
+### Iteration 3 (v5) — `HTTP2_Webserver.Traceparent`
+- **Gate:** `gnatprove` (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`)
+- **Check / Message:**
+  - `http2_webserver-traceparent.adb:69:25: high: range check might fail, cannot prove lower bound for Raw'First - 1`
+  - `http2_webserver-traceparent.adb:139:07: warning: initialization of "Buf" has no effect`
+  - `http2_webserver-traceparent.adb:149:61: medium: overflow check might fail, cannot prove upper bound for Raw'First + I`
+- **Counterexample (if any):** `Raw'First = 0, Raw'Last = 54` (for line 69); `Raw'First + I` intermediate overflow before `- 1` when `Raw'Last = Positive'Last` (for line 149).
+- **Diagnosis:** `HTTP2.Types.Octet_Array` is indexed by `Natural`, so `Raw'First - 1` underflows when `Raw'First = 0`; `Raw'First + I - 1` evaluates `Raw'First + I` first which can overflow `Integer'Last` when `I = 55`; and `Buf` in `Parse_String` was default-initialized before being completely overwritten.
+- **Fix / Diff Summary:** Indexed `Raw` relative to `First := Raw'First` with 0-based offsets `0 .. 54`, changed `Raw'First + I - 1` to `Raw'First + (I - 1)` in `Parse_String`, and declared `Buf` inside a post-length-check `declare` block without redundant zero-initialization.
+- **Outcome:** Re-running `gnatprove` on `http2_webserver.gpr`.
+
+### Milestone (v5) — W3C `traceparent` Distributed Tracing & Streaming Chunked `DATA` Responses (PASS)
+- **Changes:**
+  - Added pure SPARK Gold `HTTP2_Webserver.Traceparent` (`Pure, SPARK_Mode => On`): strict W3C Trace Context Level 1 (`version = 00`, 55-byte canonical format) parser/validator rejecting `version = ff`, unsupported versions, uppercase hex, malformed delimiters/lengths, and all-zero `trace-id`/`parent-id`; pure `Make_Root`, `Make_Child`, `Format`, `Format_Trace_ID`, `Format_Span_ID`, and `Inject_Header`.
+  - Wired W3C `traceparent` extraction into `HTTP2_Webserver.App.Extract_Request_Metadata`, root-trace minting (from `/dev/urandom` via `POSIX.Read_Random_Bytes`) on missing/invalid inbound `traceparent` in `HTTP2_Webserver.Server`, outbound child-span propagation (`trace-id` and `trace-flags` preserved with fresh `/dev/urandom` `span-id`) in `HTTP2_Webserver.HTTP_Client_Driver.Submit_Request`, and `"trace_id"` / `"span_id"` emission alongside existing `"request_id"` / `"trace"` fields in `HTTP2_Webserver.Logger`.
+  - Added zero-heap, uniformly-sized-slot chunked `DATA` frame response streaming via `Action_Stream_Response`, `Emit_Stream_Response`, and pure SPARK Gold flow-control chunk sizer `Compute_Stream_Chunk_Size` in `HTTP2_Webserver.Workflow`, plus pull-based `Stream_Chunk_Hook` (`On_Stream_Chunk`) and `Slot_Streaming_Response` pumping in `HTTP2_Webserver.Server` reusing each slot's existing uniform `Resp_Buf` while respecting connection/stream flow-control windows, peer `SETTINGS_MAX_FRAME_SIZE`, and `HTTP2.Connection` outbound buffer headroom.
+  - Added unit and live `h2c` tests (`Test_Traceparent_And_Streaming_Unit`, `h2c_v5_verify.py` streaming 131,072 bytes across >= 8 sequential `DATA` frames with `WINDOW_UPDATE` flow control + `HEAD` + valid/invalid/missing `traceparent` propagation).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors across `http2_webserver`, `e2e_app`, and `demo_app`).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):**
+  - `http2_webserver.gpr`: **11,331 / 11,331 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **11,500 / 11,500 checks proved** (0 unproved, 0 justified).
+- **Test (`test_http2_webserver`):** **ALL TESTS PASSED**.

@@ -17,10 +17,12 @@ is
    Cfg      : HTTP2_Webserver.Config.Runtime_Config;
    Routes   : HTTP2_Router.Dispatch.Route_Table;
    Handlers : constant E2E_Callbacks.E2E_Server.App_Handlers :=
-     (On_Request    => E2E_Callbacks.On_Request'Access,
-      On_DB_Reply   => E2E_Callbacks.On_DB_Reply'Access,
-      On_HTTP_Reply =>
-        E2E_Callbacks.E2E_Server.Default_On_HTTP_Reply'Access);
+     (On_Request      => E2E_Callbacks.On_Request'Access,
+      On_DB_Reply     => E2E_Callbacks.On_DB_Reply'Access,
+      On_HTTP_Reply   =>
+        E2E_Callbacks.E2E_Server.Default_On_HTTP_Reply'Access,
+      On_Stream_Chunk =>
+        E2E_Callbacks.E2E_Server.Default_On_Stream_Chunk'Access);
    OK       : Boolean;
 begin
    HTTP2_Webserver.Env.Load_Config (Cfg, OK);

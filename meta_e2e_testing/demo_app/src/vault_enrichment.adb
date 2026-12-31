@@ -15,11 +15,13 @@ is
    Cfg      : HTTP2_Webserver.Config.Runtime_Config;
    Routes   : HTTP2_Router.Dispatch.Route_Table;
    Handlers : constant Enrichment_Callbacks.Enrichment_Server.App_Handlers :=
-     (On_Request    => Enrichment_Callbacks.On_Request'Access,
-      On_DB_Reply   =>
+     (On_Request      => Enrichment_Callbacks.On_Request'Access,
+      On_DB_Reply     =>
         Enrichment_Callbacks.Enrichment_Server.Default_On_DB_Reply'Access,
-      On_HTTP_Reply =>
-        Enrichment_Callbacks.Enrichment_Server.Default_On_HTTP_Reply'Access);
+      On_HTTP_Reply   =>
+        Enrichment_Callbacks.Enrichment_Server.Default_On_HTTP_Reply'Access,
+      On_Stream_Chunk =>
+        Enrichment_Callbacks.Enrichment_Server.Default_On_Stream_Chunk'Access);
    Bookends : constant Enrichment_Callbacks.Enrichment_Server.Outer_Bookends :=
      (On_Request_Enter => Enrichment_Callbacks.On_Request_Enter'Access,
       On_Response_Emit => Enrichment_Callbacks.On_Response_Emit'Access);

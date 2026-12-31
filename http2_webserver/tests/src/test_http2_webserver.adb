@@ -15,6 +15,7 @@ with HTTP2.Connection;
 with HTTP_Client.Types;
 with HTTP_Client.Session;
 with HTTP2_Webserver.DNS_Local;
+with HTTP2_Webserver.Traceparent;
 with HTTP2_Webserver.Workflow;
 with HTTP2_Webserver.POSIX;
 with HTTP2_Webserver.PG_Driver;
@@ -1105,9 +1106,11 @@ procedure Test_HTTP2_Webserver is
       task body Server_Task is
          Run_OK : Boolean;
          H      : constant Test_Workflow_Handlers.WF_Server.App_Handlers :=
-           (On_Request    => Test_Workflow_Handlers.On_Request'Access,
-            On_DB_Reply   => Test_Workflow_Handlers.On_DB_Reply'Access,
-            On_HTTP_Reply => Test_Workflow_Handlers.On_HTTP_Reply'Access);
+           (On_Request      => Test_Workflow_Handlers.On_Request'Access,
+            On_DB_Reply     => Test_Workflow_Handlers.On_DB_Reply'Access,
+            On_HTTP_Reply   => Test_Workflow_Handlers.On_HTTP_Reply'Access,
+            On_Stream_Chunk =>
+              Test_Workflow_Handlers.On_Stream_Chunk'Access);
       begin
          accept Start;
          Test_Workflow_Handlers.WF_Server.Run
@@ -1194,6 +1197,26 @@ procedure Test_HTTP2_Webserver is
             Auth_Policy => Public_Route_Policy),
          Route_OK);
       Check (Route_OK, "add /infinite-loop");
+      Add_Route
+        (Routes,
+         Make_Route
+           (Pattern     => "/stream",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Test_Workflow_Handlers.Handler_Stream_Large,
+            Auth_Policy => Public_Route_Policy),
+         Route_OK);
+      Check (Route_OK, "add /stream");
+      Add_Route
+        (Routes,
+         Make_Route
+           (Pattern     => "/trace-echo",
+            Methods     => GET_And_HEAD,
+            Target      => Target_Handler,
+            Handler     => Test_Workflow_Handlers.Handler_Trace_Echo,
+            Auth_Policy => Public_Route_Policy),
+         Route_OK);
+      Check (Route_OK, "add /trace-echo");
 
       --  Block SIGTERM/SIGINT in main thread so C_Kill(getpid, SIGTERM) is
       --  delivered to Server_Task's signalfd for clean graceful shutdown.
@@ -1228,6 +1251,20 @@ procedure Test_HTTP2_Webserver is
       Do_H2C_GET (Srv_Port, "/infinite-loop", Code, B_Str, B_Len);
       Check (Code = 500,
              "Max_Steps_Per_Request enforced with HTTP 500");
+
+      --  2e. Streaming 128 KB multi-chunk DATA frames (with WINDOW_UPDATE)
+      --      and W3C traceparent propagation (valid / invalid / missing)
+      RC := Run_Cmd ("python3 tests/h2c_v5_verify.py 18280");
+      if RC /= 0 then
+         declare
+            Kill_Err : constant Interfaces.C.int := C_Kill (C_Getpid, 15);
+            pragma Unreferenced (Kill_Err);
+         begin
+            null;
+         end;
+      end if;
+      Check (RC = 0,
+             "live 128 KB streaming DATA + W3C traceparent propagation");
 
       --  Send SIGTERM to our own process (caught by signalfd in Server.Run)
       declare
@@ -1741,6 +1778,189 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_PG_Driver_Non_Blocking_DNS");
    end Test_PG_Driver_Non_Blocking_DNS;
 
+   procedure Test_Traceparent_And_Streaming_Unit;
+
+   procedure Test_Traceparent_And_Streaming_Unit is
+      use HTTP2_Webserver.Traceparent;
+      use HTTP2_Webserver.Workflow;
+
+      Valid_TP : constant String :=
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+      Ctx      : Trace_Context;
+      Child    : Trace_Context;
+      OK       : Boolean;
+      Formatted : Traceparent_String;
+      T_Hex    : Trace_ID_Hex;
+      S_Hex    : Span_ID_Hex;
+      Zero_T   : constant Trace_ID_Bytes := [others => 0];
+      Zero_S   : constant Span_ID_Bytes  := [others => 0];
+      New_S    : constant Span_ID_Bytes  :=
+        [16#11#, 16#22#, 16#33#, 16#44#, 16#55#, 16#66#, 16#77#, 16#88#];
+      Req      : HTTP_Client.Types.Request_Spec :=
+        HTTP_Client.Types.Empty_Request;
+      Fields   : HTTP2.HPACK.Field_List := HTTP2.HPACK.Empty_Field_List;
+      Meta     : Request_Metadata;
+      Log_Ent  : HTTP2_Webserver.Logger.Access_Log_Entry;
+      Log_Buf  : HTTP2_Webserver.Logger.Log_Buffer;
+      Log_Len  : Natural;
+      Next     : Next_Action;
+      Steps    : Step_Count_Type := Max_Steps_Per_Request;
+      Allowed  : Boolean;
+
+      function Contains_Substr (Hay, Needle : String) return Boolean;
+      function Contains_Substr (Hay, Needle : String) return Boolean is
+      begin
+         if Needle'Length = 0 or else Needle'Length > Hay'Length then
+            return False;
+         end if;
+         for I in Hay'First .. Hay'Last - Needle'Length + 1 loop
+            if Hay (I .. I + Needle'Length - 1) = Needle then
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Contains_Substr;
+   begin
+      --  Valid W3C traceparent parse & canonical round-trip
+      Parse_String (Valid_TP, Ctx, OK);
+      Check (OK and then Is_Valid_Context (Ctx), "parse valid traceparent");
+      Check (Ctx.Flags = 16#01#, "traceparent flags = 01");
+      Format (Ctx, Formatted);
+      Check (Formatted = Valid_TP, "format round-trip matches input");
+      Format_Trace_ID (Ctx, T_Hex);
+      Format_Span_ID (Ctx, S_Hex);
+      Check (T_Hex = "4bf92f3577b34da6a3ce929d0e0e4736", "Format_Trace_ID");
+      Check (S_Hex = "00f067aa0ba902b7", "Format_Span_ID");
+
+      --  Reject version ff, unsupported version 01, uppercase hex,
+      --  all-zero trace-id, all-zero parent-id, wrong delimiters, wrong len
+      Parse_String
+        ("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Ctx, OK);
+      Check (not OK and then not Ctx.Valid, "reject version ff");
+
+      Parse_String
+        ("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Ctx, OK);
+      Check (not OK, "reject unsupported version 01");
+
+      Parse_String
+        ("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", Ctx, OK);
+      Check (not OK, "reject uppercase hex");
+
+      Parse_String
+        ("00-00000000000000000000000000000000-00f067aa0ba902b7-01", Ctx, OK);
+      Check (not OK, "reject all-zero trace-id");
+
+      Parse_String
+        ("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", Ctx, OK);
+      Check (not OK, "reject all-zero parent-id");
+
+      Parse_String
+        ("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Ctx, OK);
+      Check (not OK, "reject wrong delimiter");
+
+      Parse_String ("00-short", Ctx, OK);
+      Check (not OK, "reject short traceparent");
+
+      --  Make_Root guards against all-zero entropy
+      Make_Root (Zero_T, Zero_S, Flag_Sampled, Ctx);
+      Check (Is_Valid_Context (Ctx), "Make_Root guarantees non-zero IDs");
+
+      --  Make_Child preserves trace-id and flags while updating span-id
+      Parse_String (Valid_TP, Ctx, OK);
+      Check (OK, "re-parse valid traceparent");
+      Make_Child (Ctx, New_S, Child);
+      Check (Is_Valid_Context (Child)
+             and then Child.Flags = Ctx.Flags,
+             "Make_Child valid and preserves flags");
+      Format (Child, Formatted);
+      Check (Formatted =
+               "00-4bf92f3577b34da6a3ce929d0e0e4736-1122334455667788-01",
+             "Make_Child preserves trace-id and replaces span-id");
+
+      --  Inject_Header inserts once and does not duplicate
+      Inject_Header (Req, Child, OK);
+      Check (OK and then HTTP_Client.Types.Has_Header
+               (Req.Headers, "traceparent")
+             and then Req.Headers.Count = 1,
+             "Inject_Header adds traceparent");
+      Inject_Header (Req, Ctx, OK);
+      Check (OK and then Req.Headers.Count = 1,
+             "Inject_Header does not duplicate existing traceparent");
+
+      --  App.Extract_Request_Metadata parses valid and ignores invalid
+      HTTP2.HPACK.Append_Field_String (Fields, ":method", "GET");
+      HTTP2.HPACK.Append_Field_String (Fields, ":path", "/items");
+      HTTP2.HPACK.Append_Field_String (Fields, "traceparent", Valid_TP);
+      Extract_Request_Metadata (Fields, Meta);
+      Check (Meta.Has_Traceparent
+             and then Is_Valid_Context (Meta.Traceparent_Ctx),
+             "Extract_Request_Metadata parses valid traceparent");
+
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      HTTP2.HPACK.Append_Field_String (Fields, "traceparent", "ff-invalid");
+      Extract_Request_Metadata (Fields, Meta);
+      Check (not Meta.Has_Traceparent,
+             "Extract_Request_Metadata ignores invalid traceparent");
+
+      --  Logger emits trace_id & span_id alongside request_id and trace
+      Log_Ent.Severity       := HTTP2_Webserver.Logger.Severity_INFO;
+      Log_Ent.Method (1 .. 3) := "GET";
+      Log_Ent.Method_Len     := 3;
+      Log_Ent.Path (1 .. 2)  := "/x";
+      Log_Ent.Path_Len       := 2;
+      Log_Ent.Status         := 200;
+      Log_Ent.Has_Request_ID := True;
+      Log_Ent.Request_ID (1 .. 3) := "r-1";
+      Log_Ent.Request_ID_Len := 3;
+      Log_Ent.Has_Trace      := True;
+      Log_Ent.Trace (1 .. 3) := "c-1";
+      Log_Ent.Trace_Len      := 3;
+      Log_Ent.Has_Trace_ID   := True;
+      Log_Ent.Trace_ID       := "4bf92f3577b34da6a3ce929d0e0e4736";
+      Log_Ent.Has_Span_ID    := True;
+      Log_Ent.Span_ID        := "00f067aa0ba902b7";
+      HTTP2_Webserver.Logger.Format_Access_Log (Log_Ent, Log_Buf, Log_Len);
+      Check (Contains_Substr (Log_Buf (1 .. Log_Len),
+               """trace_id"":""4bf92f3577b34da6a3ce929d0e0e4736""")
+             and then Contains_Substr (Log_Buf (1 .. Log_Len),
+               """span_id"":""00f067aa0ba902b7""")
+             and then Contains_Substr (Log_Buf (1 .. Log_Len),
+               """request_id"":""r-1""")
+             and then Contains_Substr (Log_Buf (1 .. Log_Len),
+               """trace"":""c-1"""),
+             "access log includes trace_id and span_id alongside legacy");
+
+      --  Workflow streaming builder, step guard, and flow-control chunk sizer
+      Emit_Stream_Response (Status_200_OK, Fields, 42, Next);
+      Check (Next.Kind = Action_Stream_Response
+             and then Next.Stream_Tag = 42
+             and then Next.Resp_Body_Len = 0,
+             "Emit_Stream_Response sets fields");
+
+      Advance_Step (Steps, Action_Stream_Response, Allowed);
+      Check (Allowed and then Steps = Max_Steps_Per_Request,
+             "Action_Stream_Response allowed even at Max_Steps_Per_Request");
+
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 65_535, 65_535, 32_768)
+             = 16_384,
+             "chunk sizer returns full buffer when windows allow");
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 4_096, 65_535, 32_768)
+             = 4_096,
+             "chunk sizer respects Conn_Send_Window");
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 65_535, 2_048, 32_768)
+             = 2_048,
+             "chunk sizer respects Stream_Send_Window");
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 65_535, 0, 32_768) = 0,
+             "chunk sizer returns 0 on exhausted Stream_Send_Window");
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 65_535, 65_535, 9) = 0,
+             "chunk sizer returns 0 when Outbound_Space <= 9");
+      Check (Compute_Stream_Chunk_Size (16_384, 16_384, 65_535, 65_535, 1_009)
+             = 1_000,
+             "chunk sizer reserves 9-byte DATA frame header");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Traceparent_And_Streaming_Unit");
+   end Test_Traceparent_And_Streaming_Unit;
+
 begin
    Test_Config;
    Test_App_Unit;
@@ -1751,6 +1971,7 @@ begin
    Test_Non_Blocking_Outbound_HTTP;
    Test_Workflow_And_Live_Continuations;
    Test_Workflow_Builders_And_Auth_Gate;
+   Test_Traceparent_And_Streaming_Unit;
    Test_DNS_Local_Unit;
    Test_Hardened_Outbound_DNS;
    Test_PG_Driver_Non_Blocking_DNS;

@@ -187,6 +187,20 @@ is
                   Copy_To_Header_Text (Val, Meta.Trace_Context);
                   Meta.Has_Trace := Meta.Trace_Context.Length > 0;
                end if;
+            elsif not Meta.Has_Traceparent
+              and then HTTP2.Fields.Octets_Equal_String
+                         (Name, "traceparent")
+            then
+               declare
+                  Parsed : Traceparent.Trace_Context;
+                  OK     : Boolean;
+               begin
+                  Traceparent.Parse (Val, Parsed, OK);
+                  if OK then
+                     Meta.Has_Traceparent := True;
+                     Meta.Traceparent_Ctx := Parsed;
+                  end if;
+               end;
             end if;
          end;
       end loop;

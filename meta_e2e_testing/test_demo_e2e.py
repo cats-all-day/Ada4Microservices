@@ -819,7 +819,18 @@ def run_all_tests(args: argparse.Namespace) -> None:
                 cookie=alice_cookie, xff="198.51.100.26",
             )
             assert r_reuse.status == 201 and json.loads(r_reuse.body)["enriched_by"] == "vault_enrichment"
-        print("  [ok] path params, query params, BEGIN/COMMIT/ROLLBACK tx, and outbound h2c reuse verified")
+
+        # 6. W3C traceparent propagation across vault_api -> vault_enrichment (h2c)
+        e2e_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        e2e_parent_span = "00f067aa0ba902b7"
+        r_tp = h2_json(
+            api_host, api_port, "POST", "/api/items",
+            {"title": "traceparent-e2e", "body": "verify distributed trace propagation"},
+            cookie=alice_cookie, xff="198.51.100.26",
+            extra_headers=[("traceparent", f"00-{e2e_trace_id}-{e2e_parent_span}-01")],
+        )
+        assert r_tp.status == 201 and json.loads(r_tp.body)["enriched_by"] == "vault_enrichment"
+        print("  [ok] path params, query params, BEGIN/COMMIT/ROLLBACK tx, h2c reuse, and traceparent verified")
 
         # ------------------------------------------------------------------
         # PHASE 8: Clean SIGTERM Graceful Drain + Structured JSON Logs Check
@@ -902,6 +913,24 @@ def run_all_tests(args: argparse.Namespace) -> None:
         assert any(j.get("event") == "enrichment_bookend_enter" for j in enr_json_lines), "missing enrichment_bookend_enter"
         assert any(j.get("event") == "enrichment_bookend_exit" for j in enr_json_lines), "missing enrichment_bookend_exit"
         assert any("httpRequest" in j or "path" in j for j in enr_json_lines), "missing vault_enrichment access logs"
+
+        # Verify W3C traceparent correlation in structured JSON access logs
+        api_access = [j for j in api_json_lines if "path" in j and "status" in j]
+        enr_access = [j for j in enr_json_lines if "path" in j and "status" in j]
+        assert api_access and enr_access
+        for j in api_access + enr_access:
+            tid = j.get("trace_id", "")
+            sid = j.get("span_id", "")
+            assert re.fullmatch(r"[0-9a-f]{32}", tid) and tid != "0" * 32, f"invalid trace_id in log: {j}"
+            assert re.fullmatch(r"[0-9a-f]{16}", sid) and sid != "0" * 16, f"invalid span_id in log: {j}"
+        assert any(
+            j.get("trace_id") == e2e_trace_id and j.get("span_id") == e2e_parent_span
+            for j in api_access
+        ), f"vault_api did not log propagated traceparent {e2e_trace_id}"
+        assert any(
+            j.get("trace_id") == e2e_trace_id and j.get("span_id") != e2e_parent_span
+            for j in enr_access
+        ), f"vault_enrichment did not log propagated trace_id {e2e_trace_id} with fresh span_id"
 
         # Verify PostgreSQL 19 SCRAM-SHA-256 logs & zero unexpected FATALs
         pg_logs = runner.logs("postgres")
