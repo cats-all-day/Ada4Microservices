@@ -335,10 +335,7 @@ python3 meta_e2e_testing/test_demo_e2e.py
 
 ---
 
-### 4. Roadmap v4 Milestones
-
-- [x] **Replace `getaddrinfo(3)` with a Non-Blocking SPARK Gold DNS Resolver (`dns_resolver`)**
-  - Implemented pure Ada 2022 / SPARK Gold, zero-allocation, Sans-I/O RFC 1035 stub resolver (`dns_resolver`, 597/597 checks proved) and `HTTP2_Webserver.DNS_Local`, removed `getaddrinfo(3)` from `http2_webserver`, and wired non-blocking UDP + TCP fallback (`TC = 1`) into `HTTP_Client_Driver`'s `poll(2)` event loop.
+### 4. Roadmap v5 Milestones
 
 1. **Route `PG_Driver` TCP Reconnects Through Non-Blocking `dns_resolver`**
    - Replace the last remaining synchronous `GNAT.Sockets.Get_Host_By_Name` call in `HTTP2_Webserver.POSIX.Resolve_IPv4` (used by `Connect_TCP_Non_Blocking` during PostgreSQL TCP connect/reconnect) with async `dns_resolver` resolution so the single-threaded event loop is 100% non-blocking even when a TCP PostgreSQL backend drops during a DNS stall.
