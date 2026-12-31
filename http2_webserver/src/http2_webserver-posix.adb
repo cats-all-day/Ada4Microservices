@@ -3,8 +3,6 @@
 with Ada.Text_IO;
 with GNAT.OS_Lib;
 with System;
-with GNAT.Sockets;
-with HTTP2_Webserver.DNS_Local;
 
 package body HTTP2_Webserver.POSIX
   with SPARK_Mode => Off
@@ -218,8 +216,25 @@ is
       Addr : out unsigned;
       OK   : out Boolean)
    is
-      use GNAT.Sockets;
-      Inet : Inet_Addr_Type;
+      V4    : DNS_Resolver.Types.IPv4_Address;
+      LitOK : Boolean;
+      Addrs : DNS_Address_List;
+      ResOK : Boolean;
+
+      function Pack_IPv4
+        (B : DNS_Resolver.Types.IPv4_Address) return unsigned;
+
+      function Pack_IPv4
+        (B : DNS_Resolver.Types.IPv4_Address) return unsigned
+      is
+      begin
+         --  Little-endian network-order IPv4 bytes on x86_64 Linux.
+         return unsigned
+           (Unsigned_32 (B (1))
+            or Shift_Left (Unsigned_32 (B (2)), 8)
+            or Shift_Left (Unsigned_32 (B (3)), 16)
+            or Shift_Left (Unsigned_32 (B (4)), 24));
+      end Pack_IPv4;
    begin
       Addr := 0;
       OK   := False;
@@ -230,49 +245,28 @@ is
          return;
       end if;
 
-      begin
-         Inet := Inet_Addr (Host);
-      exception
-         when Socket_Error =>
-            Inet := Addresses (Get_Host_By_Name (Host), 1);
-      end;
+      if Host'Length <= 256 then
+         DNS_Local.Parse_IPv4_Literal (Host, V4, LitOK);
+         if LitOK then
+            Addr := Pack_IPv4 (V4);
+            OK   := True;
+            return;
+         end if;
+      end if;
 
-      declare
-         Img  : constant String := Image (Inet);
-         Octs : array (1 .. 4) of Unsigned_32 := [others => 0];
-         Idx  : Positive := 1;
-      begin
-         for Ch of Img loop
-            if Ch = '.' then
-               if Idx = 4 then
-                  return;
-               end if;
-               Idx := Idx + 1;
-            elsif Ch in '0' .. '9' then
-               Octs (Idx) :=
-                 Octs (Idx) * 10
-                 + Unsigned_32 (Character'Pos (Ch) - Character'Pos ('0'));
-            else
+      Resolve_Host (Host, Addrs, ResOK);
+      if ResOK then
+         for I in 1 .. Addrs.Count loop
+            if Addrs.Items (I).Family = Family_IPv4 then
+               for K in 1 .. 4 loop
+                  V4 (K) := Addrs.Items (I).Addr (K);
+               end loop;
+               Addr := Pack_IPv4 (V4);
+               OK   := True;
                return;
             end if;
          end loop;
-
-         if Idx /= 4 then
-            return;
-         end if;
-
-         --  Little-endian network-order IPv4 bytes on x86_64 Linux.
-         Addr := unsigned
-           (Octs (1)
-            or Shift_Left (Octs (2), 8)
-            or Shift_Left (Octs (3), 16)
-            or Shift_Left (Octs (4), 24));
-         OK := True;
-      end;
-   exception
-      when Socket_Error | Host_Error =>
-         Addr := 0;
-         OK   := False;
+      end if;
    end Resolve_IPv4;
 
    function Event_Set
@@ -488,6 +482,14 @@ is
      with Import => True, Convention => C,
           External_Name => "ada4m_ws_udp_open_nb";
 
+   function C_WS_UDP_Open_NB_Ep
+     (Family  : Unsigned_8;
+      Addr_16 : System.Address;
+      Port    : Unsigned_16;
+      Out_FD  : access int) return int
+     with Import => True, Convention => C,
+          External_Name => "ada4m_ws_udp_open_nb_ep";
+
    function C_WS_UDP_Send_NB
      (FD       : int;
       Buf      : System.Address;
@@ -661,6 +663,46 @@ is
       end;
    end Load_Nameserver_IPv4;
 
+   procedure Load_Resolv_Conf
+     (Nameservers    : out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : out HTTP2_Webserver.DNS_Local.Search_Domain_List)
+   is
+      File    : Ada.Text_IO.File_Type;
+      Line    : String (1 .. 1_024);
+      Last    : Natural;
+      NS      : DNS_Local.Nameserver_Entry;
+      NS_Hit  : Boolean;
+   begin
+      Nameservers    := DNS_Local.Empty_Nameserver_List;
+      Search_Domains := DNS_Local.Empty_Search_Domain_List;
+
+      begin
+         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, "/etc/resolv.conf");
+         while not Ada.Text_IO.End_Of_File (File) loop
+            Ada.Text_IO.Get_Line (File, Line, Last);
+            DNS_Local.Parse_Resolv_Conf_Nameserver
+              (Line (1 .. Last), NS, NS_Hit);
+            if NS_Hit then
+               DNS_Local.Append_Nameserver (Nameservers, NS);
+            else
+               declare
+                  S_Match : Boolean;
+               begin
+                  DNS_Local.Parse_Resolv_Conf_Search_Line
+                    (Line (1 .. Last), Search_Domains, S_Match);
+                  pragma Unreferenced (S_Match);
+               end;
+            end if;
+         end loop;
+         Ada.Text_IO.Close (File);
+      exception
+         when others =>
+            if Ada.Text_IO.Is_Open (File) then
+               Ada.Text_IO.Close (File);
+            end if;
+      end;
+   end Load_Resolv_Conf;
+
    procedure Open_UDP_Non_Blocking
      (Nameserver : DNS_Resolver.Types.IPv4_Address;
       Port       : Positive;
@@ -689,6 +731,40 @@ is
          OK := True;
       end if;
    end Open_UDP_Non_Blocking;
+
+   procedure Open_UDP_Endpoint_Non_Blocking
+     (Nameserver : HTTP2_Webserver.DNS_Local.Nameserver_Entry;
+      FD         : out FD_Type;
+      OK         : out Boolean)
+   is
+      type Raw_16 is array (1 .. 16) of Unsigned_8 with Convention => C;
+      Raw      : aliased Raw_16 := [others => 0];
+      Fam_Code : Unsigned_8;
+      Out_FD   : aliased int := -1;
+      RC       : int;
+   begin
+      FD := Invalid_FD;
+      OK := False;
+
+      if Nameserver.Is_IPv6 then
+         Fam_Code := 6;
+         for I in 1 .. 16 loop
+            Raw (I) := Nameserver.IPv6 (I);
+         end loop;
+      else
+         Fam_Code := 4;
+         for I in 1 .. 4 loop
+            Raw (I) := Nameserver.IPv4 (I);
+         end loop;
+      end if;
+
+      RC := C_WS_UDP_Open_NB_Ep
+        (Fam_Code, Raw'Address, Unsigned_16 (Nameserver.Port), Out_FD'Access);
+      if RC = 0 and then Out_FD >= 0 then
+         FD := Out_FD;
+         OK := True;
+      end if;
+   end Open_UDP_Endpoint_Non_Blocking;
 
    procedure Send_UDP_Non_Blocking
      (FD   : FD_Type;
@@ -872,73 +948,6 @@ is
          OK          := True;
       end if;
    end Connect_Endpoint_Non_Blocking;
-
-   procedure Connect_TCP_Non_Blocking
-     (Host        : String;
-      Port        : Positive;
-      FD          : out FD_Type;
-      In_Progress : out Boolean;
-      OK          : out Boolean)
-   is
-      Sock     : FD_Type;
-      Addr_Val : unsigned;
-      SA       : aliased Sockaddr_In;
-      RC       : int;
-      Err      : int;
-      NB_OK    : Boolean;
-      One      : aliased int := 1;
-      Ignored  : int;
-   begin
-      FD          := Invalid_FD;
-      In_Progress := False;
-      OK          := False;
-
-      Resolve_IPv4 (Host, Addr_Val, OK);
-      if not OK then
-         return;
-      end if;
-
-      Sock := C_Socket (AF_INET, SOCK_STREAM, 0);
-      if Sock < 0 then
-         OK := False;
-         return;
-      end if;
-
-      Set_Non_Blocking (Sock, NB_OK);
-      if not NB_OK then
-         Close_FD (Sock);
-         OK := False;
-         return;
-      end if;
-
-      Ignored := C_Setsockopt
-        (Sock, IPPROTO_TCP, TCP_NODELAY,
-         One'Address, Sockaddr_Len (One'Size / 8));
-      pragma Unreferenced (Ignored);
-
-      SA :=
-        (Sin_Family => unsigned_short (AF_INET),
-         Sin_Port   => Host_To_Net_16 (Port),
-         Sin_Addr   => Addr_Val,
-         Sin_Zero   => [others => 0]);
-
-      RC := C_Connect (Sock, SA'Address, Sockaddr_Len (SA'Size / 8));
-      if RC = 0 then
-         FD := Sock;
-         OK := True;
-         return;
-      end if;
-
-      Err := Last_Errno;
-      if Err = EINPROGRESS then
-         FD          := Sock;
-         In_Progress := True;
-         OK          := True;
-      else
-         Close_FD (Sock);
-         OK := False;
-      end if;
-   end Connect_TCP_Non_Blocking;
 
    procedure Connect_Unix_Non_Blocking
      (Socket_Path : String;

@@ -6,6 +6,7 @@ with Interfaces.C;
 with DNS_Resolver.Types;
 with HTTP2.Types;
 with PG_Wire.Types;
+with HTTP2_Webserver.DNS_Local;
 
 package HTTP2_Webserver.POSIX
   with SPARK_Mode => Off
@@ -86,9 +87,18 @@ is
      (Addr  : out DNS_Resolver.Types.IPv4_Address;
       Found : out Boolean);
 
+   procedure Load_Resolv_Conf
+     (Nameservers    : out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : out HTTP2_Webserver.DNS_Local.Search_Domain_List);
+
    procedure Open_UDP_Non_Blocking
      (Nameserver : DNS_Resolver.Types.IPv4_Address;
       Port       : Positive;
+      FD         : out FD_Type;
+      OK         : out Boolean);
+
+   procedure Open_UDP_Endpoint_Non_Blocking
+     (Nameserver : HTTP2_Webserver.DNS_Local.Nameserver_Entry;
       FD         : out FD_Type;
       OK         : out Boolean);
 
@@ -123,13 +133,6 @@ is
 
    procedure Connect_Endpoint_Non_Blocking
      (Ep          : Resolved_Endpoint;
-      Port        : Positive;
-      FD          : out FD_Type;
-      In_Progress : out Boolean;
-      OK          : out Boolean);
-
-   procedure Connect_TCP_Non_Blocking
-     (Host        : String;
       Port        : Positive;
       FD          : out FD_Type;
       In_Progress : out Boolean;

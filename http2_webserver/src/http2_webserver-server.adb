@@ -1484,8 +1484,12 @@ is
 
    procedure Deliver_DB_Replies (Srv : Server_Access) is
       use type PG_Driver.Completed_Reply_Access;
+      use type PG_Driver.PG_Bytes_Access;
       Found      : Boolean;
       Reply      : PG_Driver.Completed_Reply_Access;
+      Resp_Buf   : PG_Driver.PG_Bytes_Access;
+      Empty_PG   : constant PG_Wire.Types.Octet_Array (1 .. 0) :=
+        [others => 0];
       H_Conn     : Positive;
       C          : HTTP_Conn_Access;
       Slot_Found : Boolean;
@@ -1493,7 +1497,7 @@ is
       Outcome    : DB_Outcome;
    begin
       loop
-         PG_Driver.Peek_Completed_Reply (Srv.PG, Found, Reply);
+         PG_Driver.Peek_Completed_Reply (Srv.PG, Found, Reply, Resp_Buf);
          exit when not Found or else Reply = null;
 
          H_Conn := Reply.HTTP_Conn;
@@ -1516,7 +1520,10 @@ is
                Srv.Handlers.On_DB_Reply
                  (Query_Tag => Reply.Query_Tag,
                   Outcome   => Outcome,
-                  PG_Bytes  => Reply.Resp_Buf (1 .. Reply.Resp_Len),
+                  PG_Bytes  =>
+                    (if Reply.Resp_Len > 0 and then Resp_Buf /= null
+                     then Resp_Buf (1 .. Reply.Resp_Len)
+                     else Empty_PG),
                   Head_Only => Reply.Head_Only,
                   Ctx       => C.Slots (Slot_Idx).Ctx,
                   Next      => Srv.Scratch_Next,
@@ -1538,15 +1545,20 @@ is
 
    procedure Deliver_HTTP_Replies (Srv : Server_Access) is
       use type HTTP_Client_Driver.Completed_HTTP_Reply_Access;
+      use type HTTP_Client_Driver.Body_Bytes_Access;
       Found      : Boolean;
       Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Access;
+      Body_Buf   : HTTP_Client_Driver.Body_Bytes_Access;
+      Empty_Body : constant HTTP2.Types.Octet_Array (1 .. 0) :=
+        [others => 0];
       H_Conn     : Positive;
       C          : HTTP_Conn_Access;
       Slot_Found : Boolean;
       Slot_Idx   : Session_Slot_Index;
    begin
       loop
-         HTTP_Client_Driver.Peek_Completed_Reply (Srv.Out_HTTP, Found, Reply);
+         HTTP_Client_Driver.Peek_Completed_Reply
+           (Srv.Out_HTTP, Found, Reply, Body_Buf);
          exit when not Found or else Reply = null;
 
          H_Conn := Reply.HTTP_Conn;
@@ -1562,7 +1574,10 @@ is
                Srv.Handlers.On_HTTP_Reply
                  (Request_Tag   => Reply.Request_Tag,
                   Outcome       => Reply.Outcome,
-                  Upstream_Body => Reply.Resp_Body (1 .. Reply.Resp_Body_Len),
+                  Upstream_Body =>
+                    (if Reply.Resp_Body_Len > 0 and then Body_Buf /= null
+                     then Body_Buf (1 .. Reply.Resp_Body_Len)
+                     else Empty_Body),
                   Head_Only     => Reply.Head_Only,
                   Ctx           => C.Slots (Slot_Idx).Ctx,
                   Next          => Srv.Scratch_Next,
@@ -1805,7 +1820,7 @@ is
       Listen_OK    : Boolean;
       Max_Poll_FDs : constant :=
         2 + Max_HTTP_Connections + Max_PG_Servers
-        + Max_Outbound_HTTP_Requests + 16;
+        + Max_Outbound_HTTP_Requests + 48;
       FDs          : POSIX.Poll_FD_Array (1 .. Max_Poll_FDs);
       HTTP_Map     : HTTP2.Types.Octet_Array (1 .. Max_Poll_FDs);
       PG_Map       : HTTP2.Types.Octet_Array (1 .. Max_Poll_FDs);

@@ -1,5 +1,6 @@
 with "../http2_webserver.gpr";
 with "app_auth.gpr";
+with "dns_resolver.gpr";
 with "http2.gpr";
 with "http2_router.gpr";
 with "http_client.gpr";

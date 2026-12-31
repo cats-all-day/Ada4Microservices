@@ -84,21 +84,28 @@ int ada4m_ws_connect_nb(uint8_t family,
     return -1;
 }
 
-int ada4m_ws_udp_open_nb(const uint8_t *ns_ipv4_4,
-                         uint16_t port,
-                         int *out_fd) {
+int ada4m_ws_udp_open_nb_ep(uint8_t family,
+                            const uint8_t *addr_16,
+                            uint16_t port,
+                            int *out_fd) {
     int fd = -1;
     int flags = 0;
-    struct sockaddr_in sa4;
+    int rc = -1;
 
     if (out_fd != NULL) {
         *out_fd = -1;
     }
-    if (ns_ipv4_4 == NULL || out_fd == NULL || port == 0) {
+    if (addr_16 == NULL || out_fd == NULL || port == 0) {
         return -1;
     }
 
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (family == 4) {
+        fd = socket(AF_INET, SOCK_DGRAM, 0);
+    } else if (family == 6) {
+        fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    } else {
+        return -1;
+    }
     if (fd < 0) {
         return -1;
     }
@@ -109,18 +116,44 @@ int ada4m_ws_udp_open_nb(const uint8_t *ns_ipv4_4,
         return -1;
     }
 
-    memset(&sa4, 0, sizeof(sa4));
-    sa4.sin_family = AF_INET;
-    sa4.sin_port = htons(port);
-    memcpy(&sa4.sin_addr, ns_ipv4_4, 4);
+    if (family == 4) {
+        struct sockaddr_in sa4;
+        memset(&sa4, 0, sizeof(sa4));
+        sa4.sin_family = AF_INET;
+        sa4.sin_port = htons(port);
+        memcpy(&sa4.sin_addr, addr_16, 4);
+        rc = connect(fd, (const struct sockaddr *)&sa4, (socklen_t)sizeof(sa4));
+    } else {
+        struct sockaddr_in6 sa6;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        sa6.sin6_port = htons(port);
+        memcpy(&sa6.sin6_addr, addr_16, 16);
+        rc = connect(fd, (const struct sockaddr *)&sa6, (socklen_t)sizeof(sa6));
+    }
 
-    if (connect(fd, (const struct sockaddr *)&sa4, (socklen_t)sizeof(sa4)) != 0) {
+    if (rc != 0) {
         close(fd);
         return -1;
     }
 
     *out_fd = fd;
     return 0;
+}
+
+int ada4m_ws_udp_open_nb(const uint8_t *ns_ipv4_4,
+                         uint16_t port,
+                         int *out_fd) {
+    uint8_t addr_16[16];
+    if (ns_ipv4_4 == NULL) {
+        if (out_fd != NULL) {
+            *out_fd = -1;
+        }
+        return -1;
+    }
+    memset(addr_16, 0, sizeof(addr_16));
+    memcpy(addr_16, ns_ipv4_4, 4);
+    return ada4m_ws_udp_open_nb_ep(4, addr_16, port, out_fd);
 }
 
 int ada4m_ws_udp_send_nb(int fd, const uint8_t *buf, int len, int *out_sent) {
