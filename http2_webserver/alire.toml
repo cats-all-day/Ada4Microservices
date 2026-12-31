@@ -11,6 +11,7 @@ tags = ["http2", "h2c", "serverless", "postgres", "spark", "verification"]
 project-files = ["http2_webserver.gpr"]
 
 [[depends-on]]
+dns_resolver = "*"
 http2 = "*"
 http2_router = "*"
 http_client = "*"
@@ -22,6 +23,7 @@ ttl_cache = "*"
 gnatprove = "^16.2.0"
 
 [[pins]]
+dns_resolver = { path = "../dns_resolver" }
 http2 = { path = "../http2" }
 http2_router = { path = "../http2_router" }
 http_client = { path = "../http_client" }

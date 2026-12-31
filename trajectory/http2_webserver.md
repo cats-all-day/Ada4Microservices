@@ -695,3 +695,59 @@ fix cycle is recorded here before modifying code.
 - **GNATprove lib (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**10,256 / 10,256 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
 - **GNATprove verify (`tests/http2_webserver_tests.gpr -u spark_webserver_verify`):** PASS (**10,425 / 10,425 checks proved**, 0 unproved, 0 justified)
 - **Test (`alr -n test`):** PASS (all tests including `Test_Workflow_Builders_And_Auth_Gate`)
+
+### Iteration 8 — `HTTP2_Webserver.POSIX` (Non-Blocking `DNS_Resolver` Integration)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-posix.adb:5:18: warning: unit "Interfaces.C.Strings" is not referenced [-gnatwu]`
+  - `http2_webserver-posix.adb:540:25: warning: can never be greater than, could replace by "=" [-gnatwc]`
+- **Counterexample (if any):** N/A (`-gnatwae`)
+- **Diagnosis:** Removing `ada4m_ws_resolve` (`getaddrinfo`) eliminated the last `Interfaces.C.Strings` reference in `http2_webserver-posix.adb`, and `Addrs.Count` is bounded by `Max_DNS_Endpoints`.
+- **Fix / Diff Summary:** Removed unused `with Interfaces.C.Strings;` and changed `Addrs.Count >= Max_DNS_Endpoints` to `Addrs.Count = Max_DNS_Endpoints` in `http2_webserver-posix.adb`.
+- **Outcome:** Pending re-run.
+
+### Iteration 9 — `HTTP2_Webserver.DNS_Local` & `HTTP2_Webserver.HTTP_Client_Driver`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-dns_local.adb:14, 91`: `error: reserved word "digits" cannot be used as identifier`
+  - `http2_webserver-http_client_driver.adb:438`: `warning: can never be greater than, could replace by "=" [-gnatwc]`
+  - `http2_webserver-http_client_driver.adb:542, 3015`: `error: pragma "Unreferenced" argument must be in same declarative part`
+  - `http2_webserver-http_client_driver.adb:583`: `error: "Enqueue_Error_Reply_Direct" is undefined`
+  - `http2_webserver-http_client_driver.ads:48`, `.adb:2471`: `(style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A (Ada compile-time & `-gnatwae -gnatyg` checks)
+- **Diagnosis:** `Digits` collided with Ada's `digits` reserved word; `Enqueue_Error_Reply_Direct` was declared below `Finish_Slot_DNS`; `pragma Unreferenced` appeared in a nested block rather than the declaring block; two comment lines exceeded 79 columns.
+- **Fix / Diff Summary:** Renamed `Digits` -> `Dig_Cnt` in `http2_webserver-dns_local.adb`; moved `Enqueue_Error_Reply_Direct` forward spec to the top of `http2_webserver-http_client_driver.adb`; fixed `Addrs.Count = POSIX.Max_DNS_Endpoints`, `pragma Unreferenced` placement, and 79-column line wrapping.
+- **Outcome:** Pending re-run.
+
+### Iteration 10 — `HTTP2_Webserver.DNS_Local`
+- **Gate:** `build`
+- **Check / Message:** `http2_webserver-dns_local.ads:32:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatyg` 79-column limit)
+- **Diagnosis:** Comment on line 32 of `http2_webserver-dns_local.ads` was 80 characters.
+- **Fix / Diff Summary:** Shortened comment on line 32 of `http2_webserver-dns_local.ads` to <= 79 characters.
+- **Outcome:** Pending re-run.
+
+### Iteration 11 — `HTTP2_Webserver.DNS_Local` (`Parse_IPv6_Literal` & `Match_Hosts_Line`)
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_local.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_webserver-dns_local.adb:122`: `medium: loop invariant might not be preserved: Left_Count + Right_Count <= 8`
+  - `http2_webserver-dns_local.adb:123`: `medium: loop variant might fail: Increases => Pos`
+  - `http2_webserver-dns_local.adb:324, 353`: flow warnings: initialization of `Cand_V4` and assignment `V6_OK := False` unused.
+- **Counterexample (if any):** Prover lacked `not Seen_Double -> Right_Count = 0` and `Pos = Pos'Loop_Entry + Dig_Cnt` across the inner hex-digit loop.
+- **Diagnosis:** Adding `if not Seen_Double then Right_Count = 0` to the outer loop invariant and `Pos = Pos'Loop_Entry + Dig_Cnt` to the inner loop invariant immediately proves both the bound and strict progress (`Dig_Cnt >= 1`).
+- **Fix / Diff Summary:** Added the two loop invariants in `Parse_IPv6_Literal`; removed unused `:= Zero_IPv4` on `Cand_V4` and `V6_OK := False;` in `Match_Hosts_Line`.
+- **Outcome:** Pending re-run.
+
+### Milestone (v5) — Non-Blocking SPARK Gold `DNS_Resolver` Integration (Zero `getaddrinfo`) (PASS)
+- **Changes:**
+  - Removed blocking `getaddrinfo(3)` (`ada4m_ws_resolve` and `#include <netdb.h>`) from `http2_webserver/src/ada4m_ws_net.c` and added minimal non-blocking UDP socket helpers (`ada4m_ws_udp_open_nb`, `ada4m_ws_udp_send_nb`, `ada4m_ws_udp_recv_nb`, `ada4m_ws_monotonic_ms`).
+  - Added pure SPARK Gold `HTTP2_Webserver.DNS_Local` (`http2_webserver-dns_local.ads/.adb`) for zero-allocation IPv4/IPv6 literal parsing, `/etc/resolv.conf` `nameserver` extraction, and case-insensitive `/etc/hosts` matching.
+  - Integrated `DNS_Resolver.Client` into `HTTP2_Webserver.HTTP_Client_Driver` (`Slot_Resolving_DNS` state in `Submit_Request`, `Append_Poll_FDs`, `Step`, `Check_Timeouts`, `Cancel_For_HTTP_Connection`, and `Shutdown_And_Close_All`), supporting non-blocking UDP queries, RFC 1035 §4.2.2 TCP fallback (`TC = 1`), and `TTL_Cache` population respecting DNS `Min_TTL`.
+  - Added `dns_resolver` path pin to `http2_webserver/alire.toml`, `meta_e2e_testing/e2e_app/alire.toml`, and `meta_e2e_testing/demo_app/alire.toml`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings/errors across `dns_resolver`, `http2_webserver`, `e2e_app`, and `demo_app`)
+- **GNATprove (`dns_resolver`):** PASS (**597 / 597 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **GNATprove (`http2_webserver` + `DNS_Local`, `--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**11,033 / 11,033 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`)
+- **Unit Tests (`http2_webserver` `alr -n test`):** PASS (all tests passed)
+- **Live Compose E2E (`meta_e2e_testing`):**
+  - `test_pg19_e2e.py` — **ALL PG 19 E2E CHECKS PASSED** (37s)
+  - `test_demo_e2e.py` — **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (39s; live non-blocking RFC 1035 UDP DNS resolution from `vault_api` to `mailpit` and `vault_enrichment` verified across all 8 phases)

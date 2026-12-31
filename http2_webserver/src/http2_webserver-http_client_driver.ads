@@ -5,6 +5,8 @@
 
 with Ada.Real_Time;
 with Interfaces;
+with DNS_Resolver.Types;
+with DNS_Resolver.Client;
 with HTTP2.Types;
 with HTTP2.Connection;
 with HTTP_Client.Types;
@@ -42,6 +44,12 @@ is
      (Drv             : out Driver_Access;
       DNS_TTL_Seconds : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S);
+
+   --  Override the DNS nameserver loaded from /etc/resolv.conf (for tests).
+   procedure Set_DNS_Server
+     (Drv        : Driver_Access;
+      Nameserver : DNS_Resolver.Types.IPv4_Address;
+      Port       : Positive := 53);
 
    function In_Flight_Count (Drv : Driver_Access) return Natural;
 
@@ -113,19 +121,22 @@ private
 
    type Slot_State is
      (Slot_Unused,
+      Slot_Resolving_DNS,
       Slot_Connecting,
       Slot_TLS_Handshaking,
       Slot_Exchanging);
 
-   Max_Slots      : constant Positive :=
+   Max_Slots        : constant Positive :=
      HTTP2_Webserver.Config.Max_Outbound_HTTP_Requests;
-   Max_Reply_Cap  : constant Positive := Max_Slots * 4;
-   Max_CA_Len     : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
-   Max_Idle_Pool  : constant Positive := 8;
-   Max_H2_Pool    : constant Positive := 8;
-   Max_H2_Streams : constant Positive := 8;
-   H2_Map_Base    : constant Positive := 128;
-   Idle_TTL_S     : constant Interfaces.Integer_64 := 30;
+   Max_Reply_Cap    : constant Positive := Max_Slots * 4;
+   Max_CA_Len       : constant Positive := TLS_Client.Types.Max_CA_Path_Length;
+   Max_Idle_Pool    : constant Positive := 8;
+   Max_H2_Pool      : constant Positive := 8;
+   Max_H2_Streams   : constant Positive := 8;
+   H2_Map_Base      : constant Positive := 128;
+   DNS_TCP_Map_Base : constant Positive := 200;
+   DNS_UDP_Map_Tag  : constant Positive := 250;
+   Idle_TTL_S       : constant Interfaces.Integer_64 := 30;
 
    type Idle_Conn_Entry is record
       Occupied  : Boolean                        := False;
@@ -241,8 +252,19 @@ private
       Resp_Body_Len    : Natural := 0;
       Actual_Proto     : HTTP_Client.Types.Protocol_Version :=
         HTTP_Client.Types.Proto_HTTP_1_1;
-      Reused_Idle_Conn : Boolean := False;
-      Deadline         : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
+      Reused_Idle_Conn   : Boolean := False;
+      Deadline           : Ada.Real_Time.Time := Ada.Real_Time.Time_Last;
+      Timeout_Ms         : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
+      Use_H2_After_DNS   : Boolean := False;
+      DNS_Active         : Boolean := False;
+      DNS_Handle         : DNS_Resolver.Client.Slot_Index := 1;
+      DNS_TCP_FD         : POSIX.FD_Type := POSIX.Invalid_FD;
+      DNS_TCP_Connecting : Boolean := False;
+      DNS_TCP_Buf        : DNS_Resolver.Types.Octet_Array
+        (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size) := [others => 0];
+      DNS_TCP_Len        : Natural := 0;
+      DNS_TCP_Sent       : Natural := 0;
    end record;
 
    type Outbound_Slot_Array is array (1 .. Max_Slots) of Outbound_Slot;
@@ -253,6 +275,13 @@ private
       DNS_TTL_S    : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S;
       DNS_Cache    : DNS_Cache_Table.Cache_Table;
+      DNS_State    : DNS_Resolver.Client.Resolver_State;
+      DNS_UDP_FD   : POSIX.FD_Type := POSIX.Invalid_FD;
+      DNS_NS_IPv4  : DNS_Resolver.Types.IPv4_Address :=
+        DNS_Resolver.Types.Zero_IPv4;
+      DNS_NS_Port  : Positive := 53;
+      DNS_Has_NS   : Boolean := False;
+      DNS_Next_ID  : Interfaces.Unsigned_16 := 16#1000#;
       Slots        : Outbound_Slot_Array;
       Idle_Pool    : Idle_Conn_Array;
       H2_Pool      : H2_Conn_Array;

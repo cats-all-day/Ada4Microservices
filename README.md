@@ -335,11 +335,18 @@ python3 meta_e2e_testing/test_demo_e2e.py
 
 ---
 
-### 4. Roadmap v4 Milestones
+### 4. Roadmap v5 Milestones
 
-
-1. **Investigate Replacing `getaddrinfo(3)` with a Non-Blocking Alternative**
-   - Evaluate non-blocking DNS resolution options (e.g., an async UDP/TCP DNS resolver or bounded resolver helper) to remove the remaining synchronous `getaddrinfo(3)` call on outbound DNS cache misses in single-threaded `http2_webserver` event loops.
+1. **Route `PG_Driver` TCP Reconnects Through Non-Blocking `dns_resolver`**
+   - Replace the last remaining synchronous `GNAT.Sockets.Get_Host_By_Name` call in `HTTP2_Webserver.POSIX.Resolve_IPv4` (used by `Connect_TCP_Non_Blocking` during PostgreSQL TCP connect/reconnect) with async `dns_resolver` resolution so the single-threaded event loop is 100% non-blocking even when a TCP PostgreSQL backend drops during a DNS stall.
+2. **Harden `dns_resolver` Integration for Public-Internet Upstreams**
+   - Extend `HTTP_Client_Driver`'s async DNS path beyond single IPv4 `A` queries to the first `/etc/resolv.conf` nameserver: add parallel `A` + `AAAA` (Happy Eyeballs) resolution, multi-nameserver failover, and `/etc/resolv.conf` `search` domain suffix handling.
+3. **Expand Static Payload & Concurrency Ceilings (Streaming / `epoll(7)`)**
+   - Support streaming or configurable larger response/DB payload buffers beyond the current 16 KB static caps (`Max_Outbound_HTTP_Body_Bytes`, `Max_DB_Resp_Bytes`), and evaluate `epoll(7)` alongside tunable connection limits beyond `Max_HTTP_Connections = 32` for higher-concurrency workloads.
+4. **Optional HTTP/1.1 Ingress Fallback Alongside `h2c`**
+   - Support optional HTTP/1.1 ingress detection/fallback in `http2_webserver` for proxies, load balancers, or local health probes that do not default to cleartext `h2c`.
+5. **W3C `traceparent` Distributed Tracing Propagation**
+   - Add a pure SPARK Gold W3C `traceparent` parser/generator to propagate trace/span IDs from inbound requests through outbound HTTP calls and structured JSON access logs for serverless observability.
 
 ---
 

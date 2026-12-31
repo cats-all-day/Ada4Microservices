@@ -5,6 +5,7 @@ with HTTP2.Frames;
 with HTTP2.HPACK;
 with HTTP2.Fields;
 with HTTP2.Settings;
+with PG_Wire.Types;
 with TTL_Cache.Types;
 
 package body HTTP2_Webserver.HTTP_Client_Driver
@@ -14,6 +15,9 @@ is
    use Interfaces;
    use HTTP_Client.Types;
    use HTTP2_Webserver.Workflow;
+   use type DNS_Resolver.Types.Address_Kind;
+   use type DNS_Resolver.Client.Start_Status;
+   use type DNS_Resolver.Client.Resolver_Action;
    use type HTTP2.Types.Stream_ID;
    use type HTTP2.Connection.Event_Kind;
    use type TLS_Client.Types.Status_Code;
@@ -59,6 +63,37 @@ is
       CA_File  : String;
       CA_Len   : Natural);
    procedure Close_Slot (S : in out Outbound_Slot);
+   procedure Enqueue_Error_Reply_Direct
+     (Drv         : Driver_Access;
+      HTTP_Conn   : Positive;
+      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag : Request_Tag_Type;
+      Head_Only   : Boolean;
+      Timed_Out   : Boolean;
+      Err         : Client_Status);
+   procedure Release_Slot_DNS
+     (Drv : Driver_Access;
+      S   : in out Outbound_Slot);
+   procedure Ensure_DNS_UDP_Socket
+     (Drv : Driver_Access;
+      OK  : out Boolean);
+   procedure DNS_Response_To_Address_List
+     (Resp  : DNS_Resolver.Types.Decoded_Response;
+      Addrs : out POSIX.DNS_Address_List);
+   procedure Begin_Slot_DNS_TCP
+     (Drv       : Driver_Access;
+      Slot_Idx  : Positive;
+      Frame     : DNS_Resolver.Types.Octet_Array;
+      Frame_Len : Natural);
+   procedure Finish_Slot_DNS
+     (Drv      : Driver_Access;
+      Slot_Idx : Positive;
+      Resp     : DNS_Resolver.Types.Decoded_Response);
+   procedure Step_DNS_UDP (Drv : Driver_Access);
+   procedure Step_DNS_TCP
+     (Drv      : Driver_Access;
+      Slot_Idx : Positive;
+      Rev      : Interfaces.C.short);
    procedure Complete_Slot_Error
      (Drv       : Driver_Access;
       Slot_Idx  : Positive;
@@ -342,18 +377,402 @@ is
          pragma Unreferenced (Close_St);
       end if;
       POSIX.Close_FD (S.FD);
-      S.State            := Slot_Unused;
-      S.Use_TLS          := False;
-      S.TLS_Want_Read    := False;
-      S.TLS_Want_Write   := False;
-      S.Tx_Len           := 0;
-      S.Tx_Sent          := 0;
-      S.Resp_Body_Len    := 0;
-      S.Actual_Proto     := Proto_HTTP_1_1;
-      S.Reused_Idle_Conn := False;
-      S.Addrs            := POSIX.Empty_DNS_List;
-      S.Addr_Idx         := 1;
+      POSIX.Close_FD (S.DNS_TCP_FD);
+      S.State              := Slot_Unused;
+      S.Use_TLS            := False;
+      S.TLS_Want_Read      := False;
+      S.TLS_Want_Write     := False;
+      S.Tx_Len             := 0;
+      S.Tx_Sent            := 0;
+      S.Resp_Body_Len      := 0;
+      S.Actual_Proto       := Proto_HTTP_1_1;
+      S.Reused_Idle_Conn   := False;
+      S.Use_H2_After_DNS   := False;
+      S.DNS_Active         := False;
+      S.DNS_TCP_Connecting := False;
+      S.DNS_TCP_Len        := 0;
+      S.DNS_TCP_Sent       := 0;
+      S.Addrs              := POSIX.Empty_DNS_List;
+      S.Addr_Idx           := 1;
    end Close_Slot;
+
+   procedure Release_Slot_DNS
+     (Drv : Driver_Access;
+      S   : in out Outbound_Slot)
+   is
+   begin
+      if Drv /= null and then S.DNS_Active then
+         DNS_Resolver.Client.Release_Slot (Drv.DNS_State, S.DNS_Handle);
+         S.DNS_Active := False;
+      end if;
+      POSIX.Close_FD (S.DNS_TCP_FD);
+      S.DNS_TCP_Connecting := False;
+      S.DNS_TCP_Len        := 0;
+      S.DNS_TCP_Sent       := 0;
+   end Release_Slot_DNS;
+
+   procedure Ensure_DNS_UDP_Socket
+     (Drv : Driver_Access;
+      OK  : out Boolean)
+   is
+   begin
+      OK := False;
+      if Drv = null then
+         return;
+      end if;
+      if Drv.DNS_UDP_FD /= POSIX.Invalid_FD then
+         OK := True;
+         return;
+      end if;
+      if not Drv.DNS_Has_NS then
+         POSIX.Load_Nameserver_IPv4 (Drv.DNS_NS_IPv4, Drv.DNS_Has_NS);
+         Drv.DNS_NS_Port := 53;
+      end if;
+      if not Drv.DNS_Has_NS then
+         return;
+      end if;
+      POSIX.Open_UDP_Non_Blocking
+        (Drv.DNS_NS_IPv4, Drv.DNS_NS_Port, Drv.DNS_UDP_FD, OK);
+   end Ensure_DNS_UDP_Socket;
+
+   procedure DNS_Response_To_Address_List
+     (Resp  : DNS_Resolver.Types.Decoded_Response;
+      Addrs : out POSIX.DNS_Address_List)
+   is
+      Ep : POSIX.Resolved_Endpoint;
+   begin
+      Addrs := POSIX.Empty_DNS_List;
+      for I in 1 .. Resp.Answer_Count loop
+         exit when Addrs.Count = POSIX.Max_DNS_Endpoints;
+         Ep := POSIX.Empty_Endpoint;
+         if Resp.Answers (I).Kind = DNS_Resolver.Types.Addr_IPv4 then
+            Ep.Family := POSIX.Family_IPv4;
+            for B in 1 .. 4 loop
+               Ep.Addr (B) := Resp.Answers (I).IPv4 (B);
+            end loop;
+         else
+            Ep.Family := POSIX.Family_IPv6;
+            for B in 1 .. 16 loop
+               Ep.Addr (B) := Resp.Answers (I).IPv6 (B);
+            end loop;
+         end if;
+         Addrs.Count := Addrs.Count + 1;
+         Addrs.Items (Addrs.Count) := Ep;
+      end loop;
+   end DNS_Response_To_Address_List;
+
+   procedure Begin_Slot_DNS_TCP
+     (Drv       : Driver_Access;
+      Slot_Idx  : Positive;
+      Frame     : DNS_Resolver.Types.Octet_Array;
+      Frame_Len : Natural)
+   is
+      S       : Outbound_Slot renames Drv.Slots (Slot_Idx);
+      NS_Ep   : POSIX.Resolved_Endpoint := POSIX.Empty_Endpoint;
+      In_Prog : Boolean;
+      Conn_OK : Boolean;
+   begin
+      POSIX.Close_FD (S.DNS_TCP_FD);
+      S.DNS_TCP_Connecting := False;
+      S.DNS_TCP_Len        := 0;
+      S.DNS_TCP_Sent       := 0;
+
+      if not Drv.DNS_Has_NS
+        or else Frame_Len = 0
+        or else Frame_Len > S.DNS_TCP_Buf'Length
+      then
+         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+         Release_Slot_DNS (Drv, S);
+         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+         return;
+      end if;
+
+      NS_Ep.Family := POSIX.Family_IPv4;
+      for B in 1 .. 4 loop
+         NS_Ep.Addr (B) := Drv.DNS_NS_IPv4 (B);
+      end loop;
+
+      POSIX.Connect_Endpoint_Non_Blocking
+        (NS_Ep, Drv.DNS_NS_Port, S.DNS_TCP_FD, In_Prog, Conn_OK);
+      if not Conn_OK then
+         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+         Release_Slot_DNS (Drv, S);
+         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+         return;
+      end if;
+
+      for I in 1 .. Frame_Len loop
+         S.DNS_TCP_Buf (I) := Frame (Frame'First + I - 1);
+      end loop;
+      S.DNS_TCP_Len        := Frame_Len;
+      S.DNS_TCP_Sent       := 0;
+      S.DNS_TCP_Connecting := In_Prog;
+   end Begin_Slot_DNS_TCP;
+
+   procedure Finish_Slot_DNS
+     (Drv      : Driver_Access;
+      Slot_Idx : Positive;
+      Resp     : DNS_Resolver.Types.Decoded_Response)
+   is
+      S         : Outbound_Slot renames Drv.Slots (Slot_Idx);
+      Addrs     : POSIX.DNS_Address_List;
+      DNS_Key   : TTL_Cache.Types.Cache_Key;
+      Key_OK    : Boolean;
+      Now_Sec   : Integer_64;
+      TTL_Sec   : Integer_64;
+      Started   : Boolean;
+      Use_H2    : constant Boolean := S.Use_H2_After_DNS;
+   begin
+      Release_Slot_DNS (Drv, S);
+      DNS_Response_To_Address_List (Resp, Addrs);
+      if Addrs.Count = 0 then
+         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+         return;
+      end if;
+
+      --  Cache resolved endpoints respecting both DNS Min_TTL and config cap.
+      if not Resp.Has_Min_TTL or else Resp.Min_TTL > 0 then
+         declare
+            Host_Str : constant String := Unbracket_Host (S.Req.Host);
+            P_Stat   : TTL_Cache.Types.Put_Status;
+         begin
+            Now_Sec := POSIX.Current_Monotonic_Seconds;
+            TTL_Cache.Types.Make_Key_From_String (Host_Str, DNS_Key, Key_OK);
+            if Key_OK then
+               TTL_Sec := Integer_64 (Drv.DNS_TTL_S);
+               if Resp.Has_Min_TTL
+                 and then Integer_64 (Resp.Min_TTL) < TTL_Sec
+               then
+                  TTL_Sec := Integer_64 (Resp.Min_TTL);
+               end if;
+               DNS_Cache_Table.Put
+                 (Drv.DNS_Cache, DNS_Key, Addrs, Now_Sec, TTL_Sec, P_Stat);
+               pragma Unreferenced (P_Stat);
+            end if;
+         end;
+      end if;
+
+      if Use_H2 then
+         declare
+            HTTP_Conn   : constant Positive := S.HTTP_Conn;
+            Stream_ID   : constant HTTP2.Types.Non_Zero_Stream_ID :=
+              S.Stream_ID;
+            Request_Tag : constant Request_Tag_Type := S.Request_Tag;
+            Head_Only   : constant Boolean := S.Head_Only;
+            Req_Copy    : constant Request_Spec := S.Req;
+            Body_Len    : constant Natural := S.Req_Body_Len;
+            Body_Copy   : HTTP2.Types.Octet_Array (1 .. Body_Len);
+            CA_Len      : constant Natural := S.CA_Len;
+            CA_Copy     : String (1 .. CA_Len);
+            Timeout_Ms  : constant Positive := S.Timeout_Ms;
+            H2_Acc      : Boolean;
+         begin
+            for I in 1 .. Body_Len loop
+               Body_Copy (I) := S.Req_Body (I);
+            end loop;
+            for I in 1 .. CA_Len loop
+               CA_Copy (I) := S.CA_File (I);
+            end loop;
+            Close_Slot (S);
+            H2_Submit_To_Pool
+              (Drv          => Drv,
+               HTTP_Conn    => HTTP_Conn,
+               Stream_ID    => Stream_ID,
+               Request_Tag  => Request_Tag,
+               Head_Only    => Head_Only,
+               Addrs        => Addrs,
+               Req          => Req_Copy,
+               Req_Body     => Body_Copy,
+               Req_Body_Len => Body_Len,
+               Timeout_Ms   => Timeout_Ms,
+               CA_File      => CA_Copy,
+               Accepted     => H2_Acc);
+            if not H2_Acc then
+               Enqueue_Error_Reply_Direct
+                 (Drv, HTTP_Conn, Stream_ID, Request_Tag, Head_Only,
+                  False, Status_Protocol_Error);
+            end if;
+         end;
+         return;
+      end if;
+
+      S.Addrs    := Addrs;
+      S.Addr_Idx := 1;
+      Try_Connect_Next_Endpoint (Drv, Slot_Idx, Started);
+      if not Started then
+         Invalidate_DNS (Drv, S.Req.Host);
+         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+      end if;
+   end Finish_Slot_DNS;
+
+   procedure Step_DNS_UDP (Drv : Driver_Access) is
+      Dgram      : DNS_Resolver.Types.Octet_Array
+        (1 .. DNS_Resolver.Types.Max_UDP_Message_Size);
+      Got        : Natural;
+      WBlock     : Boolean;
+      IO_OK      : Boolean;
+      Now_Ms     : DNS_Resolver.Types.Timestamp_Ms;
+      Matched    : Boolean;
+      M_Handle   : DNS_Resolver.Client.Slot_Index;
+      Act        : DNS_Resolver.Client.Resolver_Action;
+      TCP_Frame  : DNS_Resolver.Types.Octet_Array
+        (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size);
+      TCP_Len    : Natural;
+      Resp       : DNS_Resolver.Types.Decoded_Response;
+      Target_Idx : Natural;
+   begin
+      if Drv = null or else Drv.DNS_UDP_FD = POSIX.Invalid_FD then
+         return;
+      end if;
+
+      for Round in 1 .. 16 loop
+         POSIX.Recv_UDP_Non_Blocking
+           (Drv.DNS_UDP_FD, Dgram, Got, WBlock, IO_OK);
+         exit when not IO_OK or else WBlock or else Got = 0;
+
+         Now_Ms := POSIX.Current_Monotonic_Ms;
+         DNS_Resolver.Client.On_UDP_Datagram
+           (State         => Drv.DNS_State,
+            Datagram      => Dgram (1 .. Got),
+            Now_Ms        => Now_Ms,
+            Matched       => Matched,
+            Handle        => M_Handle,
+            Action        => Act,
+            Out_TCP_Frame => TCP_Frame,
+            Out_TCP_Len   => TCP_Len);
+
+         if Matched then
+            Target_Idx := 0;
+            for I in Drv.Slots'Range loop
+               if Drv.Slots (I).State = Slot_Resolving_DNS
+                 and then Drv.Slots (I).DNS_Active
+                 and then Drv.Slots (I).DNS_Handle = M_Handle
+               then
+                  Target_Idx := I;
+                  exit;
+               end if;
+            end loop;
+
+            if Target_Idx = 0 then
+               DNS_Resolver.Client.Release_Slot (Drv.DNS_State, M_Handle);
+            else
+               case Act is
+                  when DNS_Resolver.Client.Action_Query_Complete =>
+                     DNS_Resolver.Client.Get_Result
+                       (Drv.DNS_State, M_Handle, Resp);
+                     Finish_Slot_DNS (Drv, Target_Idx, Resp);
+                  when DNS_Resolver.Client.Action_Start_TCP =>
+                     Begin_Slot_DNS_TCP
+                       (Drv, Target_Idx, TCP_Frame, TCP_Len);
+                  when DNS_Resolver.Client.Action_Query_Failed =>
+                     Release_Slot_DNS (Drv, Drv.Slots (Target_Idx));
+                     Complete_Slot_Error
+                       (Drv, Target_Idx, False, Status_Protocol_Error);
+                  when others =>
+                     null;
+               end case;
+            end if;
+         end if;
+      end loop;
+   end Step_DNS_UDP;
+
+   procedure Step_DNS_TCP
+     (Drv      : Driver_Access;
+      Slot_Idx : Positive;
+      Rev      : Interfaces.C.short)
+   is
+      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
+      Conn_OK  : Boolean;
+      Sent     : Natural;
+      Got      : Natural;
+      EOF_F    : Boolean;
+      WBlock   : Boolean;
+      IO_OK    : Boolean;
+      Rx_Buf   : DNS_Resolver.Types.Octet_Array
+        (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size);
+      Consumed : Natural;
+      Act      : DNS_Resolver.Client.Resolver_Action;
+      Resp     : DNS_Resolver.Types.Decoded_Response;
+   begin
+      if S.State /= Slot_Resolving_DNS
+        or else not S.DNS_Active
+        or else S.DNS_TCP_FD = POSIX.Invalid_FD
+      then
+         return;
+      end if;
+
+      if POSIX.Event_Set (Rev, POSIX.POLLNVAL)
+        or else POSIX.Event_Set (Rev, POSIX.POLLERR)
+      then
+         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+         Release_Slot_DNS (Drv, S);
+         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+         return;
+      end if;
+
+      if S.DNS_TCP_Connecting then
+         POSIX.Check_Connect_Complete (S.DNS_TCP_FD, Conn_OK);
+         if not Conn_OK then
+            DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+            Release_Slot_DNS (Drv, S);
+            Complete_Slot_Error
+              (Drv, Slot_Idx, False, Status_Protocol_Error);
+            return;
+         end if;
+         S.DNS_TCP_Connecting := False;
+      end if;
+
+      if S.DNS_TCP_Sent < S.DNS_TCP_Len then
+         POSIX.Write_DNS_Non_Blocking
+           (S.DNS_TCP_FD,
+            S.DNS_TCP_Buf (S.DNS_TCP_Sent + 1 .. S.DNS_TCP_Len),
+            S.DNS_TCP_Len - S.DNS_TCP_Sent,
+            Sent, WBlock, IO_OK);
+         if not IO_OK then
+            DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+            Release_Slot_DNS (Drv, S);
+            Complete_Slot_Error
+              (Drv, Slot_Idx, False, Status_Protocol_Error);
+            return;
+         end if;
+         S.DNS_TCP_Sent := S.DNS_TCP_Sent + Sent;
+         if S.DNS_TCP_Sent < S.DNS_TCP_Len then
+            return;
+         end if;
+      end if;
+
+      if POSIX.Event_Set (Rev, POSIX.POLLIN)
+        or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
+      then
+         POSIX.Read_DNS_Non_Blocking
+           (S.DNS_TCP_FD, Rx_Buf, Got, EOF_F, WBlock, IO_OK);
+         if not IO_OK or else (EOF_F and then Got = 0) then
+            DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, S.DNS_Handle);
+            Release_Slot_DNS (Drv, S);
+            Complete_Slot_Error
+              (Drv, Slot_Idx, False, Status_Protocol_Error);
+            return;
+         end if;
+
+         if Got > 0 then
+            DNS_Resolver.Client.On_TCP_Data
+              (Drv.DNS_State, S.DNS_Handle, Rx_Buf (1 .. Got), Consumed, Act);
+            pragma Unreferenced (Consumed);
+            case Act is
+               when DNS_Resolver.Client.Action_Query_Complete =>
+                  DNS_Resolver.Client.Get_Result
+                    (Drv.DNS_State, S.DNS_Handle, Resp);
+                  Finish_Slot_DNS (Drv, Slot_Idx, Resp);
+               when DNS_Resolver.Client.Action_Query_Failed =>
+                  Release_Slot_DNS (Drv, S);
+                  Complete_Slot_Error
+                    (Drv, Slot_Idx, False, Status_Protocol_Error);
+               when others =>
+                  null;
+            end case;
+         end if;
+      end if;
+   end Step_DNS_TCP;
 
    procedure Copy_Field_List_Compact
      (Src : HTTP2.HPACK.Field_List;
@@ -372,15 +791,6 @@ is
          Dst.Arena (I) := Src.Arena (I);
       end loop;
    end Copy_Field_List_Compact;
-
-   procedure Enqueue_Error_Reply_Direct
-     (Drv         : Driver_Access;
-      HTTP_Conn   : Positive;
-      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
-      Request_Tag : Request_Tag_Type;
-      Head_Only   : Boolean;
-      Timed_Out   : Boolean;
-      Err         : Client_Status);
 
    procedure Enqueue_Error_Reply_Direct
      (Drv         : Driver_Access;
@@ -1876,14 +2286,35 @@ is
       DNS_TTL_Seconds : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S)
    is
+      DNS_Cfg  : constant DNS_Resolver.Client.Resolver_Config :=
+        (UDP_Timeout_Ms    => 1_000,
+         TCP_Timeout_Ms    => 3_000,
+         Max_UDP_Retries   => 2,
+         Recursion_Desired => True);
+      Seed_Buf : PG_Wire.Types.Octet_Array (1 .. 2) := [others => 0];
+      Rand_OK  : Boolean;
    begin
       Drv := new Driver_State;
       Drv.DNS_TTL_S := DNS_TTL_Seconds;
       DNS_Cache_Table.Initialize (Drv.DNS_Cache);
+      DNS_Resolver.Client.Initialize (Drv.DNS_State, DNS_Cfg);
+      Drv.DNS_UDP_FD  := POSIX.Invalid_FD;
+      Drv.DNS_NS_Port := 53;
+      POSIX.Load_Nameserver_IPv4 (Drv.DNS_NS_IPv4, Drv.DNS_Has_NS);
+      POSIX.Read_Random_Bytes (Seed_Buf, Rand_OK);
+      if Rand_OK then
+         Drv.DNS_Next_ID :=
+           Shift_Left (Unsigned_16 (Seed_Buf (1)), 8)
+           or Unsigned_16 (Seed_Buf (2));
+      else
+         Drv.DNS_Next_ID := 16#1000#;
+      end if;
       for I in Drv.Slots'Range loop
          TLS_Client.Session.Init_Session (Drv.Slots (I).TLS_Sess);
-         Drv.Slots (I).State := Slot_Unused;
-         Drv.Slots (I).FD    := POSIX.Invalid_FD;
+         Drv.Slots (I).State      := Slot_Unused;
+         Drv.Slots (I).FD         := POSIX.Invalid_FD;
+         Drv.Slots (I).DNS_TCP_FD := POSIX.Invalid_FD;
+         Drv.Slots (I).DNS_Active := False;
       end loop;
       for I in Drv.Idle_Pool'Range loop
          TLS_Client.Session.Init_Session (Drv.Idle_Pool (I).TLS_Sess);
@@ -1900,6 +2331,21 @@ is
       Drv.Reply_Head   := 1;
       Drv.Reply_Count  := 0;
    end Initialize;
+
+   procedure Set_DNS_Server
+     (Drv        : Driver_Access;
+      Nameserver : DNS_Resolver.Types.IPv4_Address;
+      Port       : Positive := 53)
+   is
+   begin
+      if Drv = null then
+         return;
+      end if;
+      POSIX.Close_FD (Drv.DNS_UDP_FD);
+      Drv.DNS_NS_IPv4 := Nameserver;
+      Drv.DNS_NS_Port := Port;
+      Drv.DNS_Has_NS  := True;
+   end Set_DNS_Server;
 
    function In_Flight_Count (Drv : Driver_Access) return Natural is
       Count : Natural := 0;
@@ -2020,7 +2466,8 @@ is
          end loop;
       end if;
 
-      --  Dual-stack DNS lookup via monotonic TTL_Cache.
+      --  Dual-stack DNS lookup via monotonic TTL_Cache, then local literals /
+      --  /etc/hosts, then non-blocking RFC 1035 DNS_Resolver.
       declare
          Host_Str : constant String := Unbracket_Host (Req.Host);
       begin
@@ -2036,17 +2483,110 @@ is
          if Look_Stat /= TTL_Cache.Types.Lookup_Hit or else Addrs.Count = 0
          then
             POSIX.Resolve_Host (Host_Str, Addrs, Res_OK);
-            if not Res_OK or else Addrs.Count = 0 then
-               return;
-            end if;
-            if Key_OK then
+            if Res_OK and then Addrs.Count > 0 then
+               if Key_OK then
+                  declare
+                     Put_Stat : TTL_Cache.Types.Put_Status;
+                  begin
+                     DNS_Cache_Table.Put
+                       (Drv.DNS_Cache, DNS_Key, Addrs,
+                        Now_Sec, Integer_64 (Drv.DNS_TTL_S), Put_Stat);
+                     pragma Unreferenced (Put_Stat);
+                  end;
+               end if;
+            else
+               --  Launch non-blocking RFC 1035 UDP DNS query in event loop.
+               for I in Drv.Slots'Range loop
+                  if Drv.Slots (I).State = Slot_Unused then
+                     Free_Idx := I;
+                     exit;
+                  end if;
+               end loop;
+               if Free_Idx = 0 then
+                  return;
+               end if;
+
                declare
-                  Put_Stat : TTL_Cache.Types.Put_Status;
+                  UDP_OK   : Boolean;
+                  Q_Buf    : DNS_Resolver.Types.Octet_Array
+                    (1 .. DNS_Resolver.Types.Max_UDP_Message_Size);
+                  Q_Len    : Natural;
+                  Q_Handle : DNS_Resolver.Client.Slot_Index;
+                  Q_Stat   : DNS_Resolver.Client.Start_Status :=
+                    DNS_Resolver.Client.Start_Duplicate_ID;
+                  Send_OK  : Boolean;
+                  Now_Ms   : constant DNS_Resolver.Types.Timestamp_Ms :=
+                    POSIX.Current_Monotonic_Ms;
+                  S        : Outbound_Slot renames Drv.Slots (Free_Idx);
                begin
-                  DNS_Cache_Table.Put
-                    (Drv.DNS_Cache, DNS_Key, Addrs,
-                     Now_Sec, Integer_64 (Drv.DNS_TTL_S), Put_Stat);
-                  pragma Unreferenced (Put_Stat);
+                  Ensure_DNS_UDP_Socket (Drv, UDP_OK);
+                  if not UDP_OK then
+                     return;
+                  end if;
+
+                  for Try in 1 .. 32 loop
+                     Drv.DNS_Next_ID := Drv.DNS_Next_ID + 1;
+                     DNS_Resolver.Client.Start_Query
+                       (State      => Drv.DNS_State,
+                        ID         => Drv.DNS_Next_ID,
+                        Hostname   => Host_Str,
+                        QType      => DNS_Resolver.Types.Query_A,
+                        Now_Ms     => Now_Ms,
+                        Handle     => Q_Handle,
+                        Out_Packet => Q_Buf,
+                        Out_Len    => Q_Len,
+                        Status     => Q_Stat);
+                     exit when Q_Stat /=
+                       DNS_Resolver.Client.Start_Duplicate_ID;
+                  end loop;
+
+                  if Q_Stat /= DNS_Resolver.Client.Start_OK then
+                     return;
+                  end if;
+
+                  POSIX.Send_UDP_Non_Blocking
+                    (Drv.DNS_UDP_FD, Q_Buf, Q_Len, Send_OK);
+                  if not Send_OK then
+                     DNS_Resolver.Client.Release_Slot
+                       (Drv.DNS_State, Q_Handle);
+                     return;
+                  end if;
+
+                  S.State              := Slot_Resolving_DNS;
+                  S.HTTP_Conn          := HTTP_Conn;
+                  S.Stream_ID          := Stream_ID;
+                  S.Request_Tag        := Request_Tag;
+                  S.Head_Only          := Head_Only;
+                  S.Addrs              := POSIX.Empty_DNS_List;
+                  S.Addr_Idx           := 1;
+                  S.FD                 := POSIX.Invalid_FD;
+                  S.Use_TLS            := (Req.Scheme = Scheme_HTTPS);
+                  S.TLS_Want_Read      := False;
+                  S.TLS_Want_Write     := False;
+                  S.Req                := Req;
+                  S.Req_Body_Len       := Req_Body_Len;
+                  for I in 1 .. Req_Body_Len loop
+                     S.Req_Body (I) := Req_Body (Req_Body'First + I - 1);
+                  end loop;
+                  S.Proto_Pref         := Proto_Pref;
+                  S.CA_File            := [others => ' '];
+                  S.CA_Len             := CA_File'Length;
+                  if CA_File'Length > 0 then
+                     S.CA_File (1 .. CA_File'Length) := CA_File;
+                  end if;
+                  S.Deadline           := Clock + Milliseconds (Timeout_Ms);
+                  S.Timeout_Ms         := Timeout_Ms;
+                  S.Reused_Idle_Conn   := False;
+                  S.Use_H2_After_DNS   := Use_H2;
+                  S.DNS_Active         := True;
+                  S.DNS_Handle         := Q_Handle;
+                  S.DNS_TCP_FD         := POSIX.Invalid_FD;
+                  S.DNS_TCP_Connecting := False;
+                  S.DNS_TCP_Len        := 0;
+                  S.DNS_TCP_Sent       := 0;
+                  TLS_Client.Session.Init_Session (S.TLS_Sess);
+                  Accepted             := True;
+                  return;
                end;
             end if;
          end if;
@@ -2153,6 +2693,7 @@ is
          if Drv.Slots (I).State /= Slot_Unused
            and then Drv.Slots (I).HTTP_Conn = HTTP_Conn
          then
+            Release_Slot_DNS (Drv, Drv.Slots (I));
             Close_Slot (Drv.Slots (I));
          end if;
       end loop;
@@ -2241,11 +2782,39 @@ is
          return;
       end if;
 
+      if DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0
+        and then Drv.DNS_UDP_FD /= POSIX.Invalid_FD
+        and then Count < FDs'Last
+      then
+         Count := Count + 1;
+         FDs (Count) :=
+           (FD => Drv.DNS_UDP_FD, Events => POSIX.POLLIN, Revents => 0);
+         Map_Idx (Count) := HTTP2.Types.Octet (DNS_UDP_Map_Tag);
+         Last := Count;
+      end if;
+
       for I in Drv.Slots'Range loop
          declare
             S : Outbound_Slot renames Drv.Slots (I);
          begin
-            if S.State /= Slot_Unused and then S.FD /= POSIX.Invalid_FD then
+            if S.State = Slot_Resolving_DNS
+              and then S.DNS_TCP_FD /= POSIX.Invalid_FD
+            then
+               if S.DNS_TCP_Connecting
+                 or else S.DNS_TCP_Sent < S.DNS_TCP_Len
+               then
+                  Mask := POSIX.POLLOUT;
+               else
+                  Mask := POSIX.POLLIN;
+               end if;
+               if Count < FDs'Last then
+                  Count := Count + 1;
+                  FDs (Count) :=
+                    (FD => S.DNS_TCP_FD, Events => Mask, Revents => 0);
+                  Map_Idx (Count) := HTTP2.Types.Octet (DNS_TCP_Map_Base + I);
+                  Last := Count;
+               end if;
+            elsif S.State /= Slot_Unused and then S.FD /= POSIX.Invalid_FD then
                case S.State is
                   when Slot_Connecting =>
                      Mask := POSIX.POLLOUT;
@@ -2263,7 +2832,7 @@ is
                      else
                         Mask := POSIX.POLLIN;
                      end if;
-                  when Slot_Unused =>
+                  when Slot_Unused | Slot_Resolving_DNS =>
                      Mask := 0;
                end case;
 
@@ -2337,7 +2906,13 @@ is
          Rev := FDs (P).Revents;
          if Rev /= 0 then
             Raw_Idx := Natural (Map (P));
-            if Raw_Idx > H2_Map_Base
+            if Raw_Idx = DNS_UDP_Map_Tag then
+               Step_DNS_UDP (Drv);
+            elsif Raw_Idx > DNS_TCP_Map_Base
+              and then Raw_Idx - DNS_TCP_Map_Base <= Max_Slots
+            then
+               Step_DNS_TCP (Drv, Raw_Idx - DNS_TCP_Map_Base, Rev);
+            elsif Raw_Idx > H2_Map_Base
               and then Raw_Idx - H2_Map_Base <= Max_H2_Pool
             then
                H2_Step_Conn (Drv, Raw_Idx - H2_Map_Base, Rev);
@@ -2393,7 +2968,7 @@ is
                                  Drive_Exchange_Read (Drv, Slot_Idx);
                               end if;
 
-                           when Slot_Unused =>
+                           when Slot_Unused | Slot_Resolving_DNS =>
                               null;
                         end case;
                      end if;
@@ -2414,12 +2989,58 @@ is
       if Drv = null then
          return;
       end if;
+
+      --  Drive non-blocking DNS_Resolver retries and deadlines.
+      if DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0 then
+         declare
+            Now_Ms  : constant DNS_Resolver.Types.Timestamp_Ms :=
+              POSIX.Current_Monotonic_Ms;
+            T_H     : DNS_Resolver.Client.Slot_Index;
+            Act     : DNS_Resolver.Client.Resolver_Action;
+            Retry_B : DNS_Resolver.Types.Octet_Array
+              (1 .. DNS_Resolver.Types.Max_UDP_Message_Size);
+            Retry_L : Natural;
+         begin
+            for Step_N in 1 .. DNS_Resolver.Types.Max_Inflight_Queries loop
+               DNS_Resolver.Client.On_Tick
+                 (Drv.DNS_State, Now_Ms, T_H, Act, Retry_B, Retry_L);
+               exit when Act = DNS_Resolver.Client.Action_None;
+
+               if Act = DNS_Resolver.Client.Action_Send_UDP then
+                  if Drv.DNS_UDP_FD /= POSIX.Invalid_FD then
+                     declare
+                        S_OK : Boolean;
+                     begin
+                        POSIX.Send_UDP_Non_Blocking
+                          (Drv.DNS_UDP_FD, Retry_B, Retry_L, S_OK);
+                        pragma Unreferenced (S_OK);
+                     end;
+                  end if;
+               elsif Act = DNS_Resolver.Client.Action_Query_Failed then
+                  for I in Drv.Slots'Range loop
+                     if Drv.Slots (I).State = Slot_Resolving_DNS
+                       and then Drv.Slots (I).DNS_Active
+                       and then Drv.Slots (I).DNS_Handle = T_H
+                     then
+                        Release_Slot_DNS (Drv, Drv.Slots (I));
+                        Complete_Slot_Error
+                          (Drv, I, True, Status_Protocol_Error);
+                        exit;
+                     end if;
+                  end loop;
+               end if;
+            end loop;
+         end;
+      end if;
+
       for I in Drv.Slots'Range loop
          if Drv.Slots (I).State /= Slot_Unused
            and then Now >= Drv.Slots (I).Deadline
          then
             if Drv.Slots (I).State = Slot_Connecting then
                Invalidate_DNS (Drv, Drv.Slots (I).Req.Host);
+            elsif Drv.Slots (I).State = Slot_Resolving_DNS then
+               Release_Slot_DNS (Drv, Drv.Slots (I));
             end if;
             Complete_Slot_Error (Drv, I, True, Status_Protocol_Error);
          end if;
@@ -2485,9 +3106,11 @@ is
       end if;
       for I in Drv.Slots'Range loop
          if Drv.Slots (I).State /= Slot_Unused then
+            Release_Slot_DNS (Drv, Drv.Slots (I));
             Close_Slot (Drv.Slots (I));
          end if;
       end loop;
+      POSIX.Close_FD (Drv.DNS_UDP_FD);
       for I in Drv.Idle_Pool'Range loop
          if Drv.Idle_Pool (I).Occupied then
             Close_Idle_Entry (Drv.Idle_Pool (I));
