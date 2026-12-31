@@ -19,6 +19,20 @@ def handle(conn):
             conn.sendall(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfast-ok"
             )
+        elif b"GET /trace" in data:
+            tp = b"missing"
+            for line in data.split(b"\r\n"):
+                low = line.lower()
+                if low.startswith(b"traceparent:"):
+                    tp = line.split(b":", 1)[1].strip()
+                    break
+            resp = (
+                b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(tp)).encode()
+                + b"\r\n\r\n"
+                + tp
+            )
+            conn.sendall(resp)
         else:
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
     finally:

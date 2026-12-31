@@ -87,13 +87,55 @@ is
          Next.Resp_Headers, Resp_Body, Next.Resp_Body_Len);
    end Emit_Error_Response;
 
+   procedure Emit_Stream_Response
+     (Status     : HTTP2_Router.Types.HTTP_Status_Code;
+      Headers    : HTTP2.HPACK.Field_List;
+      Stream_Tag : Interfaces.Unsigned_32 := 0;
+      Next       : out Next_Action)
+   is
+   begin
+      Next               := Default_Next_Action;
+      Next.Kind          := Action_Stream_Response;
+      Next.HTTP_Status   := Status;
+      Next.Resp_Headers  := Headers;
+      Next.Resp_Body_Len := 0;
+      Next.Stream_Tag    := Stream_Tag;
+   end Emit_Stream_Response;
+
+   function Compute_Stream_Chunk_Size
+     (Buffered_Remaining : Natural;
+      Peer_Max_Frame     : Positive;
+      Conn_Send_Window   : Natural;
+      Stream_Send_Window : HTTP2.Types.Window_Size;
+      Outbound_Space     : Natural) return Natural
+   is
+      Strm_Avail : Natural;
+      Out_Avail  : Natural;
+      Win_Limit  : Natural;
+   begin
+      if Buffered_Remaining = 0
+        or else Conn_Send_Window = 0
+        or else Stream_Send_Window <= 0
+        or else Outbound_Space <= HTTP2.Types.Frame_Header_Size
+      then
+         return 0;
+      end if;
+
+      Strm_Avail := Natural (Stream_Send_Window);
+      Out_Avail  := Outbound_Space - HTTP2.Types.Frame_Header_Size;
+      Win_Limit  := Natural'Min (Conn_Send_Window, Strm_Avail);
+      return Natural'Min
+        (Buffered_Remaining,
+         Natural'Min (Peer_Max_Frame, Natural'Min (Win_Limit, Out_Avail)));
+   end Compute_Stream_Chunk_Size;
+
    procedure Advance_Step
      (Steps   : in out Step_Count_Type;
       Kind    : Action_Kind;
       Allowed : out Boolean)
    is
    begin
-      if Kind = Action_Respond then
+      if Kind in Action_Respond | Action_Stream_Response then
          Allowed := True;
       elsif Steps < Max_Steps_Per_Request then
          Steps   := Steps + 1;

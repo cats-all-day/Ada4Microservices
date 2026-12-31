@@ -28,6 +28,10 @@ is
       Has_Trace      : Boolean               := False;
       Trace          : String (1 .. 256)     := [others => ' '];
       Trace_Len      : Natural               := 0;
+      Has_Trace_ID   : Boolean               := False;
+      Trace_ID       : String (1 .. 32)      := [others => '0'];
+      Has_Span_ID    : Boolean               := False;
+      Span_ID        : String (1 .. 16)      := [others => '0'];
       Rate_Limited   : Boolean               := False;
       Retry_After    : Natural               := 0;
    end record;

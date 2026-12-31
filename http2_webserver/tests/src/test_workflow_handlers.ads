@@ -15,17 +15,21 @@ package Test_Workflow_Handlers
   with SPARK_Mode => Off
 is
    type Workflow_Context is record
-      Route_Kind : Natural := 0;
-      Saw_DB     : Boolean := False;
-      Saw_HTTP   : Boolean := False;
-      Step_Trace : Natural := 0;
+      Route_Kind       : Natural := 0;
+      Saw_DB           : Boolean := False;
+      Saw_HTTP         : Boolean := False;
+      Step_Trace       : Natural := 0;
+      Stream_Total     : Natural := 0;
+      Stream_Produced  : Natural := 0;
    end record;
 
    Empty_Workflow_Context : constant Workflow_Context :=
-     (Route_Kind => 0,
-      Saw_DB     => False,
-      Saw_HTTP   => False,
-      Step_Trace => 0);
+     (Route_Kind      => 0,
+      Saw_DB          => False,
+      Saw_HTTP        => False,
+      Step_Trace      => 0,
+      Stream_Total    => 0,
+      Stream_Produced => 0);
 
    package WF_Server is new HTTP2_Webserver.Server
      (Stream_Context => Workflow_Context,
@@ -34,6 +38,11 @@ is
    Handler_DB_Then_HTTP   : constant HTTP2_Router.Dispatch.Handler_ID := 10;
    Handler_HTTP_Then_DB   : constant HTTP2_Router.Dispatch.Handler_ID := 11;
    Handler_Infinite_Loop  : constant HTTP2_Router.Dispatch.Handler_ID := 12;
+   Handler_Stream_Large   : constant HTTP2_Router.Dispatch.Handler_ID := 13;
+   Handler_Trace_Echo     : constant HTTP2_Router.Dispatch.Handler_ID := 14;
+
+   Stream_Tag_Large       : constant Interfaces.Unsigned_32 := 9001;
+   Stream_Large_Bytes     : constant Natural := 131_072;
 
    HTTP_Upstream_Port : Positive := 18_182;
 
@@ -69,5 +78,12 @@ is
       Resp_Body     : out HTTP2.Types.Octet_Array;
       PG_Query      : in out PG_Wire.Types.Octet_Array;
       Out_Body      : in out HTTP2.Types.Octet_Array);
+
+   procedure On_Stream_Chunk
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Workflow_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean);
 
 end Test_Workflow_Handlers;

@@ -367,7 +367,19 @@ is
       if Entry_Item.Has_Trace and then T_Len > 0 then
          Append_Raw (Buf, Len, ",""trace"":");
          Append_JSON_Escaped
-           (Buf, Len, Entry_Item.Trace (1 .. T_Len), Reserve => 64);
+           (Buf, Len, Entry_Item.Trace (1 .. T_Len), Reserve => 128);
+      end if;
+
+      if Entry_Item.Has_Trace_ID then
+         Append_Raw (Buf, Len, ",""trace_id"":""");
+         Append_Raw (Buf, Len, Entry_Item.Trace_ID);
+         Append_Char (Buf, Len, '"');
+      end if;
+
+      if Entry_Item.Has_Span_ID then
+         Append_Raw (Buf, Len, ",""span_id"":""");
+         Append_Raw (Buf, Len, Entry_Item.Span_ID);
+         Append_Char (Buf, Len, '"');
       end if;
 
       if Entry_Item.Rate_Limited then

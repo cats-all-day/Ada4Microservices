@@ -13,6 +13,7 @@ with Rate_Limiter.Types;
 with Rate_Limiter.Memory_Table;
 with Rate_Limiter.Limiter;
 with HTTP2_Webserver.Config;
+with HTTP2_Webserver.Traceparent;
 
 package HTTP2_Webserver.App
   with SPARK_Mode => On
@@ -35,19 +36,24 @@ is
       XFF_Client     : Bounded_Header_Text := Empty_Header_Text;
       Has_Request_ID : Boolean             := False;
       Request_ID     : Bounded_Header_Text := Empty_Header_Text;
-      Has_Trace      : Boolean             := False;
-      Trace_Context  : Bounded_Header_Text := Empty_Header_Text;
+      Has_Trace       : Boolean                    := False;
+      Trace_Context   : Bounded_Header_Text        := Empty_Header_Text;
+      Has_Traceparent : Boolean                    := False;
+      Traceparent_Ctx : Traceparent.Trace_Context  :=
+        Traceparent.Empty_Trace_Context;
    end record;
 
    Empty_Request_Metadata : constant Request_Metadata :=
-     (Raw_Method     => (Data => [others => 0], Length => 0),
-      Raw_Path       => (Data => [others => 0], Length => 0),
-      Has_XFF        => False,
-      XFF_Client     => (Data => [others => 0], Length => 0),
-      Has_Request_ID => False,
-      Request_ID     => (Data => [others => 0], Length => 0),
-      Has_Trace      => False,
-      Trace_Context  => (Data => [others => 0], Length => 0));
+     (Raw_Method      => (Data => [others => 0], Length => 0),
+      Raw_Path        => (Data => [others => 0], Length => 0),
+      Has_XFF         => False,
+      XFF_Client      => (Data => [others => 0], Length => 0),
+      Has_Request_ID  => False,
+      Request_ID      => (Data => [others => 0], Length => 0),
+      Has_Trace       => False,
+      Trace_Context   => (Data => [others => 0], Length => 0),
+      Has_Traceparent => False,
+      Traceparent_Ctx => Traceparent.Empty_Trace_Context);
 
    procedure Extract_Request_Metadata
      (Fields : HTTP2.HPACK.Field_List;

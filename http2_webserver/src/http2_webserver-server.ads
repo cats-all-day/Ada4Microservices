@@ -13,6 +13,7 @@ with HTTP2_Router.Dispatch;
 with PG_Wire.Types;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.Bookends;
+with HTTP2_Webserver.Traceparent;
 with HTTP2_Webserver.Workflow;
 
 generic
@@ -113,16 +114,42 @@ is
       PG_Query      : in out PG_Wire.Types.Octet_Array;
       Out_Body      : in out HTTP2.Types.Octet_Array);
 
+   --  Pull-based zero-heap chunk producer invoked repeatedly while a stream
+   --  is in Action_Stream_Response mode, writing directly into the stream
+   --  slot's uniform response buffer. Set Done => True on the final chunk.
+   type Stream_Chunk_Hook is not null access procedure
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Stream_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean);
+
+   procedure Default_On_Stream_Chunk
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Stream_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean);
+
    type App_Handlers is record
-      On_Request    : Request_Dispatch_Hook := Default_On_Request'Access;
-      On_DB_Reply   : DB_Reply_Hook         := Default_On_DB_Reply'Access;
-      On_HTTP_Reply : HTTP_Reply_Hook       := Default_On_HTTP_Reply'Access;
+      On_Request      : Request_Dispatch_Hook := Default_On_Request'Access;
+      On_DB_Reply     : DB_Reply_Hook         := Default_On_DB_Reply'Access;
+      On_HTTP_Reply   : HTTP_Reply_Hook       := Default_On_HTTP_Reply'Access;
+      On_Stream_Chunk : Stream_Chunk_Hook     :=
+        Default_On_Stream_Chunk'Access;
    end record;
 
    Default_Handlers : constant App_Handlers :=
-     (On_Request    => Default_On_Request'Access,
-      On_DB_Reply   => Default_On_DB_Reply'Access,
-      On_HTTP_Reply => Default_On_HTTP_Reply'Access);
+     (On_Request      => Default_On_Request'Access,
+      On_DB_Reply     => Default_On_DB_Reply'Access,
+      On_HTTP_Reply   => Default_On_HTTP_Reply'Access,
+      On_Stream_Chunk => Default_On_Stream_Chunk'Access);
+
+   --  Returns the active W3C traceparent context for the stream currently
+   --  being dispatched inside On_Request (either parsed from the inbound
+   --  header or freshly minted as a root trace).
+   function Current_Request_Trace
+     return HTTP2_Webserver.Traceparent.Trace_Context;
 
    --  Returns the decoded HTTP/2 request header fields for the stream
    --  currently being dispatched inside On_Request (or Empty_Field_List

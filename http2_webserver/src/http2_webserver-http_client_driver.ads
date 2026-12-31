@@ -17,6 +17,7 @@ with TTL_Cache.Table;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.DNS_Local;
 with HTTP2_Webserver.Workflow;
+with HTTP2_Webserver.Traceparent;
 with HTTP2_Webserver.POSIX;
 
 package HTTP2_Webserver.HTTP_Client_Driver
@@ -96,6 +97,8 @@ is
       Timeout_Ms   : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
       CA_File      : String := "";
+      Parent_Trace : HTTP2_Webserver.Traceparent.Trace_Context :=
+        HTTP2_Webserver.Traceparent.Empty_Trace_Context;
       Accepted     : out Boolean);
 
    procedure Cancel_For_HTTP_Connection

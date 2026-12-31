@@ -15,9 +15,11 @@ is
    Cfg      : HTTP2_Webserver.Config.Runtime_Config;
    Routes   : HTTP2_Router.Dispatch.Route_Table;
    Handlers : constant Vault_Callbacks.Vault_Server.App_Handlers :=
-     (On_Request    => Vault_Callbacks.On_Request'Access,
-      On_DB_Reply   => Vault_Callbacks.On_DB_Reply'Access,
-      On_HTTP_Reply => Vault_Callbacks.On_HTTP_Reply'Access);
+     (On_Request      => Vault_Callbacks.On_Request'Access,
+      On_DB_Reply     => Vault_Callbacks.On_DB_Reply'Access,
+      On_HTTP_Reply   => Vault_Callbacks.On_HTTP_Reply'Access,
+      On_Stream_Chunk =>
+        Vault_Callbacks.Vault_Server.Default_On_Stream_Chunk'Access);
    Bookends : constant Vault_Callbacks.Vault_Server.Outer_Bookends :=
      (On_Request_Enter => Vault_Callbacks.On_Request_Enter'Access,
       On_Response_Emit => Vault_Callbacks.On_Response_Emit'Access);

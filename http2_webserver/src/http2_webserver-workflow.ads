@@ -15,6 +15,7 @@ package HTTP2_Webserver.Workflow
   with SPARK_Mode => On
 is
    use type Interfaces.Unsigned_32;
+   use type HTTP2.Types.Window_Size;
    use type HTTP2.HPACK.Field_List;
 
    Max_Steps_Per_Request : constant Positive := 16;
@@ -25,6 +26,7 @@ is
 
    type Action_Kind is
      (Action_Respond,
+      Action_Stream_Response,
       Action_Query_DB,
       Action_Call_HTTP,
       Action_Tx_Begin,
@@ -74,6 +76,8 @@ is
       Resp_Body_Len : Natural                             := 0;
       HTTP_Status   : HTTP2_Router.Types.HTTP_Status_Code :=
         HTTP2_Router.Types.Status_200_OK;
+      --  Action_Stream_Response fields:
+      Stream_Tag    : Interfaces.Unsigned_32              := 0;
       --  Action_Query_DB fields:
       PG_Query_Len  : PG_Wire.Types.Byte_Count            := 0;
       Query_Tag     : Interfaces.Unsigned_32              := 0;
@@ -154,14 +158,52 @@ is
                   and then Next.Resp_Headers.Arena_Len <= 128
                   and then (if Head_Only then Next.Resp_Body_Len = 0);
 
+   procedure Emit_Stream_Response
+     (Status     : HTTP2_Router.Types.HTTP_Status_Code;
+      Headers    : HTTP2.HPACK.Field_List;
+      Stream_Tag : Interfaces.Unsigned_32 := 0;
+      Next       : out Next_Action)
+     with Post =>
+       Next.Kind = Action_Stream_Response
+       and then Next.HTTP_Status = Status
+       and then Next.Resp_Headers = Headers
+       and then Next.Stream_Tag = Stream_Tag
+       and then Next.Resp_Body_Len = 0;
+
+   --  Pure SPARK Gold flow-control chunk sizer for streaming DATA frames.
+   --  Respects remaining buffered bytes, peer SETTINGS_MAX_FRAME_SIZE,
+   --  connection and stream send windows, and HTTP2.Connection outbound
+   --  buffer headroom (reserving 9 bytes for the DATA frame header).
+   function Compute_Stream_Chunk_Size
+     (Buffered_Remaining : Natural;
+      Peer_Max_Frame     : Positive;
+      Conn_Send_Window   : Natural;
+      Stream_Send_Window : HTTP2.Types.Window_Size;
+      Outbound_Space     : Natural) return Natural
+     with Post =>
+       Compute_Stream_Chunk_Size'Result <= Buffered_Remaining
+       and then Compute_Stream_Chunk_Size'Result <= Peer_Max_Frame
+       and then Compute_Stream_Chunk_Size'Result <= Conn_Send_Window
+       and then (if Stream_Send_Window <= 0 then
+                   Compute_Stream_Chunk_Size'Result = 0
+                 else
+                   Compute_Stream_Chunk_Size'Result <=
+                     Natural (Stream_Send_Window))
+       and then (if Outbound_Space <= HTTP2.Types.Frame_Header_Size then
+                   Compute_Stream_Chunk_Size'Result = 0
+                 else
+                   Compute_Stream_Chunk_Size'Result <=
+                     Outbound_Space - HTTP2.Types.Frame_Header_Size);
+
    --  Enforces the hard static Max_Steps_Per_Request bound on non-terminal
-   --  continuations. Action_Respond is always permitted.
+   --  continuations. Action_Respond and Action_Stream_Response are always
+   --  permitted.
    procedure Advance_Step
      (Steps   : in out Step_Count_Type;
       Kind    : Action_Kind;
       Allowed : out Boolean)
      with Post =>
-       (if Kind = Action_Respond then
+       (if Kind in Action_Respond | Action_Stream_Response then
           Allowed and then Steps = Steps'Old
         elsif Steps'Old < Max_Steps_Per_Request then
           Allowed and then Steps = Steps'Old + 1

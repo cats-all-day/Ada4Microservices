@@ -21,8 +21,9 @@ is
       PG_Query : in out PG_Wire.Types.Octet_Array);
 
    procedure Prepare_Fast_HTTP
-     (Tag  : Interfaces.Unsigned_32;
-      Next : out Next_Action);
+     (Tag    : Interfaces.Unsigned_32;
+      Target : String;
+      Next   : out Next_Action);
 
    procedure Build_Plain_Response
      (Status_Code : HTTP2_Router.Types.HTTP_Status_Code;
@@ -69,8 +70,9 @@ is
    end Prepare_Simple_Query;
 
    procedure Prepare_Fast_HTTP
-     (Tag  : Interfaces.Unsigned_32;
-      Next : out Next_Action)
+     (Tag    : Interfaces.Unsigned_32;
+      Target : String;
+      Next   : out Next_Action)
    is
       St1 : HTTP_Client.Types.Client_Status;
       St2 : HTTP_Client.Types.Client_Status;
@@ -80,7 +82,7 @@ is
       Next.Request_Tag := Tag;
       Next.Out_Req     := HTTP_Client.Types.Empty_Request;
       HTTP_Client.Types.Make_Host ("127.0.0.1", Next.Out_Req.Host, St1);
-      HTTP_Client.Types.Make_Target ("/fast", Next.Out_Req.Target, St2);
+      HTTP_Client.Types.Make_Target (Target, Next.Out_Req.Target, St2);
       pragma Unreferenced (St1, St2);
       Next.Out_Req.Port := HTTP_Upstream_Port;
       Next.Out_Body_Len := 0;
@@ -116,11 +118,31 @@ is
       elsif Match.Handler = Handler_HTTP_Then_DB then
          Ctx.Route_Kind := 2;
          Ctx.Step_Trace := 1;
-         Prepare_Fast_HTTP (2001, Next);
+         Prepare_Fast_HTTP (2001, "/fast", Next);
       elsif Match.Handler = Handler_Infinite_Loop then
          Ctx.Route_Kind := 3;
          Ctx.Step_Trace := 1;
-         Prepare_Fast_HTTP (3001, Next);
+         Prepare_Fast_HTTP (3001, "/fast", Next);
+      elsif Match.Handler = Handler_Stream_Large then
+         declare
+            Hdrs : HTTP2.HPACK.Field_List := HTTP2.HPACK.Empty_Field_List;
+         begin
+            Ctx.Route_Kind      := 4;
+            Ctx.Stream_Total    := Stream_Large_Bytes;
+            Ctx.Stream_Produced := 0;
+            HTTP2.HPACK.Append_Field_String (Hdrs, ":status", "200");
+            HTTP2.HPACK.Append_Field_String
+              (Hdrs, "content-type", "application/octet-stream");
+            Emit_Stream_Response
+              (Status     => HTTP2_Router.Types.Status_200_OK,
+               Headers    => Hdrs,
+               Stream_Tag => Stream_Tag_Large,
+               Next       => Next);
+         end;
+      elsif Match.Handler = Handler_Trace_Echo then
+         Ctx.Route_Kind := 5;
+         Ctx.Step_Trace := 1;
+         Prepare_Fast_HTTP (5001, "/trace", Next);
       else
          Build_Plain_Response
            (HTTP2_Router.Types.Status_404_Not_Found,
@@ -153,7 +175,7 @@ is
 
       if Ctx.Route_Kind = 1 then
          --  DB -> HTTP -> Respond
-         Prepare_Fast_HTTP (1002, Next);
+         Prepare_Fast_HTTP (1002, "/fast", Next);
       elsif Ctx.Route_Kind = 2 and then Ctx.Saw_HTTP then
          --  HTTP -> DB -> Respond
          Build_Plain_Response
@@ -177,13 +199,13 @@ is
       PG_Query      : in out PG_Wire.Types.Octet_Array;
       Out_Body      : in out HTTP2.Types.Octet_Array)
    is
-      pragma Unreferenced (Request_Tag, Upstream_Body, Head_Only, Out_Body);
+      pragma Unreferenced (Request_Tag, Head_Only, Out_Body);
    begin
       Resp_Body := [others => 0];
       if Ctx.Route_Kind = 3 then
          --  Intentionally loop forever to verify Max_Steps_Per_Request -> 500
          Ctx.Step_Trace := Ctx.Step_Trace + 1;
-         Prepare_Fast_HTTP (3001, Next);
+         Prepare_Fast_HTTP (3001, "/fast", Next);
          return;
       end if;
 
@@ -192,6 +214,21 @@ is
            (HTTP2_Router.Types.HTTP_Status_Code (502),
             "http_failed", Next, Resp_Body);
          return;
+      end if;
+
+      if Ctx.Route_Kind = 5 then
+         declare
+            Echo_Str : String (1 .. Upstream_Body'Length);
+         begin
+            for I in 0 .. Upstream_Body'Length - 1 loop
+               Echo_Str (1 + I) :=
+                 Character'Val (Upstream_Body (Upstream_Body'First + I));
+            end loop;
+            Build_Plain_Response
+              (HTTP2_Router.Types.Status_200_OK,
+               Echo_Str, Next, Resp_Body);
+            return;
+         end;
       end if;
 
       Ctx.Saw_HTTP   := True;
@@ -211,5 +248,36 @@ is
             "bad_http_state", Next, Resp_Body);
       end if;
    end On_HTTP_Reply;
+
+   procedure On_Stream_Chunk
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Workflow_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean)
+   is
+      use type Interfaces.Unsigned_32;
+      Rem_Bytes : Natural;
+      Take      : Natural;
+   begin
+      Chunk_Buf := [others => 0];
+      if Stream_Tag /= Stream_Tag_Large
+        or else Ctx.Stream_Produced >= Ctx.Stream_Total
+      then
+         Chunk_Len := 0;
+         Done      := True;
+         return;
+      end if;
+
+      Rem_Bytes := Ctx.Stream_Total - Ctx.Stream_Produced;
+      Take      := Natural'Min (Rem_Bytes, Chunk_Buf'Length);
+      for I in 0 .. Take - 1 loop
+         Chunk_Buf (Chunk_Buf'First + I) :=
+           HTTP2.Types.Octet ((Ctx.Stream_Produced + I) mod 251);
+      end loop;
+      Ctx.Stream_Produced := Ctx.Stream_Produced + Take;
+      Chunk_Len           := Take;
+      Done                := (Ctx.Stream_Produced >= Ctx.Stream_Total);
+   end On_Stream_Chunk;
 
 end Test_Workflow_Handlers;

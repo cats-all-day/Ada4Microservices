@@ -2796,8 +2796,11 @@ is
       Timeout_Ms   : Positive :=
         HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
       CA_File      : String := "";
+      Parent_Trace : HTTP2_Webserver.Traceparent.Trace_Context :=
+        HTTP2_Webserver.Traceparent.Empty_Trace_Context;
       Accepted     : out Boolean)
    is
+      Out_Req   : Request_Spec := Req;
       Free_Idx  : Natural := 0;
       DNS_Key   : TTL_Cache.Types.Cache_Key;
       Key_OK    : Boolean;
@@ -2810,14 +2813,39 @@ is
    begin
       Accepted := False;
       if Drv = null
-        or else not Is_Valid_Request (Req)
+        or else not Is_Valid_Request (Out_Req)
         or else Req_Body_Len > Req_Body'Length
         or else Req_Body_Len >
           HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes
-        or else Req.Body_Len /= Req_Body_Len
+        or else Out_Req.Body_Len /= Req_Body_Len
         or else CA_File'Length > Max_CA_Len
       then
          return;
+      end if;
+
+      --  Propagate W3C traceparent with a freshly generated span-id from
+      --  /dev/urandom while preserving trace-id and trace-flags.
+      if Traceparent.Is_Valid_Context (Parent_Trace)
+        and then not Has_Header (Out_Req.Headers, "traceparent")
+      then
+         declare
+            Rand_Raw    : PG_Wire.Types.Octet_Array
+              (1 .. Traceparent.Span_ID_Bytes_Len) := [others => 0];
+            Span_Bytes  : Traceparent.Span_ID_Bytes := [others => 0];
+            Rand_OK     : Boolean;
+            Child_Trace : Traceparent.Trace_Context;
+            Inj_OK      : Boolean;
+         begin
+            POSIX.Read_Random_Bytes (Rand_Raw, Rand_OK);
+            if Rand_OK then
+               for I in 1 .. Traceparent.Span_ID_Bytes_Len loop
+                  Span_Bytes (I) := HTTP2.Types.Octet (Rand_Raw (I));
+               end loop;
+               Traceparent.Make_Child (Parent_Trace, Span_Bytes, Child_Trace);
+               Traceparent.Inject_Header (Out_Req, Child_Trace, Inj_OK);
+               pragma Unreferenced (Inj_OK);
+            end if;
+         end;
       end if;
 
       --  Also route HTTPS Prefer_Auto_ALPN onto an already-open H2 TLS conn.
@@ -2921,7 +2949,7 @@ is
                   S.Use_TLS          := (Req.Scheme = Scheme_HTTPS);
                   S.TLS_Want_Read    := False;
                   S.TLS_Want_Write   := False;
-                  S.Req              := Req;
+                  S.Req              := Out_Req;
                   S.Req_Body_Idx     := Body_Idx;
                   S.Req_Body_Len     := Req_Body_Len;
                   S.Resp_Body_Idx    := 0;
@@ -2964,7 +2992,7 @@ is
                Request_Tag  => Request_Tag,
                Head_Only    => Head_Only,
                Addrs        => Addrs,
-               Req          => Req,
+               Req          => Out_Req,
                Req_Body     => Req_Body,
                Req_Body_Len => Req_Body_Len,
                Req_Body_Idx => No_Idx,
@@ -3010,7 +3038,7 @@ is
          S.Use_TLS        := (Req.Scheme = Scheme_HTTPS);
          S.TLS_Want_Read  := False;
          S.TLS_Want_Write := False;
-         S.Req            := Req;
+         S.Req            := Out_Req;
          S.Req_Body_Idx   := Body_Idx;
          S.Req_Body_Len   := Req_Body_Len;
          S.Resp_Body_Idx  := 0;
