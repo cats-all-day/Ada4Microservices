@@ -3,6 +3,7 @@
 
 with Interfaces;
 with Interfaces.C;
+with DNS_Resolver.Types;
 with HTTP2.Types;
 with PG_Wire.Types;
 
@@ -74,10 +75,51 @@ is
    Empty_DNS_List : constant DNS_Address_List :=
      (Items => [others => Empty_Endpoint], Count => 0);
 
+   --  Synchronous local-only resolution (IPv4/IPv6 literals and /etc/hosts).
+   --  Never calls getaddrinfo(3) and never performs network I/O.
    procedure Resolve_Host
      (Host  : String;
       Addrs : out DNS_Address_List;
       OK    : out Boolean);
+
+   procedure Load_Nameserver_IPv4
+     (Addr  : out DNS_Resolver.Types.IPv4_Address;
+      Found : out Boolean);
+
+   procedure Open_UDP_Non_Blocking
+     (Nameserver : DNS_Resolver.Types.IPv4_Address;
+      Port       : Positive;
+      FD         : out FD_Type;
+      OK         : out Boolean);
+
+   procedure Send_UDP_Non_Blocking
+     (FD   : FD_Type;
+      Buf  : DNS_Resolver.Types.Octet_Array;
+      Len  : Natural;
+      OK   : out Boolean);
+
+   procedure Recv_UDP_Non_Blocking
+     (FD          : FD_Type;
+      Buf         : out DNS_Resolver.Types.Octet_Array;
+      Bytes_Read  : out Natural;
+      Would_Block : out Boolean;
+      OK          : out Boolean);
+
+   procedure Read_DNS_Non_Blocking
+     (FD          : FD_Type;
+      Buf         : out DNS_Resolver.Types.Octet_Array;
+      Bytes_Read  : out Natural;
+      EOF         : out Boolean;
+      Would_Block : out Boolean;
+      OK          : out Boolean);
+
+   procedure Write_DNS_Non_Blocking
+     (FD            : FD_Type;
+      Buf           : DNS_Resolver.Types.Octet_Array;
+      Len           : Natural;
+      Bytes_Written : out Natural;
+      Would_Block   : out Boolean;
+      OK            : out Boolean);
 
    procedure Connect_Endpoint_Non_Blocking
      (Ep          : Resolved_Endpoint;
@@ -164,6 +206,8 @@ is
    function Current_Unix_Seconds return Interfaces.Integer_64;
 
    function Current_Monotonic_Seconds return Interfaces.Integer_64;
+
+   function Current_Monotonic_Ms return DNS_Resolver.Types.Timestamp_Ms;
 
    procedure Write_Stdout
      (Buf : String;

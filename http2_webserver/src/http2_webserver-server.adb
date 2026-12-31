@@ -1804,7 +1804,8 @@ is
       Sig_OK       : Boolean;
       Listen_OK    : Boolean;
       Max_Poll_FDs : constant :=
-        2 + Max_HTTP_Connections + Max_PG_Servers + Max_Outbound_HTTP_Requests;
+        2 + Max_HTTP_Connections + Max_PG_Servers
+        + Max_Outbound_HTTP_Requests + 16;
       FDs          : POSIX.Poll_FD_Array (1 .. Max_Poll_FDs);
       HTTP_Map     : HTTP2.Types.Octet_Array (1 .. Max_Poll_FDs);
       PG_Map       : HTTP2.Types.Octet_Array (1 .. Max_Poll_FDs);
