@@ -6,6 +6,7 @@ with Ada.Text_IO;
 with Interfaces;
 with Interfaces.C;
 with Interfaces.C.Strings;
+with DNS_Resolver.Types;
 with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.HPACK;
@@ -13,8 +14,10 @@ with HTTP2.Fields;
 with HTTP2.Connection;
 with HTTP_Client.Types;
 with HTTP_Client.Session;
+with HTTP2_Webserver.DNS_Local;
 with HTTP2_Webserver.Workflow;
 with HTTP2_Webserver.POSIX;
+with HTTP2_Webserver.PG_Driver;
 with HTTP2_Webserver.HTTP_Client_Driver;
 with Test_Workflow_Handlers;
 with HTTP2_Router.Types;        use HTTP2_Router.Types;
@@ -1370,6 +1373,374 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Workflow_Builders_And_Auth_Gate");
    end Test_Workflow_Builders_And_Auth_Gate;
 
+   procedure Test_DNS_Local_Unit;
+   procedure Test_Hardened_Outbound_DNS;
+   procedure Test_PG_Driver_Non_Blocking_DNS;
+
+   procedure Test_DNS_Local_Unit is
+      use DNS_Resolver.Types;
+      use HTTP2_Webserver.DNS_Local;
+
+      NS      : Nameserver_Entry;
+      NS_List : Nameserver_List := Empty_Nameserver_List;
+      Found   : Boolean;
+      Domains : Search_Domain_List := Empty_Search_Domain_List;
+      Matched : Boolean;
+      Cands   : Candidate_Name_List;
+      V6_Resp : Decoded_Response := Empty_Response;
+      V4_Resp : Decoded_Response := Empty_Response;
+      Merged  : Merged_Endpoint_List;
+   begin
+      --  Multi-nameserver parsing (IPv4 + IPv6 + dedup)
+      Parse_Resolv_Conf_Nameserver ("  nameserver 1.1.1.1 # cf", NS, Found);
+      Check (Found and then not NS.Is_IPv6
+             and then NS.IPv4 = [1, 1, 1, 1],
+             "parse IPv4 nameserver");
+      Append_Nameserver (NS_List, NS);
+      Append_Nameserver (NS_List, NS);
+      Check (NS_List.Count = 1, "duplicate nameserver deduplicated");
+
+      Parse_Resolv_Conf_Nameserver ("nameserver 2001:4860:4860::8888",
+                                    NS, Found);
+      Check (Found and then NS.Is_IPv6
+             and then NS.IPv6 (1) = 16#20# and then NS.IPv6 (16) = 16#88#,
+             "parse IPv6 nameserver");
+      Append_Nameserver (NS_List, NS);
+      Check (NS_List.Count = 2, "IPv4 + IPv6 nameservers stored");
+
+      --  search / domain directive parsing
+      Parse_Resolv_Conf_Search_Line
+        ("search svc.local corp.internal # comment", Domains, Matched);
+      Check (Matched and then Domains.Count = 2,
+             "parse two search domains");
+      Check (Domains.Items (1).Data (1 .. Domains.Items (1).Length) =
+               "svc.local",
+             "first search domain matches");
+      Check (Domains.Items (2).Data (1 .. Domains.Items (2).Length) =
+               "corp.internal",
+             "second search domain matches");
+
+      --  ndots:1 candidate ordering
+      Build_Search_Candidates ("pg", Domains, Cands);
+      Check (Cands.Count = 3, "bare host yields 3 candidates");
+      Check (Cands.Items (1).Data (1 .. Cands.Items (1).Length) =
+               "pg.svc.local",
+             "bare host tries first search domain first");
+      Check (Cands.Items (3).Data (1 .. Cands.Items (3).Length) = "pg",
+             "bare host tries unqualified name last");
+
+      Build_Search_Candidates ("api.v1", Domains, Cands);
+      Check (Cands.Count = 3, "dotted host yields 3 candidates");
+      Check (Cands.Items (1).Data (1 .. Cands.Items (1).Length) = "api.v1",
+             "dotted host tries bare name first");
+
+      Build_Search_Candidates ("example.com.", Domains, Cands);
+      Check (Cands.Count = 1
+             and then Cands.Items (1).Data (1 .. Cands.Items (1).Length) =
+               "example.com.",
+             "FQDN with trailing dot skips search domains");
+
+      --  domain directive replaces prior search list
+      Parse_Resolv_Conf_Search_Line ("domain override.local",
+                                     Domains, Matched);
+      Check (Matched and then Domains.Count = 1
+             and then Domains.Items (1).Data (1 .. Domains.Items (1).Length) =
+               "override.local",
+             "domain directive replaces prior search domains");
+
+      --  Happy Eyeballs interleaving (v6, v4, v6, v4) + Min_TTL
+      V6_Resp.Answer_Count := 2;
+      V6_Resp.Answers (1) :=
+        (Kind => Addr_IPv6, TTL => 60, IPv4 => Zero_IPv4,
+         IPv6 => [16 => 1, others => 0]);
+      V6_Resp.Answers (2) :=
+        (Kind => Addr_IPv6, TTL => 20, IPv4 => Zero_IPv4,
+         IPv6 => [16 => 2, others => 0]);
+      V4_Resp.Answer_Count := 2;
+      V4_Resp.Answers (1) :=
+        (Kind => Addr_IPv4, TTL => 45, IPv4 => [127, 0, 0, 1],
+         IPv6 => Zero_IPv6);
+      V4_Resp.Answers (2) :=
+        (Kind => Addr_IPv4, TTL => 15, IPv4 => [127, 0, 0, 2],
+         IPv6 => Zero_IPv6);
+
+      Merge_Happy_Eyeballs (V6_Resp, True, V4_Resp, True, Merged);
+      Check (Merged.Count = 4 and then Merged.Has_Min_TTL
+             and then Merged.Min_TTL = 15,
+             "Happy Eyeballs merges 4 endpoints with Min_TTL=15");
+      Check (Merged.Items (1).Kind = Addr_IPv6
+             and then Merged.Items (2).Kind = Addr_IPv4
+             and then Merged.Items (3).Kind = Addr_IPv6
+             and then Merged.Items (4).Kind = Addr_IPv4,
+             "Happy Eyeballs alternates IPv6 then IPv4");
+
+      Ada.Text_IO.Put_Line ("PASS: Test_DNS_Local_Unit");
+   end Test_DNS_Local_Unit;
+
+   procedure Test_Hardened_Outbound_DNS is
+      use type Interfaces.C.int;
+      use type HTTP_Client.Types.Client_Status;
+
+      function C_System (Cmd : Interfaces.C.Strings.chars_ptr)
+        return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "system";
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int;
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int is
+         S  : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (Cmd);
+         RC : Interfaces.C.int;
+      begin
+         RC := C_System (S);
+         Interfaces.C.Strings.Free (S);
+         return RC;
+      end Run_Cmd;
+
+      HTTP_PID : constant String := "/tmp/ada4m_dns_http.pid";
+      NS1_PID  : constant String := "/tmp/ada4m_dns_ns1.pid";
+      NS2_PID  : constant String := "/tmp/ada4m_dns_ns2.pid";
+      Drv      : HTTP2_Webserver.HTTP_Client_Driver.Driver_Access;
+      NS_List  : HTTP2_Webserver.DNS_Local.Nameserver_List :=
+        HTTP2_Webserver.DNS_Local.Empty_Nameserver_List;
+      NS1      : HTTP2_Webserver.DNS_Local.Nameserver_Entry :=
+        HTTP2_Webserver.DNS_Local.Empty_Nameserver;
+      NS2      : HTTP2_Webserver.DNS_Local.Nameserver_Entry :=
+        HTTP2_Webserver.DNS_Local.Empty_Nameserver;
+      Domains  : HTTP2_Webserver.DNS_Local.Search_Domain_List :=
+        HTTP2_Webserver.DNS_Local.Empty_Search_Domain_List;
+      Matched  : Boolean;
+      Req      : HTTP_Client.Types.Request_Spec;
+      Empty_B  : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+      St       : HTTP_Client.Types.Client_Status;
+      Acc      : Boolean;
+      FDs      : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 32);
+      Map_Idx  : HTTP2.Types.Octet_Array (1 .. 32);
+      Count    : Natural;
+      First    : Natural;
+      Last     : Natural;
+      Ready    : Integer;
+      Poll_OK  : Boolean;
+      Found    : Boolean;
+      Reply    : HTTP2_Webserver.HTTP_Client_Driver.Completed_HTTP_Reply;
+      Got_1    : Boolean := False;
+      Got_2    : Boolean := False;
+      RC       : Interfaces.C.int;
+   begin
+      RC := Run_Cmd
+        ("python3 tests/outbound_test_server.py 18184 >/dev/null 2>&1 & "
+         & "echo $! > " & HTTP_PID & "; "
+         & "python3 tests/mock_dns_server.py 18531 servfail >/dev/null 2>&1 & "
+         & "echo $! > " & NS1_PID & "; "
+         & "python3 tests/mock_dns_server.py 18532 normal >/dev/null 2>&1 & "
+         & "echo $! > " & NS2_PID);
+      Check (RC = 0, "started mock HTTP + dual DNS servers");
+      delay 0.30;
+
+      HTTP2_Webserver.HTTP_Client_Driver.Initialize
+        (Drv, DNS_TTL_Seconds => 60);
+
+      --  NS1 returns SERVFAIL -> must fail over to NS2; search=svc.local
+      NS1.IPv4 := [127, 0, 0, 1];
+      NS1.Port := 18_531;
+      NS2.IPv4 := [127, 0, 0, 1];
+      NS2.Port := 18_532;
+      HTTP2_Webserver.DNS_Local.Append_Nameserver (NS_List, NS1);
+      HTTP2_Webserver.DNS_Local.Append_Nameserver (NS_List, NS2);
+      HTTP2_Webserver.DNS_Local.Parse_Resolv_Conf_Search_Line
+        ("search svc.local", Domains, Matched);
+      Check (Matched, "parsed test search domain");
+      HTTP2_Webserver.HTTP_Client_Driver.Set_DNS_Config
+        (Drv, NS_List, Domains);
+
+      --  1) Bare host "api" -> NS1 SERVFAIL -> NS2 "api.svc.local" -> 200 OK
+      Req := HTTP_Client.Types.Empty_Request;
+      HTTP_Client.Types.Make_Host ("api", Req.Host, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make api host");
+      HTTP_Client.Types.Make_Target ("/fast", Req.Target, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make api target");
+      Req.Port := 18_184;
+      HTTP2_Webserver.HTTP_Client_Driver.Submit_Request
+        (Drv, 1, 1, 301, False, Req, Empty_B, 0,
+         Timeout_Ms => 4_000, Accepted => Acc);
+      Check (Acc, "submitted search+failover DNS HTTP request");
+
+      --  2) Dual-stack "dual.test" -> AAAA (::1, refused) + A (127.0.0.1)
+      --     Happy Eyeballs connects IPv4 fallback -> 200 OK
+      Req := HTTP_Client.Types.Empty_Request;
+      HTTP_Client.Types.Make_Host ("dual.test", Req.Host, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make dual.test host");
+      HTTP_Client.Types.Make_Target ("/fast", Req.Target, St);
+      Check (St = HTTP_Client.Types.Status_OK, "make dual.test target");
+      Req.Port := 18_184;
+      HTTP2_Webserver.HTTP_Client_Driver.Submit_Request
+        (Drv, 1, 3, 302, False, Req, Empty_B, 0,
+         Timeout_Ms => 4_000, Accepted => Acc);
+      Check (Acc, "submitted A+AAAA Happy Eyeballs HTTP request");
+
+      for Tick in 1 .. 100 loop
+         exit when Got_1 and then Got_2;
+         Count := 0;
+         HTTP2_Webserver.HTTP_Client_Driver.Append_Poll_FDs
+           (Drv, FDs, Count, Map_Idx, First, Last);
+         if Count > 0 then
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, Count, 50, Ready, Poll_OK);
+            Check (Poll_OK, "poll hardened DNS fds");
+            if Ready > 0 and then Last >= First then
+               HTTP2_Webserver.HTTP_Client_Driver.Step
+                 (Drv, FDs, First, Last, Map_Idx);
+            end if;
+         end if;
+         HTTP2_Webserver.HTTP_Client_Driver.Check_Timeouts (Drv);
+
+         loop
+            HTTP2_Webserver.HTTP_Client_Driver.Take_Completed_Reply
+              (Drv, Found, Reply);
+            exit when not Found;
+            if Reply.Request_Tag = 301 then
+               Got_1 := Reply.Outcome.Succeeded
+                 and then Reply.Outcome.Resp_Head.Status_Code = 200;
+            elsif Reply.Request_Tag = 302 then
+               Got_2 := Reply.Outcome.Succeeded
+                 and then Reply.Outcome.Resp_Head.Status_Code = 200;
+            end if;
+         end loop;
+      end loop;
+
+      Check (Got_1, "multi-NS failover + search domain succeeded");
+      Check (Got_2, "parallel A+AAAA Happy Eyeballs fallback succeeded");
+
+      HTTP2_Webserver.HTTP_Client_Driver.Shutdown_And_Close_All (Drv);
+      RC := Run_Cmd
+        ("for p in " & HTTP_PID & " " & NS1_PID & " " & NS2_PID & "; do "
+         & "if [ -f $p ]; then kill $(cat $p) >/dev/null 2>&1 || true; "
+         & "rm -f $p; fi; done");
+      pragma Unreferenced (RC);
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Hardened_Outbound_DNS");
+   end Test_Hardened_Outbound_DNS;
+
+   procedure Test_PG_Driver_Non_Blocking_DNS is
+      use type Interfaces.C.int;
+
+      function C_System (Cmd : Interfaces.C.Strings.chars_ptr)
+        return Interfaces.C.int
+        with Import => True, Convention => C, External_Name => "system";
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int;
+
+      function Run_Cmd (Cmd : String) return Interfaces.C.int is
+         S  : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (Cmd);
+         RC : Interfaces.C.int;
+      begin
+         RC := C_System (S);
+         Interfaces.C.Strings.Free (S);
+         return RC;
+      end Run_Cmd;
+
+      PG_PID  : constant String := "/tmp/ada4m_pg_dns_pg.pid";
+      NS_PID  : constant String := "/tmp/ada4m_pg_dns_ns.pid";
+      Cfg     : Runtime_Config := Default_Runtime_Config;
+      Drv     : HTTP2_Webserver.PG_Driver.Driver_Access;
+      NS_List : HTTP2_Webserver.DNS_Local.Nameserver_List :=
+        HTTP2_Webserver.DNS_Local.Empty_Nameserver_List;
+      NS      : HTTP2_Webserver.DNS_Local.Nameserver_Entry :=
+        HTTP2_Webserver.DNS_Local.Empty_Nameserver;
+      Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List :=
+        HTTP2_Webserver.DNS_Local.Empty_Search_Domain_List;
+      Matched : Boolean;
+      FDs     : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 32);
+      Map_Idx : HTTP2.Types.Octet_Array (1 .. 32);
+      Count   : Natural;
+      First   : Natural;
+      Last    : Natural;
+      Ready   : Integer;
+      Poll_OK : Boolean;
+      RC      : Interfaces.C.int;
+      Became_Ready : Boolean := False;
+   begin
+      RC := Run_Cmd
+        ("python3 tests/mock_pg_server.py 18432 >/dev/null 2>&1 & "
+         & "echo $! > " & PG_PID & "; "
+         & "python3 tests/mock_dns_server.py 18533 normal >/dev/null 2>&1 & "
+         & "echo $! > " & NS_PID);
+      Check (RC = 0, "started mock PG + mock DNS servers");
+      delay 0.30;
+
+      --  1) Unresolvable PG host stays non-blocking & Not_Ready (503)
+      Cfg.PG_Mode      := PG_TCP;
+      Cfg.PG_Host      := Make_Config_String ("missing-pg.invalid");
+      Cfg.PG_Port      := 18_432;
+      Cfg.PG_Pool_Size := 1;
+      HTTP2_Webserver.PG_Driver.Initialize (Drv, Cfg);
+      NS.IPv4 := [127, 0, 0, 1];
+      NS.Port := 18_533;
+      HTTP2_Webserver.DNS_Local.Append_Nameserver (NS_List, NS);
+      HTTP2_Webserver.PG_Driver.Set_DNS_Config
+        (Drv, NS_List, HTTP2_Webserver.DNS_Local.Empty_Search_Domain_List);
+      for Tick in 1 .. 10 loop
+         HTTP2_Webserver.PG_Driver.Maintain_Connections (Drv);
+         Count := 0;
+         HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+           (Drv, FDs, Count, Map_Idx, First, Last);
+         if Count > 0 then
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, Count, 30, Ready, Poll_OK);
+            if Poll_OK and then Ready > 0 and then Last >= First then
+               HTTP2_Webserver.PG_Driver.Step
+                 (Drv, FDs, First, Last, Map_Idx);
+            end if;
+         end if;
+      end loop;
+      Check (not Is_Ready
+               (HTTP2_Webserver.PG_Driver.Readiness (Drv, False, 0, 32)),
+             "unresolvable PG host keeps readiness at 503 Not_Ready");
+      HTTP2_Webserver.PG_Driver.Shutdown_And_Close_All (Drv);
+
+      --  2) Bare PG host "pgdb" with search "db.local" resolves non-blockingly
+      --     via UDP DNS -> connects TCP -> reaches Ready
+      Cfg.PG_Host := Make_Config_String ("pgdb");
+      HTTP2_Webserver.PG_Driver.Initialize (Drv, Cfg);
+      HTTP2_Webserver.DNS_Local.Parse_Resolv_Conf_Search_Line
+        ("search db.local", Domains, Matched);
+      Check (Matched, "parsed pg search domain");
+      HTTP2_Webserver.PG_Driver.Set_DNS_Config (Drv, NS_List, Domains);
+
+      for Tick in 1 .. 80 loop
+         HTTP2_Webserver.PG_Driver.Maintain_Connections (Drv);
+         if Is_Ready (HTTP2_Webserver.PG_Driver.Readiness (Drv, False, 0, 32))
+         then
+            Became_Ready := True;
+            exit;
+         end if;
+         Count := 0;
+         HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+           (Drv, FDs, Count, Map_Idx, First, Last);
+         if Count > 0 then
+            HTTP2_Webserver.POSIX.Poll_FDs (FDs, Count, 30, Ready, Poll_OK);
+            Check (Poll_OK, "poll PG_Driver non-blocking DNS fds");
+            if Ready > 0 and then Last >= First then
+               HTTP2_Webserver.PG_Driver.Step
+                 (Drv, FDs, First, Last, Map_Idx);
+            end if;
+         else
+            delay 0.02;
+         end if;
+      end loop;
+
+      Check (Became_Ready,
+             "PG_Driver resolved pgdb.db.local non-blockingly and connected");
+
+      HTTP2_Webserver.PG_Driver.Shutdown_And_Close_All (Drv);
+      RC := Run_Cmd
+        ("for p in " & PG_PID & " " & NS_PID & "; do "
+         & "if [ -f $p ]; then kill $(cat $p) >/dev/null 2>&1 || true; "
+         & "rm -f $p; fi; done");
+      pragma Unreferenced (RC);
+
+      Ada.Text_IO.Put_Line ("PASS: Test_PG_Driver_Non_Blocking_DNS");
+   end Test_PG_Driver_Non_Blocking_DNS;
+
 begin
    Test_Config;
    Test_App_Unit;
@@ -1380,5 +1751,8 @@ begin
    Test_Non_Blocking_Outbound_HTTP;
    Test_Workflow_And_Live_Continuations;
    Test_Workflow_Builders_And_Auth_Gate;
+   Test_DNS_Local_Unit;
+   Test_Hardened_Outbound_DNS;
+   Test_PG_Driver_Non_Blocking_DNS;
    Ada.Text_IO.Put_Line ("ALL TESTS PASSED");
 end Test_HTTP2_Webserver;

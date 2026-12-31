@@ -22,7 +22,7 @@ is
    --  Static bounds for zero-allocation storage and DoS protection
    Max_Compression_Hops   : constant := 16;
    Max_Answers            : constant := 32;
-   Max_Inflight_Queries   : constant := 16;
+   Max_Inflight_Queries   : constant := 32;
    Max_Retries_Limit      : constant := 10;
 
    --  RFC 1035 Section 3.2.2 / 3.2.4 & RFC 3596 wire codes

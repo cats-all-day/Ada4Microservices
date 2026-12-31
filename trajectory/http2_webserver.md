@@ -751,3 +751,109 @@ fix cycle is recorded here before modifying code.
 - **Live Compose E2E (`meta_e2e_testing`):**
   - `test_pg19_e2e.py` — **ALL PG 19 E2E CHECKS PASSED** (37s)
   - `test_demo_e2e.py` — **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (39s; live non-blocking RFC 1035 UDP DNS resolution from `vault_api` to `mailpit` and `vault_enrichment` verified across all 8 phases)
+
+---
+
+## Roadmap v5 — Non-Blocking PG DNS, Hardened Public-Internet DNS, & Build-Time Payload Ceilings
+
+### Iteration 12 — `HTTP2_Webserver.DNS_Local` (Pure Package Constant Aggregates)
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_local.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `http2_webserver-dns_local.ads:28, 29, 40, 54, 67, 82: error: non-static constant in preelaborated unit` (RM 4.9(2))
+- **Counterexample (if any):** N/A (Ada `Pure` preelaboration rule)
+- **Diagnosis:** Composite constants (`Empty_Nameserver`, `Empty_Nameserver_List`, `Empty_Search_Domain_List`, `Empty_Candidate_List`, `Empty_Merged_List`) in the `Pure` package referenced other composite constants (`Zero_IPv4`, `Zero_IPv6`, `Empty_Hostname`, `Empty_Answer`), which are non-static expressions under RM 4.9(2).
+- **Fix / Diff Summary:** Replaced composite constant references in `Empty_*` declarations in `http2_webserver-dns_local.ads` with inline literal aggregates.
+- **Outcome:** Re-ran GNATprove; moved past preelaboration errors to proof analysis.
+
+### Iteration 13 — `HTTP2_Webserver.DNS_Local` (`Parse_Resolv_Conf_Search_Line` & `Append_Candidate_String`)
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_local.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_webserver-dns_local.adb:449:10: warning: loop exit condition is stable` (`exit when Is_Domain;`)
+  - `http2_webserver-dns_local.adb:466:31: medium: postcondition might fail, cannot prove (for some J in I .. I + Max_Label_Length => Name (J) = '.')` (prover timeout on `Append_Candidate_String`)
+- **Counterexample (if any):** N/A (prover timeout expanding quantified `Is_Valid_Hostname` across updated array element `Candidates.Items (Candidates.Count)`)
+- **Diagnosis:** `Is_Domain` is loop-invariant so `exit when Is_Domain` triggers a stable-exit warning; in `Append_Candidate_String`, calling `Lemma_Valid_Hostname_Equal` before assigning `Buf` into `Candidates.Items (Candidates.Count)` forced the prover to re-prove the existential label-length quantifier after array update.
+- **Fix / Diff Summary:** Replaced `exit when Is_Domain` with a computed `Max_Items : constant Search_Domain_Count := (if Is_Domain then 1 else Max_Search_Domains)` loop bound; in `Append_Candidate_String` (and `Parse_Resolv_Conf_Search_Line`), invoked `Lemma_Valid_Hostname_Equal` directly on the stored array element after assignment.
+- **Outcome:** Warning eliminated; 1 check remaining (`Append_Candidate_String` postcondition timeout).
+
+### Iteration 14 — `HTTP2_Webserver.DNS_Local.Append_Candidate_String` (Quantifier Case Split)
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_local.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `http2_webserver-dns_local.adb:470:31: medium: postcondition might fail, cannot prove (for some J in I .. I + Max_Label_Length => Name (J) = '.')` (prover timeout)
+- **Counterexample (if any):** N/A (prover timeout)
+- **Diagnosis:** In `Append_Candidate_String`, the SMT solver expanded the nested existential quantifier inside `Is_Valid_Hostname` across all indices `1 .. Candidates.Count` after updating `Candidates.Items (Candidates.Count)` without separating the unchanged prefix `1 .. Old_Count` from the newly appended element `Old_Count + 1`.
+- **Fix / Diff Summary:** Added `Candidates_Valid` expression function in `http2_webserver-dns_local.ads` and added a ghost `for I in 1 .. Old_Count` / `pragma Assert` case split in `Append_Candidate_String` connecting `Candidates.Items (I) = Candidates'Old.Items (I)` for the prefix and `Lemma_Valid_Hostname_Equal` for the new tail element.
+- **Outcome:** PASS (**11,227 / 11,227 checks proved**, 0 unproved, 0 justified, 0 warnings).
+
+### Iteration 15 — `HTTP2_Webserver.POSIX`, `PG_Driver`, & `HTTP_Client_Driver` (Pooled Access Subtypes & Style Checks)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-posix.adb:224`: `(style) subprogram body has no previous spec [-gnatys]`; `:688`: `pragma "Unreferenced" argument must be in same declarative part`
+  - `http2_webserver-pg_driver.adb:37, 2121, 2123`: `object subtype must statically match designated subtype` (`access constant Octet_Array` vs constrained `1 .. Max_DB_Resp_Bytes`)
+  - `http2_webserver-pg_driver.adb:694`: `(style) subprogram body has no previous spec [-gnatys]`; `:2177`: `operator for type "Query_Type" is not directly visible`
+- **Counterexample (if any):** N/A (Ada static subtype matching and `-gnatyg` style rules)
+- **Diagnosis:** Taking `'Access` of constrained pool buffers for unconstrained `Octet_Array` access types violates static subtype matching; local helpers `Pack_IPv4`, `Is_PG_DNS_Failover_Error`, and `Is_Failover_Error` lacked forward specs; `Query_Type` needed `use type` visibility.
+- **Fix / Diff Summary:** Defined constrained `DB_Resp_Buffer` / `Outbound_Body_Buffer` subtypes for `PG_Bytes_Access` / `Body_Bytes_Access` (returning `null` when length = 0 and handling `null` in `Server.Deliver_*_Replies`), added missing forward specs and `use type DNS_Resolver.Types.Query_Type`, and fixed `S_Match` handling in `POSIX.Load_Resolv_Conf`.
+- **Outcome:** Static subtype errors resolved; 2 `-gnatwae` warnings remaining.
+
+### Iteration 16 — `HTTP2_Webserver.POSIX`, `PG_Driver`, & `HTTP_Client_Driver` (`-gnatwae` Cleanup)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-posix.adb:691:16: warning: if statement has no effect [-gnatwr]`
+  - `http2_webserver-pg_driver.adb:20:04: warning: use clause for type "RCode_Value" has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A (`-gnatwae`)
+- **Diagnosis:** `if S_Match then null; end if;` is flagged by `-gnatwr`; `RCode_Value` is a subtype of `Interfaces.Unsigned_8` which is already directly visible via `use Interfaces;`.
+- **Fix / Diff Summary:** Moved `pragma Unreferenced (S_Match);` into the declarative part of `Load_Resolv_Conf` and removed redundant `use type DNS_Resolver.Types.RCode_Value;` from `PG_Driver` and `HTTP_Client_Driver`.
+- **Outcome:** `PG_Driver` compiled cleanly; 2 tiny warnings remaining in `POSIX` and `HTTP_Client_Driver`.
+
+### Iteration 17 — `HTTP2_Webserver.POSIX` & `HTTP_Client_Driver` (Line Length & `Unreferenced` Placement)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-posix.adb:691:53: warning: aspect Unreferenced specified for "S_Match"`
+  - `http2_webserver-http_client_driver.adb:3098:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatwae -gnatyg`)
+- **Diagnosis:** Declaring `pragma Unreferenced (S_Match)` before `S_Match` is written as an `out` parameter triggers GNAT's assigned-unreferenced warning; wrapping `Free_Body_Buf` in `http_client_driver.adb` fixes the 80-column line.
+- **Fix / Diff Summary:** Scoped `S_Match` in a local `declare` block with `pragma Unreferenced (S_Match);` after `Parse_Resolv_Conf_Search_Line` in `http2_webserver-posix.adb` and wrapped line 3098 in `http2_webserver-http_client_driver.adb`.
+- **Outcome:** `POSIX`, `PG_Driver`, `HTTP_Client_Driver`, and `Server` all compiled cleanly; 3 style warnings in `DNS_Local`.
+
+### Iteration 18 — `HTTP2_Webserver.DNS_Local` (Redundant `with Interfaces` & Line Wrapping)
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-dns_local.adb:1`: redundant `with`/`use Interfaces` (already in `.ads`)
+  - `http2_webserver-dns_local.adb:614, 615: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatwae -gnatyg`)
+- **Diagnosis:** Moving `with Interfaces; use Interfaces;` to `http2_webserver-dns_local.ads` made the body clause redundant; two local `constant Natural` declarations in `Merge_Happy_Eyeballs` were 80 columns.
+- **Fix / Diff Summary:** Removed redundant `with Interfaces; use Interfaces;` from `http2_webserver-dns_local.adb` and wrapped lines 614-615.
+- **Outcome:** `http2_webserver` build PASS (8.13 s, 0 warnings/errors) and existing unit tests PASS.
+
+### Iteration 19 — `Test_HTTP2_Webserver` (New DNS & `PG_Driver` Test Compilation)
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:** Missing forward specs under `-gnatys` for `Test_DNS_Local_Unit`, `Test_Hardened_Outbound_DNS`, `Test_PG_Driver_Non_Blocking_DNS`, and local `Run_Cmd`; missing `use type Interfaces.C.int` / `HTTP_Client.Types.Client_Status`; `Readiness_State` checked via `Is_Ready`.
+- **Counterexample (if any):** N/A (test harness compilation)
+- **Diagnosis:** Added new test procedures without forward specs and referenced nonexistent `Ready_OK`/`Ready_Not_Ready` literals instead of `HTTP2_Router.Health.Is_Ready`.
+- **Fix / Diff Summary:** Added forward specs and `use type` clauses, removed redundant `use type Address_Kind`, and switched readiness checks to `Is_Ready` in `http2_webserver/tests/src/test_http2_webserver.adb`.
+- **Outcome:** PASS — all unit tests including `Test_DNS_Local_Unit`, `Test_Hardened_Outbound_DNS`, and `Test_PG_Driver_Non_Blocking_DNS` passed.
+
+### Milestone (Roadmap v5) — Non-Blocking PG DNS, Hardened Public-Internet DNS, & Build-Time Payload Ceilings (PASS)
+- **Changes:**
+  - **Zero Synchronous DNS (`PG_Driver` + `POSIX`):** Removed `with GNAT.Sockets;`, `Resolve_IPv4`'s `Get_Host_By_Name`, and `Connect_TCP_Non_Blocking` from `HTTP2_Webserver.POSIX`. Routed `PG_Driver` TCP connect/reconnect through non-blocking `DNS_Resolver.Client` (preserving `AF_UNIX`, IP literal, and `/etc/hosts` zero-DNS fast paths, `/readyz = 503` + retry backoff on DNS stall/failure, and multi-endpoint fallback with DNS cache invalidation on total connect failure).
+  - **Hardened Public-Internet DNS (`DNS_Local`, `POSIX`, `ada4m_ws_net.c`, `HTTP_Client_Driver`, `PG_Driver`):**
+    - Added pure SPARK Gold `DNS_Local` support for IPv4+IPv6 `/etc/resolv.conf` `nameserver` lists (`Max_Nameservers = 4`), `search`/`domain` directives (`Max_Search_Domains = 6`), `ndots:1` candidate generation (`Build_Search_Candidates`), and RFC 8305 Happy Eyeballs `AAAA`/`A` interleaving (`Merge_Happy_Eyeballs`).
+    - Added dual-stack `ada4m_ws_udp_open_nb_ep` / `POSIX.Open_UDP_Endpoint_Non_Blocking` and `POSIX.Load_Resolv_Conf`.
+    - Upgraded `HTTP_Client_Driver` and `PG_Driver` to run parallel `A` + `AAAA` queries with Happy Eyeballs connection fallback, multi-nameserver failover on timeout/transport/`SERVFAIL`/`NOTIMP`/`REFUSED`, and `/etc/resolv.conf` `search` domain traversal.
+  - **Build-Time Configurable Payload Ceilings & Pooled Static Buffers (Kept `poll(2)`):**
+    - Added GPR scenario variables `ADA4M_OUTBOUND_HTTP_BODY_CEILING` and `ADA4M_DB_RESP_CEILING` (`"16k"` default, `"64k"`, `"256k"`, `"1m"`) selecting pure SPARK Gold `HTTP2_Webserver.HTTP_Limits` and `HTTP2_Webserver.DB_Limits` packages with separate `Object_Dir`/`Library_Dir` per ceiling pair.
+    - Replaced per-slot/per-stream/per-reply body arrays in `HTTP_Client_Driver` and `PG_Driver` with fixed static buffer pools (`24` outbound HTTP body slots, `12` DB response slots) and zero-copy pool-slot transfer into reply queues (`Peek_Completed_Reply`/`Consume_Completed_Reply`), preventing RAM multiplication across idle H2/PG/reply slots at 1 MiB ceilings while keeping `poll(2)` untouched.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):**
+  - `dns_resolver`: PASS (0 warnings/errors).
+  - `http2_webserver` (`16k` default): PASS (0 warnings/errors).
+  - `http2_webserver` (`1m` ceiling: `ADA4M_OUTBOUND_HTTP_BODY_CEILING=1m`, `ADA4M_DB_RESP_CEILING=1m`): PASS (0 warnings/errors).
+  - `meta_e2e_testing/e2e_app` & `meta_e2e_testing/demo_app`: PASS (0 warnings/errors).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on`):**
+  - `dns_resolver`: PASS (**597 / 597 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`).
+  - `http2_webserver` (`16k` default, `--no-subprojects`): PASS (**11,227 / 11,227 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`).
+  - `http2_webserver` (`1m` ceiling, `--no-subprojects`): PASS (**11,227 / 11,227 checks proved**, 0 unproved, 0 justified, 0 `pragma Assume`).
+- **Unit Tests (`alr -n test`):**
+  - `dns_resolver`: PASS.
+  - `http2_webserver` (`16k` default): PASS (including `Test_DNS_Local_Unit`, `Test_Hardened_Outbound_DNS`, and `Test_PG_Driver_Non_Blocking_DNS`).
+  - `http2_webserver` (`1m` ceiling): PASS (all unit tests pass at 1 MiB ceiling).
+- **Live Compose E2E (`meta_e2e_testing`):**
+  - `test_pg19_e2e.py`: **ALL PG 19 E2E CHECKS PASSED** (48 s; TCP PG 19 resolved non-blockingly via `dns_resolver` + `AF_UNIX` fast path verified).
+  - `test_demo_e2e.py`: **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (46 s; live non-blocking DNS for `postgres`, `mailpit`, and `vault_enrichment` across all 8 phases + Phase 7b).

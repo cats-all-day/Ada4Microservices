@@ -1,5 +1,3 @@
-with Interfaces; use Interfaces;
-
 package body HTTP2_Webserver.DNS_Local
   with SPARK_Mode => On
 is
@@ -310,6 +308,354 @@ is
          Addr := Zero_IPv4;
       end if;
    end Parse_Resolv_Conf_Line;
+
+   procedure Parse_Resolv_Conf_Nameserver
+     (Line  : String;
+      NS    : out Nameserver_Entry;
+      Found : out Boolean)
+   is
+      T1_F, T1_L : Natural;
+      T2_F, T2_L : Natural;
+      Has_T1     : Boolean;
+      Has_T2     : Boolean;
+      V4         : IPv4_Address;
+      V6         : IPv6_Address;
+      OK_V4      : Boolean;
+      OK_V6      : Boolean;
+   begin
+      NS    := Empty_Nameserver;
+      Found := False;
+
+      Next_Token (Line, 0, T1_F, T1_L, Has_T1);
+      if not Has_T1 then
+         return;
+      end if;
+
+      if not Equal_Case_Insensitive
+               (Line (Line'First + T1_F .. Line'First + T1_L), "nameserver")
+      then
+         return;
+      end if;
+
+      Next_Token (Line, T1_L + 1, T2_F, T2_L, Has_T2);
+      if not Has_T2 or else (T2_L - T2_F + 1) > 256 then
+         return;
+      end if;
+
+      Parse_IPv4_Literal
+        (Line (Line'First + T2_F .. Line'First + T2_L), V4, OK_V4);
+      if OK_V4 then
+         NS    := (Is_IPv6 => False, IPv4 => V4, IPv6 => Zero_IPv6,
+                   Port    => 53);
+         Found := True;
+         return;
+      end if;
+
+      Parse_IPv6_Literal
+        (Line (Line'First + T2_F .. Line'First + T2_L), V6, OK_V6);
+      if OK_V6 then
+         NS    := (Is_IPv6 => True, IPv4 => Zero_IPv4, IPv6 => V6,
+                   Port    => 53);
+         Found := True;
+      end if;
+   end Parse_Resolv_Conf_Nameserver;
+
+   procedure Append_Nameserver
+     (List : in out Nameserver_List;
+      NS   : Nameserver_Entry)
+   is
+   begin
+      if List.Count = Max_Nameservers then
+         return;
+      end if;
+      for I in 1 .. List.Count loop
+         if List.Items (I).Is_IPv6 = NS.Is_IPv6
+           and then List.Items (I).Port = NS.Port
+           and then ((not NS.Is_IPv6 and then List.Items (I).IPv4 = NS.IPv4)
+                     or else (NS.Is_IPv6
+                              and then List.Items (I).IPv6 = NS.IPv6))
+         then
+            return;
+         end if;
+      end loop;
+      List.Count              := List.Count + 1;
+      List.Items (List.Count) := NS;
+   end Append_Nameserver;
+
+   procedure Parse_Resolv_Conf_Search_Line
+     (Line    : String;
+      Domains : in out Search_Domain_List;
+      Matched : out Boolean)
+   is
+      T1_F, T1_L : Natural;
+      Has_T1     : Boolean;
+      Is_Search  : Boolean;
+      Is_Domain  : Boolean;
+      Pos        : Natural;
+      Tok_F      : Natural;
+      Tok_L      : Natural;
+      Has_Tok    : Boolean;
+      Tok_Len    : Natural;
+      Buf        : Hostname_Buffer;
+   begin
+      Matched := False;
+      Next_Token (Line, 0, T1_F, T1_L, Has_T1);
+      if not Has_T1 then
+         return;
+      end if;
+
+      Is_Search := Equal_Case_Insensitive
+        (Line (Line'First + T1_F .. Line'First + T1_L), "search");
+      Is_Domain := Equal_Case_Insensitive
+        (Line (Line'First + T1_F .. Line'First + T1_L), "domain");
+      if not Is_Search and then not Is_Domain then
+         return;
+      end if;
+
+      Matched := True;
+      Domains := Empty_Search_Domain_List;
+      Pos     := T1_L + 1;
+
+      declare
+         Max_Items : constant Search_Domain_Count :=
+           (if Is_Domain then 1 else Max_Search_Domains);
+      begin
+         while Pos < Line'Length and then Domains.Count < Max_Items loop
+            pragma Loop_Invariant (Pos <= Line'Length);
+            pragma Loop_Invariant (Search_Domains_Valid (Domains));
+            pragma Loop_Variant (Increases => Pos);
+
+            Next_Token (Line, Pos, Tok_F, Tok_L, Has_Tok);
+            exit when not Has_Tok;
+
+            Tok_Len := Tok_L - Tok_F + 1;
+            if Tok_Len <= Max_Hostname_Length
+              and then Is_Valid_Hostname
+                (Line (Line'First + Tok_F .. Line'First + Tok_L))
+            then
+               Buf := Empty_Hostname;
+               Buf.Length := Tok_Len;
+               for K in 0 .. Tok_Len - 1 loop
+                  pragma Loop_Invariant
+                    (for all J in 0 .. K - 1 =>
+                       Buf.Data (1 + J) = Line (Line'First + Tok_F + J));
+                  Buf.Data (1 + K) := Line (Line'First + Tok_F + K);
+               end loop;
+               Domains.Count                 := Domains.Count + 1;
+               Domains.Items (Domains.Count) := Buf;
+               Lemma_Valid_Hostname_Equal
+                 (Line (Line'First + Tok_F .. Line'First + Tok_L),
+                  Domains.Items (Domains.Count).Data (1 .. Tok_Len));
+            end if;
+
+            Pos := Tok_L + 1;
+         end loop;
+      end;
+   end Parse_Resolv_Conf_Search_Line;
+
+   procedure Append_Candidate_String
+     (Candidates : in out Candidate_Name_List;
+      Name       : String)
+     with Pre  => Name'Length <= Max_Hostname_Length
+                  and then Candidates_Valid (Candidates),
+          Post => Candidates_Valid (Candidates);
+
+   procedure Append_Candidate_String
+     (Candidates : in out Candidate_Name_List;
+      Name       : String)
+   is
+      Buf       : Hostname_Buffer := Empty_Hostname;
+      Old_Count : constant Candidate_Count := Candidates.Count;
+   begin
+      if Old_Count = Max_Candidate_Names
+        or else Name'Length = 0
+        or else not Is_Valid_Hostname (Name)
+      then
+         return;
+      end if;
+
+      Buf.Length := Name'Length;
+      for K in 0 .. Name'Length - 1 loop
+         pragma Loop_Invariant
+           (for all J in 0 .. K - 1 =>
+              Buf.Data (1 + J) = Name (Name'First + J));
+         Buf.Data (1 + K) := Name (Name'First + K);
+      end loop;
+      Candidates.Count              := Old_Count + 1;
+      Candidates.Items (Old_Count + 1) := Buf;
+      Lemma_Valid_Hostname_Equal
+        (Name, Candidates.Items (Old_Count + 1).Data (1 .. Name'Length));
+      pragma Assert
+        (for all I in 1 .. Old_Count =>
+           Candidates.Items (I).Length > 0
+           and then Is_Valid_Hostname
+             (Candidates.Items (I).Data (1 .. Candidates.Items (I).Length)));
+   end Append_Candidate_String;
+
+   procedure Append_Search_Variants
+     (Candidates : in out Candidate_Name_List;
+      Host       : String;
+      Domains    : Search_Domain_List)
+     with Pre  => Host'Length in 1 .. Max_Hostname_Length
+                  and then Candidates_Valid (Candidates),
+          Post => Candidates_Valid (Candidates);
+
+   procedure Append_Search_Variants
+     (Candidates : in out Candidate_Name_List;
+      Host       : String;
+      Domains    : Search_Domain_List)
+   is
+      Combined : Hostname_String := [others => ' '];
+      D_Len    : Hostname_Length;
+      Tot_Len  : Natural;
+   begin
+      for I in 1 .. Domains.Count loop
+         pragma Loop_Invariant (Candidates_Valid (Candidates));
+
+         D_Len := Domains.Items (I).Length;
+         if D_Len > 0 and then Host'Length + 1 + D_Len <= Max_Hostname_Length
+         then
+            Tot_Len := Host'Length + 1 + D_Len;
+            for K in 0 .. Host'Length - 1 loop
+               Combined (1 + K) := Host (Host'First + K);
+            end loop;
+            Combined (Host'Length + 1) := '.';
+            for K in 1 .. D_Len loop
+               Combined (Host'Length + 1 + K) := Domains.Items (I).Data (K);
+            end loop;
+            Append_Candidate_String (Candidates, Combined (1 .. Tot_Len));
+         end if;
+      end loop;
+   end Append_Search_Variants;
+
+   procedure Build_Search_Candidates
+     (Host       : String;
+      Domains    : Search_Domain_List;
+      Candidates : out Candidate_Name_List)
+   is
+      Dots : Natural := 0;
+   begin
+      Candidates := Empty_Candidate_List;
+      if Host'Length = 0 or else not Is_Valid_Hostname (Host) then
+         return;
+      end if;
+
+      --  FQDN ending in '.' never gets search suffixes appended.
+      if Host (Host'Last) = '.' then
+         Append_Candidate_String (Candidates, Host);
+         return;
+      end if;
+
+      for I in Host'Range loop
+         pragma Loop_Invariant (Dots <= I - Host'First);
+         if Host (I) = '.' then
+            Dots := Dots + 1;
+         end if;
+      end loop;
+
+      if Dots = 0 and then Domains.Count > 0 then
+         Append_Search_Variants (Candidates, Host, Domains);
+         Append_Candidate_String (Candidates, Host);
+      else
+         Append_Candidate_String (Candidates, Host);
+         Append_Search_Variants (Candidates, Host, Domains);
+      end if;
+   end Build_Search_Candidates;
+
+   procedure Append_Merged_Answer
+     (Merged : in out Merged_Endpoint_List;
+      Ans    : Answer_Record)
+     with Pre  => (if Merged.Count > 0
+                   then Merged.Has_Min_TTL
+                   else not Merged.Has_Min_TTL),
+          Post => (if Merged.Count > 0
+                   then Merged.Has_Min_TTL
+                   else not Merged.Has_Min_TTL);
+
+   procedure Append_Merged_Answer
+     (Merged : in out Merged_Endpoint_List;
+      Ans    : Answer_Record)
+   is
+   begin
+      if Merged.Count = Max_Merged_Endpoints then
+         return;
+      end if;
+
+      for I in 1 .. Merged.Count loop
+         if Merged.Items (I).Kind = Ans.Kind
+           and then ((Ans.Kind = Addr_IPv4
+                      and then Merged.Items (I).IPv4 = Ans.IPv4)
+                     or else (Ans.Kind = Addr_IPv6
+                              and then Merged.Items (I).IPv6 = Ans.IPv6))
+         then
+            return;
+         end if;
+      end loop;
+
+      if not Merged.Has_Min_TTL or else Ans.TTL < Merged.Min_TTL then
+         Merged.Min_TTL     := Ans.TTL;
+         Merged.Has_Min_TTL := True;
+      end if;
+      Merged.Count                := Merged.Count + 1;
+      Merged.Items (Merged.Count) := Ans;
+   end Append_Merged_Answer;
+
+   procedure Merge_Happy_Eyeballs
+     (V6_Resp : Decoded_Response;
+      Has_V6  : Boolean;
+      V4_Resp : Decoded_Response;
+      Has_V4  : Boolean;
+      Merged  : out Merged_Endpoint_List)
+   is
+      Idx_V6 : Natural := 1;
+      Idx_V4 : Natural := 1;
+      Lim_V6 : constant Natural :=
+        (if Has_V6 then V6_Resp.Answer_Count else 0);
+      Lim_V4 : constant Natural :=
+        (if Has_V4 then V4_Resp.Answer_Count else 0);
+   begin
+      Merged := Empty_Merged_List;
+
+      for Step in 1 .. Max_Answers * 2 loop
+         pragma Loop_Invariant (Idx_V6 in 1 .. Max_Answers + 1);
+         pragma Loop_Invariant (Idx_V4 in 1 .. Max_Answers + 1);
+         pragma Loop_Invariant
+           (if Merged.Count > 0
+            then Merged.Has_Min_TTL
+            else not Merged.Has_Min_TTL);
+
+         exit when Merged.Count = Max_Merged_Endpoints;
+         exit when Idx_V6 > Lim_V6 and then Idx_V4 > Lim_V4;
+
+         --  Advance to next IPv6 answer (preferred first per RFC 8305)
+         while Idx_V6 <= Lim_V6
+           and then V6_Resp.Answers (Idx_V6).Kind /= Addr_IPv6
+         loop
+            pragma Loop_Invariant (Idx_V6 in 1 .. Lim_V6);
+            pragma Loop_Variant (Increases => Idx_V6);
+            Idx_V6 := Idx_V6 + 1;
+         end loop;
+         if Idx_V6 <= Lim_V6 then
+            Append_Merged_Answer (Merged, V6_Resp.Answers (Idx_V6));
+            Idx_V6 := Idx_V6 + 1;
+         end if;
+
+         exit when Merged.Count = Max_Merged_Endpoints;
+
+         --  Advance to next IPv4 answer
+         while Idx_V4 <= Lim_V4
+           and then V4_Resp.Answers (Idx_V4).Kind /= Addr_IPv4
+         loop
+            pragma Loop_Invariant (Idx_V4 in 1 .. Lim_V4);
+            pragma Loop_Variant (Increases => Idx_V4);
+            Idx_V4 := Idx_V4 + 1;
+         end loop;
+         if Idx_V4 <= Lim_V4 then
+            Append_Merged_Answer (Merged, V4_Resp.Answers (Idx_V4));
+            Idx_V4 := Idx_V4 + 1;
+         end if;
+      end loop;
+   end Merge_Happy_Eyeballs;
 
    procedure Match_Hosts_Line
      (Line        : String;

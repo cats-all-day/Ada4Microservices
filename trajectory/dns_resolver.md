@@ -90,3 +90,9 @@ Pure Ada 2022 / SPARK Gold, zero-allocation, Sans-I/O RFC 1035 DNS stub resolver
 - **Build:** `alr -n build -- -gnatwae -gnatyg -gnat2022` — **PASS** (0 warnings, 0 errors).
 - **Prove:** `alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on` — **597 / 597 checks proved** (109 flow, 488 prover; 0 unproved, 0 justified, 0 `pragma Assume`, max time per check < 1s) across all 5 library units (`DNS_Resolver`, `DNS_Resolver.Types`, `DNS_Resolver.Codec`, `DNS_Resolver.Framing`, `DNS_Resolver.Client`).
 - **Test:** `alr -n test` — **168 passed, 0 failed** (hostname validation, `A`/`AAAA` query encoding, `A`/`AAAA`/`CNAME` response decoding & TTL extraction, compression chains & loop/OOB/reserved-tag rejection, full truncation sweep `1..Len-1`, RFC 1035 §4.2.2 2-byte TCP framing & byte-by-byte streaming, `TC = 1` -> TCP fallback transition, `RCODE` handling, 16-slot concurrent multiplexing & unsolicited-ID filtering, and timeout/retry/TCP-error handling).
+
+### Milestone (Roadmap v5) — Parallel `A` + `AAAA` Capacity Bump (`Max_Inflight_Queries = 32`) (PASS)
+- **Changes:** Increased `DNS_Resolver.Types.Max_Inflight_Queries` from `16` to `32` so all `16` outbound HTTP slots in `http2_webserver` can execute parallel `A` + `AAAA` queries simultaneously without table exhaustion.
+- **Build:** `alr -n build -- -gnatwae -gnatyg -gnat2022` — **PASS** (1.78 s, 0 warnings/errors).
+- **Prove:** `alr -n gnatprove -- --level=2 --mode=all --warnings=error --checks-as-errors=on` — **597 / 597 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
+- **Test:** `alr -n test` — **PASS**.
