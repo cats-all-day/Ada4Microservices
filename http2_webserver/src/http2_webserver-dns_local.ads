@@ -210,4 +210,20 @@ is
                      and then IPv4 = Zero_IPv4
                      and then IPv6 = Zero_IPv6);
 
+   function Host_To_Net_16 (V : Positive) return Interfaces.Unsigned_16
+     with Pre => V <= 65_535;
+
+   function Pack_IPv4_Network_Order
+     (B : IPv4_Address) return Interfaces.Unsigned_32;
+
+   --  Format a network-byte-order IPv4 address (stored in little-endian
+   --  host Unsigned_32) as a dotted-quad string.
+   procedure Format_IPv4_Network_Order
+     (Net_Addr : Interfaces.Unsigned_32;
+      Output   : out String;
+      Out_Len  : out Natural)
+     with Post => Out_Len <= Output'Length
+                  and then (if Output'Length >= 15 then Out_Len in 7 .. 15
+                            else Out_Len = 0);
+
 end HTTP2_Webserver.DNS_Local;

@@ -135,10 +135,6 @@ is
    end record;
 
    function Core_Well_Formed (H : H2_Conn_Core) return Boolean
-   is (H.Tx_Sent <= H.Tx_Len
-       and then (if H.State in HTTP_Client_Logic.H2C_Open
-                             | HTTP_Client_Logic.H2C_Draining
-                 then HTTP2.Connection.Connection_Valid (H.Conn)))
      with Ghost;
 
    --  Action descriptor returned by pure H2 state-machine transitions for the
@@ -240,6 +236,7 @@ is
      with Post =>
        Core_Well_Formed (H)
        and then H.State = HTTP_Client_Logic.H2C_Unused
+       and then not H.Use_TLS
        and then Active_Stream_Count (H) = 0
        and then (for all I in H2_Stream_Index =>
                    H.Streams (I).Req_Body_Idx = 0
@@ -250,7 +247,9 @@ is
      (H  : in out H2_Conn_Core;
       OK : out Boolean)
      with Pre  => Core_Well_Formed (H),
-          Post => Core_Well_Formed (H);
+          Post => Core_Well_Formed (H)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old;
 
    --  Completes a single stream with an error, releasing its body buffers.
    procedure Complete_Stream_Error
@@ -265,6 +264,8 @@ is
      with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
           Post => Core_Well_Formed (H)
                   and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old
                   and then not H.Streams (S_Idx).Active
                   and then H.Streams (S_Idx).Req_Body_Idx = 0
                   and then H.Streams (S_Idx).Resp_Body_Idx = 0;
@@ -280,6 +281,8 @@ is
      with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
           Post => Core_Well_Formed (H)
                   and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old
                   and then not H.Streams (S_Idx).Active
                   and then H.Streams (S_Idx).Req_Body_Idx = 0
                   and then H.Streams (S_Idx).Resp_Body_Idx = 0;
@@ -294,6 +297,7 @@ is
           Post => Core_Well_Formed (H)
                   and then Reply_Queue_Valid (Q)
                   and then H.State = HTTP_Client_Logic.H2C_Unused
+                  and then not H.Use_TLS
                   and then Active_Stream_Count (H) = 0;
 
    --  Queues a single pending stream's HEADERS + optional DATA frames.
@@ -305,7 +309,15 @@ is
       Now_S   : Interfaces.Integer_64;
       Actions : out H2_Step_Actions)
      with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
-          Post => Core_Well_Formed (H) and then Reply_Queue_Valid (Q);
+          Post => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then (H.State = H.State'Old
+                            or else (H.State'Old in
+                                       HTTP_Client_Logic.H2C_Open
+                                       | HTTP_Client_Logic.H2C_Draining
+                                     and then H.State =
+                                       HTTP_Client_Logic.H2C_Draining));
 
    --  Transitions H into H2C_Open, initializes HTTP/2 client preface +
    --  SETTINGS, and queues all waiting streams.
@@ -316,7 +328,16 @@ is
       Now_S   : Interfaces.Integer_64;
       Actions : out H2_Step_Actions)
      with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
-          Post => Core_Well_Formed (H) and then Reply_Queue_Valid (Q);
+          Post => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then (if not Actions.Need_Fail_Conn then
+                              H.State in HTTP_Client_Logic.H2C_Open
+                                       | HTTP_Client_Logic.H2C_Draining
+                            else
+                              H.State in H.State'Old
+                                       | HTTP_Client_Logic.H2C_Open
+                                       | HTTP_Client_Logic.H2C_Draining);
 
    --  Appends inbound network bytes into H.Rx_Buf.
    procedure Append_Rx_Bytes
@@ -326,7 +347,9 @@ is
       Overflow : out Boolean)
      with Pre  => Core_Well_Formed (H)
                   and then Data_Len <= Data'Length,
-          Post => Core_Well_Formed (H);
+          Post => Core_Well_Formed (H)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old;
 
    --  Processes all complete HTTP/2 frames buffered in H.Rx_Buf, updating
    --  streams, Body_Pool, Reply_Queue, WINDOW_UPDATEs, and GOAWAY draining.
@@ -336,8 +359,15 @@ is
       Q       : in out Reply_Queue_State;
       Now_S   : Interfaces.Integer_64;
       Actions : out H2_Step_Actions)
-     with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
-          Post => Core_Well_Formed (H) and then Reply_Queue_Valid (Q);
+     with Pre  => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.State in HTTP_Client_Logic.H2C_Open
+                                    | HTTP_Client_Logic.H2C_Draining,
+          Post => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State in HTTP_Client_Logic.H2C_Open
+                                    | HTTP_Client_Logic.H2C_Draining;
 
    --  Cancels matching stream(s) on H, queuing RST_STREAM and freeing buffers.
    procedure Cancel_Streams
@@ -348,7 +378,9 @@ is
       Stream_ID : HTTP2.Types.Non_Zero_Stream_ID;
       Need_Tx   : out Boolean)
      with Pre  => Core_Well_Formed (H),
-          Post => Core_Well_Formed (H);
+          Post => Core_Well_Formed (H)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old;
 
    --  Sweeps expired stream deadlines and idle connection TTL on H.
    procedure Sweep_Timeouts
@@ -359,7 +391,10 @@ is
       Now_S   : Interfaces.Integer_64;
       Actions : out H2_Step_Actions)
      with Pre  => Core_Well_Formed (H) and then Reply_Queue_Valid (Q),
-          Post => Core_Well_Formed (H) and then Reply_Queue_Valid (Q);
+          Post => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old;
 
    --  Initializes a stream slot for a newly submitted request.
    procedure Init_Stream_Slot
@@ -378,6 +413,8 @@ is
                   and then Req_Body_Len <=
                     HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes,
           Post => Core_Well_Formed (H)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old
                   and then H.Streams (S_Idx).Active
                   and then H.Streams (S_Idx).Queued;
 
@@ -390,6 +427,31 @@ is
       CA_File : String;
       Now_S   : Interfaces.Integer_64)
      with Pre  => Core_Well_Formed (H) and then CA_File'Length <= Max_CA_Len,
-          Post => Core_Well_Formed (H);
+          Post => Core_Well_Formed (H)
+                  and then H.State = HTTP_Client_Logic.H2C_Unused
+                  and then H.Use_TLS = Use_TLS;
+
+   --  Transitions H into a non-Open handshake/connect state preserving
+   --  Core_Well_Formed.
+   procedure Set_Pre_Open_State
+     (H     : in out H2_Conn_Core;
+      State : HTTP_Client_Logic.H2_Conn_State)
+     with Pre  => Core_Well_Formed (H)
+                  and then State not in HTTP_Client_Logic.H2C_Open
+                                      | HTTP_Client_Logic.H2C_Draining,
+          Post => Core_Well_Formed (H)
+                  and then H.State = State
+                  and then H.Use_TLS = H.Use_TLS'Old;
+
+   --  Advances Tx_Sent after a non-blocking write, resetting Tx_Len/Tx_Sent
+   --  to 0 once all buffered bytes are flushed.
+   procedure Advance_Tx_Sent
+     (H    : in out H2_Conn_Core;
+      Sent : Natural)
+     with Pre  => Core_Well_Formed (H)
+                  and then Sent <= H.Tx_Len - H.Tx_Sent,
+          Post => Core_Well_Formed (H)
+                  and then H.State = H.State'Old
+                  and then H.Use_TLS = H.Use_TLS'Old;
 
 end HTTP2_Webserver.H2_Pool_Machine;

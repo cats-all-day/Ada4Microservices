@@ -10,6 +10,11 @@ is
    use HTTP2_Webserver.HTTP_Client_Logic;
    use type HTTP_Client.Types.Client_Status;
 
+   function Core_Well_Formed (H : H2_Conn_Core) return Boolean
+   is (H.Tx_Sent <= H.Tx_Len
+       and then (if H.State in H2C_Open | H2C_Draining
+                 then HTTP2.Connection.Connection_Valid (H.Conn)));
+
    procedure Copy_Field_List_Compact
      (Src : HTTP2.HPACK.Field_List;
       Dst : in out HTTP2.HPACK.Field_List)
@@ -461,6 +466,8 @@ is
       for I in H2_Stream_Index loop
          pragma Loop_Invariant (Core_Well_Formed (H));
          pragma Loop_Invariant (Reply_Queue_Valid (Q));
+         pragma Loop_Invariant (H.Use_TLS = H.Use_TLS'Loop_Entry);
+         pragma Loop_Invariant (H.State in H2C_Open | H2C_Draining);
          exit when H.State /= H2C_Open;
          if H.Streams (I).Active and then H.Streams (I).Queued then
             Queue_Stream_Request (H, I, Pool, Q, Now_S, Sub_Act);
@@ -538,7 +545,10 @@ is
                   and then H.State in H2C_Open | H2C_Draining
                   and then P_First <= H2_Rx_Buf_Cap + 1
                   and then Pay_Len <= H2_Rx_Buf_Cap - (P_First - 1),
-          Post => Core_Well_Formed (H) and then Reply_Queue_Valid (Q);
+          Post => Core_Well_Formed (H)
+                  and then Reply_Queue_Valid (Q)
+                  and then H.Use_TLS = H.Use_TLS'Old
+                  and then H.State = H.State'Old;
 
    procedure Handle_Data_Frame
      (H         : in out H2_Conn_Core;
@@ -636,6 +646,8 @@ is
       loop
          pragma Loop_Invariant (Core_Well_Formed (H));
          pragma Loop_Invariant (Reply_Queue_Valid (Q));
+         pragma Loop_Invariant (H.Use_TLS = H.Use_TLS'Loop_Entry);
+         pragma Loop_Invariant (H.State in H2C_Open | H2C_Draining);
          pragma Loop_Invariant (Pos <= H.Rx_Len);
 
          Hdr := HTTP2.Frames.Decode_Header
@@ -758,6 +770,8 @@ is
                   for I in H2_Stream_Index loop
                      pragma Loop_Invariant (Core_Well_Formed (H));
                      pragma Loop_Invariant (Reply_Queue_Valid (Q));
+                     pragma Loop_Invariant (H.Use_TLS = H.Use_TLS'Loop_Entry);
+                     pragma Loop_Invariant (H.State = H2C_Draining);
                      if H.Streams (I).Active
                        and then (H.Streams (I).Queued
                                  or else HTTP2.Types.Stream_ID
@@ -819,6 +833,8 @@ is
       end if;
       for J in H2_Stream_Index loop
          pragma Loop_Invariant (Core_Well_Formed (H));
+         pragma Loop_Invariant (H.Use_TLS = H.Use_TLS'Loop_Entry);
+         pragma Loop_Invariant (H.State = H.State'Loop_Entry);
          if H.Streams (J).Active
            and then H.Streams (J).HTTP_Conn = HTTP_Conn
            and then (not Match_SID
@@ -864,6 +880,8 @@ is
       for J in H2_Stream_Index loop
          pragma Loop_Invariant (Core_Well_Formed (H));
          pragma Loop_Invariant (Reply_Queue_Valid (Q));
+         pragma Loop_Invariant (H.Use_TLS = H.Use_TLS'Loop_Entry);
+         pragma Loop_Invariant (H.State = H.State'Loop_Entry);
          if H.Streams (J).Active
            and then Server_Logic.Is_Deadline_Expired
                       (True, Now_Ms, H.Streams (J).Deadline_Ms)
@@ -948,6 +966,7 @@ is
       Now_S   : Interfaces.Integer_64)
    is
    begin
+      H.State          := H2C_Unused;
       H.Host           := Host;
       H.Port           := Port;
       H.Use_TLS        := Use_TLS;
@@ -962,5 +981,25 @@ is
       H.Next_Stream_ID := 1;
       H.Last_Used      := Now_S;
    end Init_New_Conn_Core;
+
+   procedure Set_Pre_Open_State
+     (H     : in out H2_Conn_Core;
+      State : HTTP_Client_Logic.H2_Conn_State)
+   is
+   begin
+      H.State := State;
+   end Set_Pre_Open_State;
+
+   procedure Advance_Tx_Sent
+     (H    : in out H2_Conn_Core;
+      Sent : Natural)
+   is
+   begin
+      H.Tx_Sent := H.Tx_Sent + Sent;
+      if H.Tx_Sent >= H.Tx_Len then
+         H.Tx_Len  := 0;
+         H.Tx_Sent := 0;
+      end if;
+   end Advance_Tx_Sent;
 
 end HTTP2_Webserver.H2_Pool_Machine;

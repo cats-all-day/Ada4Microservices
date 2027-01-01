@@ -1274,3 +1274,160 @@ fix cycle is recorded here before modifying code.
   - `http2_webserver.gpr`: **12,700 / 12,700 checks proved** (0 unproved, 0 justified, 0 warnings).
   - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **12,869 / 12,869 checks proved** (0 unproved, 0 justified, 0 warnings).
 - **Unit & Live `h2c` Tests (`alr -n test`):** **ALL TESTS PASSED**.
+
+### Iteration 13 (v10) — `HTTP2_Webserver.POSIX`, `DNS_Local`, `Logger` SPARK Gold
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_local.adb http2_webserver-posix.ads http2_webserver-logger.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_webserver-posix.ads:55`: `high: range check might fail, cannot prove lower bound for Mask / Flag` (`e.g. when Mask = -1`)
+  - `http2_webserver-dns_local.adb:769`: `medium: overflow check might fail, cannot prove upper bound for Output'First + Pos`
+  - `http2_webserver-logger.adb:32,47`: `warning: "Buf" / "Len" is set by "Write_Line" but not used after the call`
+- **Counterexample (if any):** `Mask = -1`, `Flag = -1` (signed `Interfaces.C.short` converted to `Unsigned_16`).
+- **Diagnosis:** Converting signed `Interfaces.C.short` to `Unsigned_16` fails on negative values (`'Mod` is required for bit-preserving modular conversion); `Output'First + Pos - 1` can overflow `Integer` before subtracting 1 when `Output'Last = Integer'Last`; `Write_Line` took `Buf`/`Len` as `in out` unnecessarily.
+- **Fix / Diff Summary:** Used `Interfaces.Unsigned_16'Mod (Mask)` and `'Mod (Flag)` in `POSIX.Event_Set`; parenthesized `Output'First + (Pos - 1)` in `DNS_Local.Format_IPv4_Network_Order`; changed `Logger.Write_Line` to take `in` parameters with a local buffer copy for the trailing LF.
+- **Outcome:** Pending re-run.
+
+### Iteration 14 (v10) — `HTTP2_Webserver.PG_Driver` SPARK Gold Legality & Flow
+- **Gate:** `gnatprove` (`-u http2_webserver-pg_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_webserver-pg_driver.adb:244,565,1425,1473`: `error: renamed index cannot depend on variable input [E0007]`
+  - `http2_webserver-pg_driver.adb:900`: `warning: "WBlock" is set by "Read_DNS_Non_Blocking" but not used after the call`
+  - `http2_webserver-pg_driver.adb:1091`: `warning: initialization of "Seed_Buf" has no effect`
+  - `http2_webserver-pg_driver.ads:227`: `warning: "Drv" is not modified, parameter type could be rewritten as 'access constant Driver_State'`
+- **Counterexample (if any):** N/A (SPARK legality & flow checks)
+- **Diagnosis:** SPARK forbids `renames` whose array index is a mutable variable; `WBlock` wasn't checked before `Got > 0`; `Seed_Buf` was overwritten by `out` param `Read_Random_Bytes`; `Append_Poll_FDs` only reads `Drv`.
+- **Fix / Diff Summary:** Bound constant indices before renaming (or indexed directly), checked `not WBlock and then Got > 0`, removed redundant `Seed_Buf` initializer, and changed `Append_Poll_FDs`'s `Drv` parameter to `access constant Driver_State`.
+- **Outcome:** Pending re-run.
+
+### Iteration 15 (v10) — `HTTP2_Webserver.PG_Driver` Proof Timeout Diagnosis & Encapsulation
+- **Gate:** `gnatprove` (`-u http2_webserver-pg_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - 15 `medium` timeouts on `cannot prove HTTP2_Webserver.PG_Core.Core_Valid (Drv.Core)` (`in inlined expression function body at http2_webserver-pg_driver.ads:361`), plus 2 `FD >= 0` checks at lines 531 and 900, 1 `Rx_Len + N_Read` range check at line 1704, and 1 warning at `pg_driver.ads:206` (`Drv` could be `access constant Driver_State`).
+- **Counterexample (if any):** N/A (SMT solver timeout/memory limit — 28m49s)
+- **Diagnosis:** `PG_Core.Core_Valid` was an expression function in `pg_core.ads`, causing GNATprove to inline the full quantified `PG_Pooler.Pool.Pool_Invariant` into every `PG_Driver` VC whenever any field of `Drv.all` was updated. Additionally, `PG_Driver` mutated `Drv.Core.Backends (B_Idx)` fields (`State`, `Rx_Len`, `Tx_Len`, `Rx_Buf`) directly instead of through `PG_Core` helpers, and passed a slice of `Drv.Core.Backends (B_Idx).Rx_Buf` directly as an `out` parameter to `POSIX.Read_PG_Non_Blocking`.
+- **Fix / Diff Summary:** Moved `PG_Core.Core_Valid` body to `pg_core.adb` (keeping its exact mathematical definition `PG_Pooler.Pool.Pool_Invariant (Core.Pool)` proved inside `PG_Core`, while keeping it opaque to callers); added `Set_Backend_State`, `Reset_Backend_Buffers`, and `Append_Backend_Rx` to `PG_Core` with `Pre`/`Post => Core_Valid (Core)`; read socket data into a local `Rx_Chunk` buffer before calling `PG_Core.Append_Backend_Rx`; bound local `UDP_FD` / `TCP_FD` constants before socket calls; changed `Peek_Completed_Reply_Meta` `Drv` parameter to `access constant Driver_State`.
+- **Outcome:** Pending re-run.
+
+### Iteration 16 (v10) — `HTTP2_Webserver.PG_Driver` Record-Field Splitting (`in out Driver_State`)
+- **Gate:** `gnatprove` (`-u http2_webserver-pg_core.adb http2_webserver-pg_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `PG_Core`: 100% proved (0 unproved, 0 warnings).
+  - `PG_Driver`: 0 warnings, 0 runtime/bounds checks remaining; 18 `medium` SMT timeouts on `Core_Valid (Drv.Core)` / `Slots_Well_Formed (Drv.DNS_State)`, 1 `Config_Valid (Pool)` in `Readiness`, 1 `"Rx_Chunk" might not be initialized` at line 1712, and 2 `Core_Valid` postconditions after `Consume_Completed_Reply`.
+- **Counterexample (if any):** N/A (SMT timeout — 33m7s)
+- **Diagnosis:** Passing `Drv : Driver_Access` (`access Driver_State`) to all `PG_Driver` subprograms disables GNATprove/Why3 record-field splitting, forcing the SMT solver to model every single-field update as a monolithic update of the entire 13-field `Driver_State` record behind the pointer. Additionally, `PG_Driver.Readiness` needed `PG_Core` to see `Pool_Invariant`, `Consume_Completed_Reply` mutated `Drv.Core.Reply_Q`/`Resp_Pool` directly, and `Rx_Chunk` lacked an initializer.
+- **Fix / Diff Summary:** Added `PG_Core.Compute_Readiness` and `PG_Core.Consume_Completed_Reply_Core`; initialized `Rx_Chunk := [others => 0]`; refactored all `PG_Driver` logic to operate on `S : in out Driver_State` (enabling full Why3 record-field splitting) with 1-line `Drv.all` delegation in the public `Driver_Access` wrappers.
+- **Outcome:** Pending re-run.
+
+### Iteration 17 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Flow & Anti-Aliasing Cleanup
+- **Gate:** `gnatprove` (`-u http2_webserver-h2_pool_machine.adb http2_webserver-http_client_driver.adb --no-subprojects --mode=flow --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - 9 `high: formal parameters "Drv" and "Host" are aliased (SPARK RM 6.4.2)` on `Invalidate_DNS (Drv, Drv.*.Host)`
+  - 4 `high: formal parameters "Drv" and "Idx" are aliased (SPARK RM 6.4.2)` on `Alloc_Body_Buf` / `Free_Body_Buf`
+  - 2 `low: unused global "POSIX.Monotonic_Clock"` on `Cancel_For_Stream` / `Cancel_For_HTTP_Connection`
+  - 6 flow warnings (dead-store after `Close`/`Free_Body_Buf`/`Enqueue_Success_Reply_Direct`/`H2_Submit_To_Pool`, redundant initializers on `CA_Copy`/`Rand_Raw`).
+- **Counterexample (if any):** N/A (SPARK flow & anti-aliasing checks)
+- **Diagnosis:** Passing the whole `Drv : in out Driver_State` alongside a subcomponent of `Drv` (`Host`, `Req_Body_Idx`, `Resp_Body_Idx`) violated SPARK RM 6.4.2 anti-aliasing; `Invalidate_DNS` only needs `Drv.DNS_Cache`, `Park_Idle_Conn` only needs `Drv.Idle_Pool`, and `Alloc_Body_Buf`/`Free_Body_Buf` only need `Drv.Body_Pool`.
+- **Fix / Diff Summary:** Narrowed `Invalidate_DNS` to take `DNS_Cache : in out DNS_Cache_Table.Cache_Table`, `Park_Idle_Conn` to take `Idle_Pool : in out Idle_Conn_Array`, called `H2_Pool_Machine.Alloc_Body_Buf`/`Free_Body_Buf` directly on `Drv.Body_Pool`, removed unused `POSIX.Monotonic_Clock` global from `Cancel_For_*`, removed redundant `Init_Session` after `Close` in `Close_Idle_Entry`, and simplified `CA_Copy`/`Rand_Raw`/body-index handoff.
+- **Outcome:** Pending re-run.
+
+### Iteration 18 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Framing Postconditions & Proof Fixes
+- **Gate:** `gnatprove` (`-u http2_webserver-h2_pool_machine.adb http2_webserver-http_client_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `H2_Pool_Machine`: 100% proved.
+  - `HTTP_Client_Driver`: 0 warnings; `H2_Slot_Valid` / `Outbound_Slot_Valid` timeouts/failures from inlined `Core_Well_Formed` and missing `Use_TLS`/`State` frame postconditions in `H2_Pool_Machine` plus missing `not Use_TLS => State (TLS_Sess) = State_Closed` invariant; 3 `Unbracket_Host` missing `Is_Valid_Host` guards (lines 819, 1296, 1846); 2 `Reply_Q.Head` array index checks (`ads:441`, `adb:3062`); 4 counting loop invariants (`Count <= I - 1`); `Pop_Idle_Conn` missing `Use_TLS` equality guard (lines 57, 465) and whole-`Drv` framing (line 2794).
+- **Counterexample (if any):** N/A (proof framing & missing guards)
+- **Diagnosis:** Inlining `H2_Pool_Machine.Core_Well_Formed` expanded `HTTP2.Connection.Connection_Valid` into every quantified `State_Valid` VC; `H2_Pool_Machine` mutators lacked `H.Use_TLS = H.Use_TLS'Old` and `H.State` transition postconditions; `Outbound_Slot_Valid`/`H2_Slot_Valid` did not record `not Use_TLS => State (TLS_Sess) = State_Closed`; `Pop_Idle_Conn` took whole `Drv` instead of `Drv.Idle_Pool`; counting loops used constant upper bounds instead of `I - 1`; `Unbracket_Host` and `Reply_Q.Head` needed explicit guards.
+- **Fix / Diff Summary:** Moved `H2_Pool_Machine.Core_Well_Formed` body to `h2_pool_machine.adb` and added `Use_TLS`/`State` frame postconditions to `H2_Pool_Machine` specs; added `if not Use_TLS then State (TLS_Sess) = State_Closed` to `Outbound_Slot_Valid`/`H2_Slot_Valid`; narrowed `Pop_Idle_Conn` to `Idle_Pool : in out Idle_Conn_Array` with explicit `Use_TLS` match; added `Is_Valid_Host` guards before `Unbracket_Host`, `Head in 1 .. Max_Reply_Cap` guards on `Reply_Q.Head`, and inductive `I - 1` loop invariants.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 19 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` TLS Invariant Strengthening & Single-Slot Helpers
+- **Gate:** `gnatprove` (`-u http2_webserver-http_client_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `H2_Pool_Machine`: 100% proved (0 unproved, 0 warnings).
+  - `HTTP_Client_Driver` (`--mode=flow`): 0 errors, 0 warnings.
+  - `HTTP_Client_Driver` (`--level=2 --mode=all`): 22 `medium` checks remaining (down from 51), 0 runtime/flow/warning issues:
+    - 4 TLS handshake checks (`adb:1272, 1288, 1840, 1845` + `adb:222` `Drive_TLS_Handshake` postcondition): `cannot prove State (S) = State_Handshaking` / `State (TLS_Sess) = State_Closed`.
+    - 18 prover time/memory limit timeouts on `State_Valid` / `Outbound_Slot_Valid` / `H2_Slot_Valid` / `Slots_Well_Formed` in `Close_Slot` (`adb:98`), `Start_Slot_DNS_Attempt` (`adb:136`), `Step_DNS_TCP` (`adb:175, 1121, 1126, 1137`), `Try_Flush_Tx` (`adb:259`), `H2_Fail_Conn` (`adb:300`), `H2_Enter_Open` (`adb:338`), `H2_Submit_To_Pool` (`adb:408, 2256`), `Drive_Exchange_Read` (`adb:1592, 1651`), `Submit_Request_State` (`adb:2709, 2812, 2818`), and `Initialize` (`ads:179`).
+- **Counterexample (if any):** N/A (`Outbound_Slot_Valid` and `H2_Slot_Valid` allowed `Use_TLS = False` while `State = Slot_TLS_Handshaking` / `H2C_TLS_Handshaking`; remaining 18 checks hit SMT time/memory limits).
+- **Diagnosis:**
+  1. `Outbound_Slot_Valid` and `H2_Slot_Valid` lacked `(if State = *_TLS_Handshaking then Use_TLS)`, so `Drive_TLS_Handshake` and `H2_Drive_TLS_Handshake` could not rule out `Use_TLS = False`.
+  2. Multi-field mutations directly on array elements (`Drv.Slots (Slot_Idx).Field := ...` 15-25 times in `Close_Slot`, `Submit_Request_State`, `H2_Close_Conn_Transport`, `H2_Submit_To_Pool`) generated deep nested functional array-of-record updates inside quantified `State_Valid` VCs, and local `Fail_Sub_TCP` in `Step_DNS_TCP` lacked a `Pre`/`Post` contract and was inlined 3 times by GNATprove.
+- **Fix / Diff Summary:** Strengthened `Outbound_Slot_Valid` and `H2_Slot_Valid` with `*_TLS_Handshaking => Use_TLS`; extracted single-record helpers (`Reset_Outbound_Slot`, `Reset_H2_Conn_Entry`, `Init_H2_Conn_Entry`, `Init_Slot_For_DNS`, `Init_Slot_For_Connect`) taking `in out Outbound_Slot` / `in out H2_Pool_Conn` to collapse nested array updates into single element updates with record-field splitting; added explicit contract to `Fail_Sub_TCP` in `Step_DNS_TCP`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 20 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Final 5 Prover Timeouts
+- **Gate:** `gnatprove` (`-u http2_webserver-http_client_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - 17 of 22 checks from Iteration 19 proved (all 4 TLS handshake checks, `Close_Slot`, `Step_DNS_TCP`, `Drive_TLS_Handshake`, `Drive_Exchange_Read`, `H2_Enter_Open`, `Consume_Completed_Reply`, `Submit_Request_State` DNS/Connect).
+  - 5 `medium` prover time/memory limit timeouts remaining:
+    - `http2_webserver-http_client_driver.adb:136:21` (`Start_Slot_DNS_Attempt` `Post => State_Valid (Drv)`)
+    - `http2_webserver-http_client_driver.adb:259:21` (`Try_Flush_Tx` `Post => State_Valid (Drv)`)
+    - `http2_webserver-http_client_driver.adb:300:21` (`H2_Fail_Conn` `Post => State_Valid (Drv)`)
+    - `http2_webserver-http_client_driver.adb:408:21` (`H2_Submit_To_Pool` `Post => State_Valid (Drv)`)
+    - `http2_webserver-http_client_driver.adb:3018:16` (`Submit_Request_State` call to `Begin_Protocol_Exchange`)
+- **Counterexample (if any):** N/A (all 5 are SMT solver time/memory limits).
+- **Diagnosis:**
+  - `Start_Slot_DNS_Attempt` called whole-`Drv` `Ensure_DNS_UDP_Socket` inside a loop while mutating `Drv.Slots (Slot_Idx).DNS_Job`.
+  - `Try_Flush_Tx` mutated multiple fields of `Drv.Slots (Slot_Idx)` inside a `while` loop.
+  - `H2_Fail_Conn` and `H2_Submit_To_Pool` called whole-`Drv` `H2_Close_Conn_Transport` instead of single-entry `Reset_H2_Conn_Entry`.
+  - `Submit_Request_State` mutated 3 fields of `Drv.Slots (Slot_I)` directly before `Begin_Protocol_Exchange` after `Pop_Idle_Conn`.
+- **Fix / Diff Summary:** Narrowed `Ensure_DNS_UDP_Socket` to `(NS_List, Search, UDP_FDs)` and extracted `Run_Slot_DNS_Attempt` on `S : in out Outbound_Slot`; extracted `Flush_Slot_Tx_Step` on `S : in out Outbound_Slot` for `Try_Flush_Tx`; called `Reset_H2_Conn_Entry` directly in `H2_Fail_Conn` and `H2_Submit_To_Pool`; extracted `Attach_Idle_Conn_To_Slot` on `S : in out Outbound_Slot` for `Submit_Request_State`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 21 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Final 4 Checks + 1 Warning
+- **Gate:** `gnatprove` (`-u http2_webserver-http_client_driver.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `Start_Slot_DNS_Attempt`, `Try_Flush_Tx`, and `Submit_Request_State` all proved.
+  - 4 `medium` checks + 1 `warning` remaining:
+    - `http2_webserver-http_client_driver.adb:1528:14`: `warning: unused assignment` (`Result := Flush_Done;`)
+    - `http2_webserver-http_client_driver.adb:668:21`: `Run_Slot_DNS_Attempt` `Post => Outbound_Slot_Valid (S)` (`Prepare_UDP_Attempt` modifies `S.DNS_Job`)
+    - `http2_webserver-http_client_driver.adb:302:21`: `H2_Fail_Conn` `Post => State_Valid (Drv)` (prover time limit on `H2_Slot_Valid`)
+    - `http2_webserver-http_client_driver.adb:410:21`: `H2_Submit_To_Pool` `Post => State_Valid (Drv)` (prover time limit on `H2_Slot_Valid`)
+    - `http2_webserver-http_client_driver.adb:1772:16`: `Drive_Exchange_Read` call to `Complete_Slot_Success` (prover time/memory limit on `Outbound_Slot_Valid`)
+- **Counterexample (if any):** N/A (1 dead store + 4 prover timeouts).
+- **Diagnosis:**
+  - `Flush_Slot_Tx_Loop` initialized `Result := Flush_Done;` before every exit path overwrote `Result`.
+  - `Run_Slot_DNS_Attempt` took `S : in out Outbound_Slot` even though it only modifies `S.DNS_Job` and `S.DNS_TCP_FDs`.
+  - `H2_Fail_Conn` updated `Drv.H2_Pool (H_Idx)` twice (`Fail_All_Streams_And_Reset` then `Reset_H2_Conn_Entry`).
+  - `H2_Submit_To_Pool` and `Drive_Exchange_Read` performed multiple sequential updates to `Drv.H2_Pool (H_Idx)` / `Drv.Slots (Slot_Idx)` without intermediate single-record helpers.
+- **Fix / Diff Summary:** Removed dead assignment in `Flush_Slot_Tx_Loop`; narrowed `Run_Slot_DNS_Attempt` to take `DNS_Job` and `DNS_TCP_FDs` directly; merged `Fail_All_Streams_And_Reset` + `Reset_H2_Conn_Entry` into `Fail_And_Reset_H2_Conn_Entry` for `H2_Fail_Conn`; extracted `Feed_Slot_Response_Chunk` for `Drive_Exchange_Read` and `Prepare_H2_Stream_In_Slot` / explicit `H2_Slot_Valid` assertions for `H2_Submit_To_Pool`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 22 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Targeted Subprogram Splits (`H2_Submit_To_Pool` & `Drive_Exchange_Read`)
+- **Gate:** `gnatprove` (`--limit-subp` on `H2_Fail_Conn`, `H2_Submit_To_Pool`, `Drive_Exchange_Read`)
+- **Check / Message:**
+  - `H2_Fail_Conn`: PASS (46 s, 0 unproved).
+  - `H2_Submit_To_Pool`: `H2_Slot_Valid` proved; 1 timeout remaining at `adb:410:21` (`Post => State_Valid (Drv)` -> `Outbound_Slot_Valid`).
+  - `Drive_Exchange_Read`: `Complete_Slot_Success` proved; 1 timeout remaining at `adb:1817:16` (`Complete_Slot_Error` -> `Outbound_Slot_Valid`).
+- **Counterexample (if any):** N/A (SMT time/memory limits on multi-branch procedures).
+- **Diagnosis:** `H2_Submit_To_Pool` combines slot-selection/eviction, body allocation, reused-stream dispatch, and new-connection initialization in one 130-line multi-return procedure; `Drive_Exchange_Read` combines TLS/cleartext transport reading, EOF retry, response feeding, and control-frame flushing inside a single loop body.
+- **Fix / Diff Summary:** Extracted `H2_Select_Pool_Slot` (operating solely on `Drv.H2_Pool` and `Drv.Body_Pool`) out of `H2_Submit_To_Pool`, and extracted `Read_Slot_Transport_Chunk` (operating solely on `S : in out Outbound_Slot`) out of `Drive_Exchange_Read`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 23 (v10) — `HTTP2_Webserver.HTTP_Client_Driver` Final 2 Checks (`Feed_Slot_Response_Chunk` & `H2_Try_Flush_Tx`)
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on` across full `http2_webserver` crate)
+- **Check / Message:**
+  - `H2_Submit_To_Pool` and `Drive_Exchange_Read`: PASS.
+  - 2 `medium` checks remaining across the entire `http2_webserver` crate:
+    - `http2_webserver-http_client_driver.adb:1682:26` (`Feed_Slot_Response_Chunk`): `precondition might fail, cannot prove Input'Length <= 16_384`
+    - `http2_webserver-http_client_driver.adb:302:21` (`H2_Try_Flush_Tx`): `postcondition might fail, cannot prove H2_Slot_Valid (S.H2_Pool (I))` (prover time limit)
+- **Counterexample (if any):** N/A (`Feed_Slot_Response_Chunk` omitted `Input'Length <= 16_384` in its `Pre`; `H2_Try_Flush_Tx` mutated `Drv.H2_Pool (H_Idx)` inside a `while` loop).
+- **Diagnosis:** `Feed_Slot_Response_Chunk` calls `HTTP_Client.Session.Feed_Response` which requires `Input'Length <= 16_384` (already guaranteed by caller `Rx_Buf (1 .. N_Read)`); `H2_Try_Flush_Tx` had the same loop-over-array-element pattern fixed in `Try_Flush_Tx`.
+- **Fix / Diff Summary:** Added `and then Input'Length <= 16_384` to `Feed_Slot_Response_Chunk`'s `Pre`; extracted `Flush_H2_Conn_Tx_Loop` operating on `H : in out H2_Conn_Slot` out of `H2_Try_Flush_Tx`.
+- **Outcome:** Pending re-run.
+
+
+### Milestone (v10) — Tier 1 & Tier 2 `SPARK_Mode => Off` Hardening Complete (PASS)
+- **Changes:**
+  - **Tier 1B (`HTTP2_Webserver.Env_Logic`):** Extracted pure configuration parsing (`Apply_Env_Var`, `Apply_CLI_Option`) from `HTTP2_Webserver.Env` into `Pure, SPARK_Mode => On` `HTTP2_Webserver.Env_Logic` (`http2_webserver-env_logic.ads/.adb`), leaving `http2_webserver-env.adb` as a thin `Ada.Environment_Variables`/`Ada.Command_Line` shell.
+  - **Tier 2A (`POSIX.ads`, `DNS_Local`, `Logger`):** Converted `HTTP2_Webserver.POSIX` spec (`http2_webserver-posix.ads`) to `SPARK_Mode => On` with split external `Abstract_State` (`OS_Runtime` + `Monotonic_Clock` with `Async_Writers` only for legal `Volatile_Function` clock readers) and `Unsigned_16'Mod` in `Event_Set`; extracted `Host_To_Net_16`, `Pack_IPv4_Network_Order`, and `Format_IPv4_Network_Order` into pure `HTTP2_Webserver.DNS_Local`; converted 100% of `HTTP2_Webserver.Logger` (`http2_webserver-logger.ads/.adb`) to `SPARK_Mode => On`.
+  - **Tier 2B (`PG_Core` & `PG_Driver`):** Converted 100% of `HTTP2_Webserver.PG_Driver` (`http2_webserver-pg_driver.ads/.adb`) to `SPARK_Mode => On` using `in out Driver_State` field-splitting wrappers, opaque `PG_Core.Core_Valid`, monotonic-ms reconnect backoff (eliminating `Ada.Real_Time`), and zero-copy SPARK 2022 traversal observer (`Peek_Completed_Reply_Meta` + `Peek_Completed_Reply_Bytes`).
+  - **Tier 2C (`H2_Pool_Machine` & `HTTP_Client_Driver`):** Converted 100% of `HTTP2_Webserver.HTTP_Client_Driver` (`http2_webserver-http_client_driver.ads/.adb`) to `SPARK_Mode => On` using opaque `H2_Pool_Machine.Core_Well_Formed` with `Use_TLS`/`State` frame postconditions, `in out Driver_State` field-splitting wrappers, zero-copy SPARK 2022 traversal observer, transitional `State_Valid_Except_Slot`/`State_Valid_Except_H2` invariants, strengthened `*_TLS_Handshaking => Use_TLS` and `not Use_TLS => State (TLS_Sess) = State_Closed` invariants, single-slot/single-conn helpers (`Reset_Outbound_Slot`, `Reset_H2_Conn_Entry`, `Fail_And_Reset_H2_Conn_Entry`, `Init_H2_Conn_Entry`, `Init_Slot_For_DNS`, `Init_Slot_For_Connect`, `Attach_Idle_Conn_To_Slot`, `Run_Slot_DNS_Attempt`, `Step_Slot_DNS_TCP_IO`, `Flush_Slot_Tx_Loop`, `Flush_H2_Conn_Tx_Loop`, `Read_Slot_Transport_Chunk`, `Feed_Slot_Response_Chunk`, `Append_Slot_Tx_Ctrl`, `H2_Select_Pool_Slot`), and narrowed `Invalidate_DNS`/`Pop_Idle_Conn`/`Park_Idle_Conn` for SPARK RM 6.4.2 anti-aliasing.
+  - Updated `Deliver_DB_Replies` and `Deliver_HTTP_Replies` in `HTTP2_Webserver.Server` to consume the new zero-copy traversal observers.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (8.23 s, 0 warnings/errors).
+- **GNATprove (`alr -n gnatprove -- --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**14,770 / 14,770 checks proved** — 3,469 flow + 11,301 prover checks, 0 unproved, 0 justified, 0 warnings, 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`; max proof time 3 s).
+- **Unit & Live Tests (`alr -n test`):** PASS (`ALL TESTS PASSED`, 32 s, including `Test_Roadmap_V6_Unit_And_Live`, `Test_Roadmap_V7_Unit_And_Live`, `Test_Roadmap_V8_Unit`, `Test_DNS_Local_Unit`, `Test_Hardened_Outbound_DNS`, and `Test_PG_Driver_Non_Blocking_DNS`).

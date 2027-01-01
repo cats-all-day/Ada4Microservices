@@ -18,6 +18,44 @@ is
    use type PG_Pooler.Wire.Frontend_Message_Kind;
    use type PG_Pooler.Types.Client_State;
 
+   function Core_Valid (Core : PG_Core_State) return Boolean
+   is (PG_Pooler.Pool.Pool_Invariant (Core.Pool));
+
+   procedure Set_Backend_State
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index;
+      State : HTTP2_Webserver.PG_Logic.Backend_Slot_State)
+   is
+   begin
+      Core.Backends (B_Idx).State := State;
+   end Set_Backend_State;
+
+   procedure Reset_Backend_Buffers
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index)
+   is
+   begin
+      Core.Backends (B_Idx).Rx_Len := 0;
+      Core.Backends (B_Idx).Tx_Len := 0;
+   end Reset_Backend_Buffers;
+
+   procedure Append_Backend_Rx
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index;
+      Chunk : PG_Wire.Types.Octet_Array;
+      Len   : Natural)
+   is
+      Old_Len : constant PG_Buf_Len_Type := Core.Backends (B_Idx).Rx_Len;
+   begin
+      for I in 1 .. Len loop
+         pragma Loop_Invariant (Core_Valid (Core));
+         pragma Loop_Invariant (Core.Backends (B_Idx).Rx_Len = Old_Len);
+         Core.Backends (B_Idx).Rx_Buf (Old_Len + I) :=
+           Chunk (Chunk'First + (I - 1));
+      end loop;
+      Core.Backends (B_Idx).Rx_Len := Old_Len + Len;
+   end Append_Backend_Rx;
+
    procedure Find_Backend_By_Server
      (Core  : PG_Core_State;
       S_Id  : PG_Pooler.Types.Server_Id;
@@ -1348,5 +1386,26 @@ is
       end loop;
       Core.Reply_Q.Count := 0;
    end Clear_Replies;
+
+   procedure Consume_Completed_Reply_Core (Core : in out PG_Core_State) is
+   begin
+      Consume_Completed_Reply (Core.Reply_Q, Core.Resp_Pool);
+   end Consume_Completed_Reply_Core;
+
+   function Compute_Readiness
+     (Core          : PG_Core_State;
+      Shutting_Down : Boolean;
+      PG_Enabled    : Boolean;
+      Active_HTTP   : Natural;
+      Max_HTTP      : Natural) return HTTP2_Router.Health.Readiness_State
+   is
+   begin
+      return App.Compute_Readiness
+        (Shutting_Down => Shutting_Down,
+         PG_Enabled    => PG_Enabled,
+         Pool          => Core.Pool,
+         Active_HTTP   => Active_HTTP,
+         Max_HTTP      => Max_HTTP);
+   end Compute_Readiness;
 
 end HTTP2_Webserver.PG_Core;

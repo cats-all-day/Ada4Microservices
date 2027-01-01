@@ -1,17 +1,15 @@
---  Implementation of HTTP2_Webserver.PG_Driver (SPARK_Mode => Off).
+--  Implementation of HTTP2_Webserver.PG_Driver (SPARK_Mode => On).
 
 with Interfaces.C;
 with PG_Wire.Frontend;
 with PG_Pooler.Types;
-with HTTP2_Webserver.App;
 with HTTP2_Webserver.Logger;
 with HTTP2_Webserver.Server_Logic;
 with HTTP2_Webserver.HTTP_Client_Logic;
 
 package body HTTP2_Webserver.PG_Driver
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
-   use Ada.Real_Time;
    use Interfaces;
    use HTTP2_Webserver.Config;
    use HTTP2_Webserver.PG_Logic;
@@ -20,90 +18,152 @@ is
    use type DNS_Resolver.Client.Resolver_Action;
    use type POSIX.FD_Type;
 
-   Reconnect_Backoff : constant Time_Span := Milliseconds (500);
+   Reconnect_Backoff_Ms : constant Positive := 500;
 
    function To_Poll_Mask
-     (I : HTTP_Client_Logic.Poll_Interest) return Interfaces.C.short;
+     (I : HTTP_Client_Logic.Poll_Interest) return Interfaces.C.short
+     with Global => null;
 
-   procedure Close_Cancel_Slot (C : in out Cancel_Slot);
+   procedure Close_Cancel_Slot (C : in out Cancel_Slot)
+     with Global => (In_Out => POSIX.OS_Runtime);
 
    procedure Launch_Cancel_Request
-     (Drv   : Driver_Access;
-      B_Idx : Positive);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Step_Cancel_Slot
-     (Drv   : Driver_Access;
-      C_Idx : Positive;
-      Rev   : Interfaces.C.short);
+     (Drv   : in out Driver_State;
+      C_Idx : PG_Core.Backend_Index;
+      Rev   : Interfaces.C.short)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
-   procedure Release_PG_DNS (Drv : Driver_Access);
+   procedure Release_PG_DNS (Drv : in out Driver_State)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Ensure_PG_DNS_UDP_Socket
-     (Drv    : Driver_Access;
+     (Drv    : in out Driver_State;
       NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index;
-      OK     : out Boolean);
+      OK     : out Boolean)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv)
+                    and then (if OK then Drv.DNS_UDP_FDs (NS_Idx) >= 0);
 
    procedure Start_PG_DNS_Attempt
-     (Drv     : Driver_Access;
-      Started : out Boolean);
+     (Drv     : in out Driver_State;
+      Started : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Begin_PG_DNS_TCP
-     (Drv : Driver_Access;
-      QT  : DNS_Resolver.Types.Query_Type);
+     (Drv : in out Driver_State;
+      QT  : DNS_Resolver.Types.Query_Type)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
-   procedure Evaluate_PG_DNS (Drv : Driver_Access);
+   procedure Evaluate_PG_DNS (Drv : in out Driver_State)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Step_PG_DNS_UDP
-     (Drv    : Driver_Access;
-      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index);
+     (Drv    : in out Driver_State;
+      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Step_PG_DNS_TCP
-     (Drv : Driver_Access;
+     (Drv : in out Driver_State;
       QT  : DNS_Resolver.Types.Query_Type;
-      Rev : Interfaces.C.short);
+      Rev : Interfaces.C.short)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Try_Connect_Backend_TCP
-     (Drv   : Driver_Access;
-      B_Idx : Positive);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Flush_Backend_Tx
-     (Drv   : Driver_Access;
-      B_Idx : Positive);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Drop_Backend
-     (Drv                 : Driver_Access;
-      B_Idx               : Positive;
-      Immediate_Reconnect : Boolean := False);
+     (Drv                 : in out Driver_State;
+      B_Idx               : PG_Core.Backend_Index;
+      Immediate_Reconnect : Boolean := False)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Apply_PG_Actions
-     (Drv     : Driver_Access;
-      Actions : PG_Core.PG_Action_Set);
+     (Drv     : in out Driver_State;
+      Actions : PG_Core.PG_Action_Set)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Start_Backend_Connect
-     (Drv   : Driver_Access;
-      B_Idx : Positive);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Send_Startup_Packet
-     (Drv   : Driver_Access;
-      B_Idx : Positive;
-      OK    : out Boolean);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index;
+      OK    : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    procedure Process_Backend_Rx
-     (Drv   : Driver_Access;
-      B_Idx : Positive);
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
    function To_Poll_Mask
      (I : HTTP_Client_Logic.Poll_Interest) return Interfaces.C.short
    is
-      use Interfaces.C;
    begin
       case I is
          when HTTP_Client_Logic.Poll_None       => return 0;
          when HTTP_Client_Logic.Poll_Read       => return POSIX.POLLIN;
          when HTTP_Client_Logic.Poll_Write      => return POSIX.POLLOUT;
          when HTTP_Client_Logic.Poll_Read_Write =>
-            return short (Unsigned_16 (POSIX.POLLIN)
-                          or Unsigned_16 (POSIX.POLLOUT));
+            return 5; --  POLLIN (1) | POLLOUT (4)
       end case;
    end To_Poll_Mask;
 
@@ -117,10 +177,9 @@ is
    end Close_Cancel_Slot;
 
    procedure Launch_Cancel_Request
-     (Drv   : Driver_Access;
-      B_Idx : Positive)
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
    is
-      BC        : PG_Core.Backend_Core renames Drv.Core.Backends (B_Idx);
       Pkt       : Cancel_Packet_Buffer;
       Pkt_Len   : Natural;
       Pkt_OK    : Boolean;
@@ -130,22 +189,23 @@ is
       FD        : POSIX.FD_Type := POSIX.Invalid_FD;
       In_Prog   : Boolean := False;
       Conn_OK   : Boolean := False;
+      Now_Ms    : Unsigned_64;
       Written   : Natural;
       WBlock    : Boolean;
       Wr_OK     : Boolean;
    begin
-      if Drv = null or else not Drv.Enabled then
+      if not Drv.Enabled then
          return;
       end if;
 
       Prepare_Cancel_Packet
-        (Has_Key    => BC.Wire_Sess.Has_Backend_Key,
-         Key        => BC.Wire_Sess.Backend_Key,
-         Version    => BC.Wire_Sess.Negotiated_Version,
+        (Has_Key    => Drv.Core.Backends (B_Idx).Wire_Sess.Has_Backend_Key,
+         Key        => Drv.Core.Backends (B_Idx).Wire_Sess.Backend_Key,
+         Version    => Drv.Core.Backends (B_Idx).Wire_Sess.Negotiated_Version,
          Packet     => Pkt,
          Packet_Len => Pkt_Len,
          OK         => Pkt_OK);
-      if not Pkt_OK then
+      if not Pkt_OK or else Pkt_Len > Cancel_Len_Type'Last then
          return;
       end if;
 
@@ -172,19 +232,20 @@ is
            (Drv.PG_Addrs.Items (1), Drv.Cfg.PG_Port, FD, In_Prog, Conn_OK);
       end if;
 
-      if not Conn_OK or else FD = POSIX.Invalid_FD then
+      if not Conn_OK or else FD < 0 then
          return;
       end if;
 
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       declare
-         C : Cancel_Slot renames Drv.Cancels (Slot_Idx);
+         Idx : constant PG_Core.Backend_Index := Slot_Idx;
+         C   : Cancel_Slot renames Drv.Cancels (Idx);
       begin
          C.FD          := FD;
          C.Packet      := Pkt;
          C.Packet_Len  := Pkt_Len;
          C.Sent        := 0;
-         C.Deadline_Ms := Server_Logic.Compute_Deadline_Ms
-           (Unsigned_64 (POSIX.Current_Monotonic_Ms), 2_000);
+         C.Deadline_Ms := Server_Logic.Compute_Deadline_Ms (Now_Ms, 2_000);
          if In_Prog then
             C.State := Cancel_Connecting;
          else
@@ -201,8 +262,8 @@ is
    end Launch_Cancel_Request;
 
    procedure Step_Cancel_Slot
-     (Drv   : Driver_Access;
-      C_Idx : Positive;
+     (Drv   : in out Driver_State;
+      C_Idx : PG_Core.Backend_Index;
       Rev   : Interfaces.C.short)
    is
       C       : Cancel_Slot renames Drv.Cancels (C_Idx);
@@ -211,7 +272,7 @@ is
       WBlock  : Boolean;
       Wr_OK   : Boolean;
    begin
-      if C.State = Cancel_Unused or else C.FD = POSIX.Invalid_FD then
+      if C.State = Cancel_Unused or else C.FD < 0 then
          return;
       end if;
       if POSIX.Event_Set (Rev, POSIX.POLLERR)
@@ -249,19 +310,19 @@ is
    end Step_Cancel_Slot;
 
    procedure Flush_Backend_Tx
-     (Drv   : Driver_Access;
-      B_Idx : Positive)
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
    is
-      BIO     : Backend_IO_Slot renames Drv.Backend_IO (B_Idx);
       Written : Natural;
       WBlock  : Boolean;
       OK      : Boolean;
    begin
-      while BIO.FD /= POSIX.Invalid_FD
+      while Drv.Backend_IO (B_Idx).FD >= 0
         and then Drv.Core.Backends (B_Idx).Tx_Len > 0
       loop
+         pragma Loop_Invariant (State_Valid (Drv));
          POSIX.Write_PG_Non_Blocking
-           (BIO.FD,
+           (Drv.Backend_IO (B_Idx).FD,
             Drv.Core.Backends (B_Idx).Tx_Buf,
             Drv.Core.Backends (B_Idx).Tx_Len,
             Written, WBlock, OK);
@@ -275,13 +336,13 @@ is
    end Flush_Backend_Tx;
 
    procedure Drop_Backend
-     (Drv                 : Driver_Access;
-      B_Idx               : Positive;
+     (Drv                 : in out Driver_State;
+      B_Idx               : PG_Core.Backend_Index;
       Immediate_Reconnect : Boolean := False)
    is
-      BIO     : Backend_IO_Slot renames Drv.Backend_IO (B_Idx);
       Prev_St : constant Backend_Slot_State :=
         Drv.Core.Backends (B_Idx).State;
+      Now_Ms  : Unsigned_64;
    begin
       if not Drv.Shutting_Down
         and then Prev_St in Slot_Authenticating | Slot_Ready
@@ -291,18 +352,20 @@ is
             "PostgreSQL backend slot disconnected; scheduling reconnect");
       end if;
 
-      POSIX.Close_FD (BIO.FD);
+      POSIX.Close_FD (Drv.Backend_IO (B_Idx).FD);
       PG_Core.Handle_Backend_Dropped (Drv.Core, B_Idx);
       if Immediate_Reconnect and then not Drv.Shutting_Down then
-         BIO.Reconnect_At := Time_First;
+         Drv.Backend_IO (B_Idx).Reconnect_At_Ms := 0;
          Start_Backend_Connect (Drv, B_Idx);
       else
-         BIO.Reconnect_At := Clock + Reconnect_Backoff;
+         Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+         Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+           Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
       end if;
    end Drop_Backend;
 
    procedure Apply_PG_Actions
-     (Drv     : Driver_Access;
+     (Drv     : in out Driver_State;
       Actions : PG_Core.PG_Action_Set)
    is
    begin
@@ -338,6 +401,7 @@ is
       end case;
 
       for B_Idx in PG_Core.Backend_Index loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Actions.Cancel_Backend (B_Idx) then
             Launch_Cancel_Request (Drv, B_Idx);
          end if;
@@ -352,8 +416,8 @@ is
    end Apply_PG_Actions;
 
    procedure Send_Startup_Packet
-     (Drv   : Driver_Access;
-      B_Idx : Positive;
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index;
       OK    : out Boolean)
    is
    begin
@@ -369,11 +433,8 @@ is
       end if;
    end Send_Startup_Packet;
 
-   procedure Release_PG_DNS (Drv : Driver_Access) is
+   procedure Release_PG_DNS (Drv : in out Driver_State) is
    begin
-      if Drv = null then
-         return;
-      end if;
       DNS_Coordinator.Release_Sub_Queries (Drv.DNS_State, Drv.DNS_Job);
       for QT in DNS_Resolver.Types.Query_Type loop
          POSIX.Close_FD (Drv.DNS_TCP_FDs (QT));
@@ -382,22 +443,19 @@ is
    end Release_PG_DNS;
 
    procedure Ensure_PG_DNS_UDP_Socket
-     (Drv    : Driver_Access;
+     (Drv    : in out Driver_State;
       NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index;
       OK     : out Boolean)
    is
    begin
       OK := False;
-      if Drv = null then
-         return;
-      end if;
       if Drv.DNS_NS_List.Count = 0 then
          POSIX.Load_Resolv_Conf (Drv.DNS_NS_List, Drv.DNS_Search);
       end if;
       if NS_Idx > Drv.DNS_NS_List.Count then
          return;
       end if;
-      if Drv.DNS_UDP_FDs (NS_Idx) /= POSIX.Invalid_FD then
+      if Drv.DNS_UDP_FDs (NS_Idx) >= 0 then
          OK := True;
          return;
       end if;
@@ -406,7 +464,7 @@ is
    end Ensure_PG_DNS_UDP_Socket;
 
    procedure Start_PG_DNS_Attempt
-     (Drv     : Driver_Access;
+     (Drv     : in out Driver_State;
       Started : out Boolean)
    is
       Now_Ms    : constant DNS_Resolver.Types.Timestamp_Ms :=
@@ -436,6 +494,7 @@ is
       end if;
 
       loop
+         pragma Loop_Invariant (State_Valid (Drv));
          Ensure_PG_DNS_UDP_Socket (Drv, Drv.DNS_Job.NS_Idx, UDP_OK);
          exit when UDP_OK;
          if Drv.DNS_Job.NS_Idx >= Drv.DNS_NS_List.Count then
@@ -456,20 +515,25 @@ is
          Prepared    => Prepared,
          Any_Ready   => Any_Ready);
 
-      if Any_Ready then
-         for QT in DNS_Resolver.Types.Query_Type loop
-            if Prepared (QT) then
-               POSIX.Send_UDP_Non_Blocking
-                 (Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx),
-                  Packets (QT), Lens (QT), S_OK);
-               if S_OK then
-                  Any_Sent := True;
-               else
-                  DNS_Coordinator.On_UDP_Send_Failed
-                    (Drv.DNS_State, Drv.DNS_Job, QT);
+      if Any_Ready and then Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx) >= 0 then
+         declare
+            UDP_FD : constant POSIX.FD_Type :=
+              Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx);
+         begin
+            for QT in DNS_Resolver.Types.Query_Type loop
+               pragma Loop_Invariant (State_Valid (Drv));
+               if Prepared (QT) then
+                  POSIX.Send_UDP_Non_Blocking
+                    (UDP_FD, Packets (QT), Lens (QT), S_OK);
+                  if S_OK then
+                     Any_Sent := True;
+                  else
+                     DNS_Coordinator.On_UDP_Send_Failed
+                       (Drv.DNS_State, Drv.DNS_Job, QT);
+                  end if;
                end if;
-            end if;
-         end loop;
+            end loop;
+         end;
       end if;
 
       Drv.DNS_Job.Active := Any_Sent;
@@ -477,7 +541,7 @@ is
    end Start_PG_DNS_Attempt;
 
    procedure Begin_PG_DNS_TCP
-     (Drv : Driver_Access;
+     (Drv : in out Driver_State;
       QT  : DNS_Resolver.Types.Query_Type)
    is
       NS_Ep   : POSIX.Resolved_Endpoint := POSIX.Empty_Endpoint;
@@ -493,8 +557,8 @@ is
       end if;
 
       declare
-         NS : DNS_Local.Nameserver_Entry renames
-           Drv.DNS_NS_List.Items (Drv.DNS_Job.NS_Idx);
+         Idx : constant DNS_Local.Nameserver_Index := Drv.DNS_Job.NS_Idx;
+         NS  : DNS_Local.Nameserver_Entry renames Drv.DNS_NS_List.Items (Idx);
       begin
          if NS.Is_IPv6 then
             NS_Ep.Family := POSIX.Family_IPv6;
@@ -521,27 +585,26 @@ is
    end Begin_PG_DNS_TCP;
 
    procedure Try_Connect_Backend_TCP
-     (Drv   : Driver_Access;
-      B_Idx : Positive)
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
    is
-      BIO         : Backend_IO_Slot renames Drv.Backend_IO (B_Idx);
-      BC          : PG_Core.Backend_Core renames Drv.Core.Backends (B_Idx);
       In_Progress : Boolean;
       OK          : Boolean;
+      Now_Ms      : Unsigned_64;
    begin
       if not Drv.Enabled or else Drv.Shutting_Down then
          return;
       end if;
 
-      while BIO.Addr_Idx <= Drv.PG_Addrs.Count loop
+      while Drv.Backend_IO (B_Idx).Addr_Idx <= Drv.PG_Addrs.Count loop
+         pragma Loop_Invariant (State_Valid (Drv));
          POSIX.Connect_Endpoint_Non_Blocking
-           (Drv.PG_Addrs.Items (BIO.Addr_Idx),
-            Drv.Cfg.PG_Port, BIO.FD, In_Progress, OK);
+           (Drv.PG_Addrs.Items (Drv.Backend_IO (B_Idx).Addr_Idx),
+            Drv.Cfg.PG_Port, Drv.Backend_IO (B_Idx).FD, In_Progress, OK);
          if OK then
-            BC.Rx_Len := 0;
-            BC.Tx_Len := 0;
+            PG_Core.Reset_Backend_Buffers (Drv.Core, B_Idx);
             if In_Progress then
-               BC.State := Slot_Connecting;
+               PG_Core.Set_Backend_State (Drv.Core, B_Idx, Slot_Connecting);
             else
                Send_Startup_Packet (Drv, B_Idx, OK);
                if not OK then
@@ -550,21 +613,24 @@ is
             end if;
             return;
          end if;
-         BIO.Addr_Idx := BIO.Addr_Idx + 1;
+         Drv.Backend_IO (B_Idx).Addr_Idx :=
+           Drv.Backend_IO (B_Idx).Addr_Idx + 1;
       end loop;
 
       --  All endpoints failed: invalidate cached addresses and back off.
-      Drv.PG_Addrs       := POSIX.Empty_DNS_List;
-      Drv.PG_Addrs_Exp_S := 0;
-      BC.State           := Slot_Disconnected;
-      BIO.Addr_Idx       := 1;
+      Drv.PG_Addrs                    := POSIX.Empty_DNS_List;
+      Drv.PG_Addrs_Exp_S              := 0;
+      PG_Core.Set_Backend_State (Drv.Core, B_Idx, Slot_Disconnected);
+      Drv.Backend_IO (B_Idx).Addr_Idx := 1;
       Logger.Log_Event
         (Logger.Severity_WARNING, "pg_connect_retry",
          "PostgreSQL backend TCP connect failed; retrying");
-      BIO.Reconnect_At := Clock + Reconnect_Backoff;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+      Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+        Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
    end Try_Connect_Backend_TCP;
 
-   procedure Evaluate_PG_DNS (Drv : Driver_Access) is
+   procedure Evaluate_PG_DNS (Drv : in out Driver_State) is
       Outcome     : HTTP_Client_Logic.DNS_Eval_Outcome;
       Merged      : DNS_Local.Merged_Endpoint_List;
       TTL_S       : Integer_64;
@@ -572,6 +638,7 @@ is
       Addrs       : POSIX.DNS_Address_List := POSIX.Empty_DNS_List;
       Ep          : POSIX.Resolved_Endpoint;
       Now_S       : Integer_64;
+      Now_Ms      : Unsigned_64;
       Started     : Boolean;
    begin
       if not Drv.DNS_Job.Active then
@@ -615,11 +682,16 @@ is
                Addrs.Items (Addrs.Count) := Ep;
             end loop;
 
-            Now_S              := POSIX.Current_Monotonic_Seconds;
-            Drv.PG_Addrs       := Addrs;
-            Drv.PG_Addrs_Exp_S := Now_S + TTL_S;
+            Now_S        := POSIX.Current_Monotonic_Seconds;
+            Drv.PG_Addrs := Addrs;
+            if TTL_S > 0 and then Now_S <= Integer_64'Last - TTL_S then
+               Drv.PG_Addrs_Exp_S := Now_S + TTL_S;
+            else
+               Drv.PG_Addrs_Exp_S := Integer_64'Last;
+            end if;
 
             for I in 1 .. Drv.Cfg.PG_Pool_Size loop
+               pragma Loop_Invariant (State_Valid (Drv));
                if Drv.Core.Backends (I).State = Slot_Resolving_DNS then
                   Drv.Backend_IO (I).Addr_Idx := 1;
                   Try_Connect_Backend_TCP (Drv, I);
@@ -656,16 +728,19 @@ is
       Logger.Log_Event
         (Logger.Severity_WARNING, "pg_connect_retry",
          "PostgreSQL non-blocking DNS resolution failed; retrying");
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Core.Backends (I).State = Slot_Resolving_DNS then
-            Drv.Core.Backends (I).State     := Slot_Disconnected;
-            Drv.Backend_IO (I).Reconnect_At := Clock + Reconnect_Backoff;
+            PG_Core.Set_Backend_State (Drv.Core, I, Slot_Disconnected);
+            Drv.Backend_IO (I).Reconnect_At_Ms :=
+              Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
          end if;
       end loop;
    end Evaluate_PG_DNS;
 
    procedure Step_PG_DNS_UDP
-     (Drv    : Driver_Access;
+     (Drv    : in out Driver_State;
       NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index)
    is
       Dgram         : DNS_Resolver.Types.Octet_Array
@@ -685,14 +760,15 @@ is
       Need_Open_TCP : Boolean;
       Need_Eval     : Boolean;
    begin
-      if Drv = null
-        or else not Drv.DNS_Job.Active
-        or else Drv.DNS_UDP_FDs (NS_Idx) = POSIX.Invalid_FD
+      if not Drv.DNS_Job.Active
+        or else Drv.DNS_UDP_FDs (NS_Idx) < 0
       then
          return;
       end if;
 
       for Round in 1 .. 16 loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         exit when Drv.DNS_UDP_FDs (NS_Idx) < 0;
          POSIX.Recv_UDP_Non_Blocking
            (Drv.DNS_UDP_FDs (NS_Idx), Dgram, Got, WBlock, IO_OK);
          exit when not IO_OK or else WBlock or else Got = 0;
@@ -734,13 +810,11 @@ is
    end Step_PG_DNS_UDP;
 
    procedure Step_PG_DNS_TCP
-     (Drv : Driver_Access;
+     (Drv : in out Driver_State;
       QT  : DNS_Resolver.Types.Query_Type;
       Rev : Interfaces.C.short)
    is
       use type DNS_Coordinator.DNS_Sub_State;
-      Sub            : DNS_Coordinator.DNS_Sub_Core renames
-        Drv.DNS_Job.Subs (QT);
       Conn_OK        : Boolean;
       Sent           : Natural;
       Got            : Natural;
@@ -752,7 +826,12 @@ is
       Need_Close_TCP : Boolean;
       Need_Eval      : Boolean;
 
-      procedure Fail_Sub_TCP;
+      procedure Fail_Sub_TCP
+        with Global => (Input  => (QT, POSIX.Monotonic_Clock),
+                        In_Out => (Drv, POSIX.OS_Runtime)),
+             Pre    => State_Valid (Drv),
+             Post   => State_Valid (Drv);
+
       procedure Fail_Sub_TCP is
       begin
          POSIX.Close_FD (Drv.DNS_TCP_FDs (QT));
@@ -761,8 +840,8 @@ is
       end Fail_Sub_TCP;
    begin
       if not Drv.DNS_Job.Active
-        or else Sub.State /= DNS_Coordinator.Sub_In_Flight
-        or else Drv.DNS_TCP_FDs (QT) = POSIX.Invalid_FD
+        or else Drv.DNS_Job.Subs (QT).State /= DNS_Coordinator.Sub_In_Flight
+        or else Drv.DNS_TCP_FDs (QT) < 0
       then
          return;
       end if;
@@ -774,33 +853,44 @@ is
          return;
       end if;
 
-      if Sub.TCP_Connecting then
+      if Drv.DNS_Job.Subs (QT).TCP_Connecting then
          POSIX.Check_Connect_Complete (Drv.DNS_TCP_FDs (QT), Conn_OK);
          if not Conn_OK then
             Fail_Sub_TCP;
             return;
          end if;
-         Sub.TCP_Connecting := False;
+         Drv.DNS_Job.Subs (QT).TCP_Connecting := False;
       end if;
 
-      if Sub.TCP_Sent < Sub.TCP_Len then
+      if Drv.DNS_Job.Subs (QT).TCP_Len <=
+           Drv.DNS_Job.Subs (QT).TCP_Buf'Length
+        and then Drv.DNS_Job.Subs (QT).TCP_Sent <
+                   Drv.DNS_Job.Subs (QT).TCP_Len
+      then
          POSIX.Write_DNS_Non_Blocking
            (Drv.DNS_TCP_FDs (QT),
-            Sub.TCP_Buf (Sub.TCP_Sent + 1 .. Sub.TCP_Len),
-            Sub.TCP_Len - Sub.TCP_Sent,
+            Drv.DNS_Job.Subs (QT).TCP_Buf
+              (Drv.DNS_Job.Subs (QT).TCP_Sent + 1 ..
+                 Drv.DNS_Job.Subs (QT).TCP_Len),
+            Drv.DNS_Job.Subs (QT).TCP_Len - Drv.DNS_Job.Subs (QT).TCP_Sent,
             Sent, WBlock, IO_OK);
          if not IO_OK then
             Fail_Sub_TCP;
             return;
          end if;
-         Sub.TCP_Sent := Sub.TCP_Sent + Sent;
-         if Sub.TCP_Sent < Sub.TCP_Len then
+         if not WBlock and then Sent > 0 then
+            Drv.DNS_Job.Subs (QT).TCP_Sent :=
+              Drv.DNS_Job.Subs (QT).TCP_Sent + Sent;
+         end if;
+         if Drv.DNS_Job.Subs (QT).TCP_Sent < Drv.DNS_Job.Subs (QT).TCP_Len
+         then
             return;
          end if;
       end if;
 
-      if POSIX.Event_Set (Rev, POSIX.POLLIN)
-        or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
+      if (POSIX.Event_Set (Rev, POSIX.POLLIN)
+          or else POSIX.Event_Set (Rev, POSIX.POLLHUP))
+        and then Drv.DNS_TCP_FDs (QT) >= 0
       then
          POSIX.Read_DNS_Non_Blocking
            (Drv.DNS_TCP_FDs (QT), Rx_Buf, Got, EOF_F, WBlock, IO_OK);
@@ -809,7 +899,7 @@ is
             return;
          end if;
 
-         if Got > 0 then
+         if not WBlock and then Got > 0 then
             DNS_Coordinator.On_Sub_TCP_Data
               (Resolver       => Drv.DNS_State,
                Job            => Drv.DNS_Job,
@@ -828,15 +918,14 @@ is
    end Step_PG_DNS_TCP;
 
    procedure Start_Backend_Connect
-     (Drv   : Driver_Access;
-      B_Idx : Positive)
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
    is
-      BIO         : Backend_IO_Slot renames Drv.Backend_IO (B_Idx);
-      BC          : PG_Core.Backend_Core renames Drv.Core.Backends (B_Idx);
       In_Progress : Boolean;
       OK          : Boolean;
       Sock_Path   : Config_String;
       Path_OK     : Boolean;
+      Now_Ms      : Unsigned_64;
    begin
       if not Drv.Enabled or else Drv.Shutting_Down then
          return;
@@ -849,23 +938,27 @@ is
             Logger.Log_Event
               (Logger.Severity_WARNING, "pg_connect_retry",
                "Invalid PostgreSQL Unix socket path; retrying");
-            BIO.Reconnect_At := Clock + Reconnect_Backoff;
+            Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+            Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+              Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
             return;
          end if;
          POSIX.Connect_Unix_Non_Blocking
-           (To_String (Sock_Path), BIO.FD, In_Progress, OK);
+           (To_String (Sock_Path), Drv.Backend_IO (B_Idx).FD,
+            In_Progress, OK);
          if not OK then
             Logger.Log_Event
               (Logger.Severity_WARNING, "pg_connect_retry",
                "PostgreSQL Unix connect failed; retrying");
-            BIO.Reconnect_At := Clock + Reconnect_Backoff;
+            Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+            Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+              Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
             return;
          end if;
 
-         BC.Rx_Len := 0;
-         BC.Tx_Len := 0;
+         PG_Core.Reset_Backend_Buffers (Drv.Core, B_Idx);
          if In_Progress then
-            BC.State := Slot_Connecting;
+            PG_Core.Set_Backend_State (Drv.Core, B_Idx, Slot_Connecting);
          else
             Send_Startup_Packet (Drv, B_Idx, OK);
             if not OK then
@@ -882,28 +975,33 @@ is
          Local_Addrs : POSIX.DNS_Address_List;
          Local_OK    : Boolean;
          Now_S       : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
+         TTL_S       : constant Integer_64 :=
+           Integer_64 (Drv.Cfg.Outbound_DNS_TTL_S);
          DNS_Started : Boolean;
       begin
          POSIX.Resolve_Host (Host_Str, Local_Addrs, Local_OK);
          if Local_OK and then Local_Addrs.Count > 0 then
-            Drv.PG_Addrs       := Local_Addrs;
-            Drv.PG_Addrs_Exp_S :=
-              Now_S + Integer_64 (Drv.Cfg.Outbound_DNS_TTL_S);
-            BIO.Addr_Idx       := 1;
+            Drv.PG_Addrs := Local_Addrs;
+            if Now_S <= Integer_64'Last - TTL_S then
+               Drv.PG_Addrs_Exp_S := Now_S + TTL_S;
+            else
+               Drv.PG_Addrs_Exp_S := Integer_64'Last;
+            end if;
+            Drv.Backend_IO (B_Idx).Addr_Idx := 1;
             Try_Connect_Backend_TCP (Drv, B_Idx);
             return;
          end if;
 
          --  2. Cached non-blocking DNS result.
          if Drv.PG_Addrs.Count > 0 and then Now_S < Drv.PG_Addrs_Exp_S then
-            BIO.Addr_Idx := 1;
+            Drv.Backend_IO (B_Idx).Addr_Idx := 1;
             Try_Connect_Backend_TCP (Drv, B_Idx);
             return;
          end if;
 
          --  3. Non-blocking RFC 1035 DNS resolution (shared across PG slots).
          if Drv.DNS_Job.Active then
-            BC.State := Slot_Resolving_DNS;
+            PG_Core.Set_Backend_State (Drv.Core, B_Idx, Slot_Resolving_DNS);
             return;
          end if;
 
@@ -924,7 +1022,10 @@ is
                Logger.Log_Event
                  (Logger.Severity_WARNING, "pg_connect_retry",
                   "No DNS nameserver or invalid PG host; retrying");
-               BIO.Reconnect_At := Clock + Reconnect_Backoff;
+               Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+               Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+                 Server_Logic.Compute_Deadline_Ms
+                   (Now_Ms, Reconnect_Backoff_Ms);
                return;
             end if;
 
@@ -933,19 +1034,21 @@ is
 
          Start_PG_DNS_Attempt (Drv, DNS_Started);
          if DNS_Started then
-            BC.State := Slot_Resolving_DNS;
+            PG_Core.Set_Backend_State (Drv.Core, B_Idx, Slot_Resolving_DNS);
          else
             Logger.Log_Event
               (Logger.Severity_WARNING, "pg_connect_retry",
                "PostgreSQL DNS query start failed; retrying");
-            BIO.Reconnect_At := Clock + Reconnect_Backoff;
+            Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+            Drv.Backend_IO (B_Idx).Reconnect_At_Ms :=
+              Server_Logic.Compute_Deadline_Ms (Now_Ms, Reconnect_Backoff_Ms);
          end if;
       end;
    end Start_Backend_Connect;
 
    procedure Process_Backend_Rx
-     (Drv   : Driver_Access;
-      B_Idx : Positive)
+     (Drv   : in out Driver_State;
+      B_Idx : PG_Core.Backend_Index)
    is
       Raw_Nonce : SCRAM_Nonce_Bytes := [others => 0];
       Has_Nonce : Boolean := False;
@@ -967,8 +1070,15 @@ is
       Apply_PG_Actions (Drv, Actions);
    end Process_Backend_Rx;
 
-   procedure Initialize
-     (Drv : out Driver_Access;
+   procedure Initialize_State
+     (Drv : in out Driver_State;
+      Cfg : Runtime_Config)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Post   => State_Valid (Drv);
+
+   procedure Initialize_State
+     (Drv : in out Driver_State;
       Cfg : Runtime_Config)
    is
       Pool_Cfg : constant PG_Pooler.Types.Pool_Config :=
@@ -980,10 +1090,9 @@ is
          TCP_Timeout_Ms    => 3_000,
          Max_UDP_Retries   => 1,
          Recursion_Desired => True);
-      Seed_Buf : PG_Wire.Types.Octet_Array (1 .. 2) := [others => 0];
+      Seed_Buf : PG_Wire.Types.Octet_Array (1 .. 2);
       Rand_OK  : Boolean;
    begin
-      Drv := new Driver_State;
       Drv.Cfg     := Cfg;
       Drv.Enabled := (Cfg.PG_Mode /= PG_Disabled);
       PG_Core.Initialize_Core (Drv.Core, Pool_Cfg);
@@ -1004,9 +1113,19 @@ is
 
       if Drv.Enabled then
          for I in 1 .. Cfg.PG_Pool_Size loop
+            pragma Loop_Invariant (State_Valid (Drv));
             Start_Backend_Connect (Drv, I);
          end loop;
       end if;
+   end Initialize_State;
+
+   procedure Initialize
+     (Drv : out Driver_Access;
+      Cfg : Runtime_Config)
+   is
+   begin
+      Drv := new Driver_State;
+      Initialize_State (Drv.all, Cfg);
    end Initialize;
 
    procedure Set_DNS_Server
@@ -1027,15 +1146,21 @@ is
       Set_DNS_Config (Drv, NS_List, DNS_Local.Empty_Search_Domain_List);
    end Set_DNS_Server;
 
-   procedure Set_DNS_Config
-     (Drv            : Driver_Access;
+   procedure Set_DNS_Config_State
+     (Drv            : in out Driver_State;
+      Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => DNS_Local.Search_Domains_Valid (Search_Domains)
+                    and then State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Set_DNS_Config_State
+     (Drv            : in out Driver_State;
       Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
       Search_Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List)
    is
    begin
-      if Drv = null then
-         return;
-      end if;
       Release_PG_DNS (Drv);
       for N in DNS_Local.Nameserver_Index loop
          POSIX.Close_FD (Drv.DNS_UDP_FDs (N));
@@ -1045,11 +1170,24 @@ is
       Drv.PG_Addrs       := POSIX.Empty_DNS_List;
       Drv.PG_Addrs_Exp_S := 0;
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Core.Backends (I).State = Slot_Resolving_DNS then
-            Drv.Core.Backends (I).State     := Slot_Disconnected;
-            Drv.Backend_IO (I).Reconnect_At := Time_First;
+            PG_Core.Set_Backend_State (Drv.Core, I, Slot_Disconnected);
+            Drv.Backend_IO (I).Reconnect_At_Ms := 0;
          end if;
       end loop;
+   end Set_DNS_Config_State;
+
+   procedure Set_DNS_Config
+     (Drv            : Driver_Access;
+      Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List)
+   is
+   begin
+      if Drv = null then
+         return;
+      end if;
+      Set_DNS_Config_State (Drv.all, Nameservers, Search_Domains);
    end Set_DNS_Config;
 
    function Is_Enabled (Drv : Driver_Access) return Boolean is
@@ -1064,10 +1202,10 @@ is
       Max_HTTP      : Natural) return HTTP2_Router.Health.Readiness_State
    is
    begin
-      return App.Compute_Readiness
-        (Shutting_Down => Shutting_Down,
+      return PG_Core.Compute_Readiness
+        (Core          => Drv.Core,
+         Shutting_Down => Shutting_Down,
          PG_Enabled    => Drv.Enabled,
-         Pool          => Drv.Core.Pool,
          Active_HTTP   => Active_HTTP,
          Max_HTTP      => Max_HTTP);
    end Readiness;
@@ -1089,11 +1227,13 @@ is
       Timeout_Ms : Natural := 0)
    is
       Actions : PG_Core.PG_Action_Set;
+      Now_Ms  : Unsigned_64;
    begin
       Accepted := False;
       if not Drv.Enabled then
          return;
       end if;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       PG_Core.Submit_Query
         (Core             => Drv.Core,
          HTTP_Conn        => HTTP_Conn,
@@ -1102,12 +1242,12 @@ is
          Head_Only        => Head_Only,
          Wire_Req         => Wire_Req,
          Req_Len          => Req_Len,
-         Now_Ms           => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+         Now_Ms           => Now_Ms,
          Requested_Ms     => Timeout_Ms,
          Query_Timeout_Ms => Drv.Cfg.PG_Query_Timeout_Ms,
          Accepted         => Accepted,
          Actions          => Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Submit_Query;
 
    procedure Submit_Tx_Begin
@@ -1122,25 +1262,27 @@ is
         PG_Pooler.Transaction.Default_Tx_Options)
    is
       Actions : PG_Core.PG_Action_Set;
+      Now_Ms  : Unsigned_64;
    begin
       Accepted := False;
       if not Drv.Enabled then
          return;
       end if;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       PG_Core.Submit_Tx_Begin
         (Core             => Drv.Core,
          HTTP_Conn        => HTTP_Conn,
          Stream_ID        => Stream_ID,
          Query_Tag        => Query_Tag,
          Head_Only        => Head_Only,
-         Now_Ms           => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+         Now_Ms           => Now_Ms,
          Requested_Ms     => Timeout_Ms,
          Query_Timeout_Ms => Drv.Cfg.PG_Query_Timeout_Ms,
          Tx_Timeout_Ms    => Drv.Cfg.PG_Tx_Timeout_Ms,
          Tx_Opts          => Tx_Opts,
          Accepted         => Accepted,
          Actions          => Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Submit_Tx_Begin;
 
    procedure Submit_Tx_Query
@@ -1155,11 +1297,13 @@ is
       Timeout_Ms : Natural := 0)
    is
       Actions : PG_Core.PG_Action_Set;
+      Now_Ms  : Unsigned_64;
    begin
       Accepted := False;
       if not Drv.Enabled then
          return;
       end if;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       PG_Core.Submit_Tx_Query
         (Core             => Drv.Core,
          HTTP_Conn        => HTTP_Conn,
@@ -1168,12 +1312,12 @@ is
          Head_Only        => Head_Only,
          Wire_Req         => Wire_Req,
          Req_Len          => Req_Len,
-         Now_Ms           => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+         Now_Ms           => Now_Ms,
          Requested_Ms     => Timeout_Ms,
          Query_Timeout_Ms => Drv.Cfg.PG_Query_Timeout_Ms,
          Accepted         => Accepted,
          Actions          => Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Submit_Tx_Query;
 
    procedure Submit_Tx_Commit
@@ -1186,11 +1330,13 @@ is
       Timeout_Ms : Natural := 0)
    is
       Actions : PG_Core.PG_Action_Set;
+      Now_Ms  : Unsigned_64;
    begin
       Accepted := False;
       if not Drv.Enabled then
          return;
       end if;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       PG_Core.Submit_Tx_Control
         (Core             => Drv.Core,
          HTTP_Conn        => HTTP_Conn,
@@ -1198,12 +1344,12 @@ is
          Query_Tag        => Query_Tag,
          Head_Only        => Head_Only,
          SQL_Cmd          => "COMMIT",
-         Now_Ms           => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+         Now_Ms           => Now_Ms,
          Requested_Ms     => Timeout_Ms,
          Query_Timeout_Ms => Drv.Cfg.PG_Query_Timeout_Ms,
          Accepted         => Accepted,
          Actions          => Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Submit_Tx_Commit;
 
    procedure Submit_Tx_Rollback
@@ -1216,11 +1362,13 @@ is
       Timeout_Ms : Natural := 0)
    is
       Actions : PG_Core.PG_Action_Set;
+      Now_Ms  : Unsigned_64;
    begin
       Accepted := False;
       if not Drv.Enabled then
          return;
       end if;
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
       PG_Core.Submit_Tx_Control
         (Core             => Drv.Core,
          HTTP_Conn        => HTTP_Conn,
@@ -1228,12 +1376,12 @@ is
          Query_Tag        => Query_Tag,
          Head_Only        => Head_Only,
          SQL_Cmd          => "ROLLBACK",
-         Now_Ms           => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+         Now_Ms           => Now_Ms,
          Requested_Ms     => Timeout_Ms,
          Query_Timeout_Ms => Drv.Cfg.PG_Query_Timeout_Ms,
          Accepted         => Accepted,
          Actions          => Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Submit_Tx_Rollback;
 
    procedure Abort_Tx_For_Stream
@@ -1247,7 +1395,7 @@ is
          return;
       end if;
       PG_Core.Abort_Tx_For_Stream (Drv.Core, HTTP_Conn, Stream_ID, Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Abort_Tx_For_Stream;
 
    procedure Cancel_For_Stream
@@ -1261,7 +1409,7 @@ is
          return;
       end if;
       PG_Core.Cancel_For_Stream (Drv.Core, HTTP_Conn, Stream_ID, Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Cancel_For_Stream;
 
    procedure Cancel_For_HTTP_Connection
@@ -1274,7 +1422,7 @@ is
          return;
       end if;
       PG_Core.Cancel_For_HTTP_Connection (Drv.Core, HTTP_Conn, Actions);
-      Apply_PG_Actions (Drv, Actions);
+      Apply_PG_Actions (Drv.all, Actions);
    end Cancel_For_HTTP_Connection;
 
    procedure Take_Completed_Reply
@@ -1283,14 +1431,27 @@ is
       Reply : out Completed_Reply)
    is
    begin
+      Reply :=
+        (HTTP_Conn      => 1,
+         Stream_ID      => 1,
+         Query_Tag      => 0,
+         Head_Only      => False,
+         Service_Error  => False,
+         In_Transaction => False,
+         Tx_Failed      => False,
+         HTTP_Status    => HTTP2_Router.Types.Status_503_Service_Unavailable,
+         Error_Code     => [others => ' '],
+         Error_Len      => 0,
+         Resp_Buf       => [others => 0],
+         Resp_Len       => 0);
       if Drv.Core.Reply_Q.Count = 0 then
          Found := False;
          return;
       end if;
 
       declare
-         Q : PG_Core.Queued_Reply renames
-           Drv.Core.Reply_Q.Replies (Drv.Core.Reply_Q.Head);
+         H : constant PG_Core.Reply_Slot_Index := Drv.Core.Reply_Q.Head;
+         Q : PG_Core.Queued_Reply renames Drv.Core.Reply_Q.Replies (H);
       begin
          Reply.HTTP_Conn      := Q.Meta.HTTP_Conn;
          Reply.Stream_ID      := Q.Meta.Stream_ID;
@@ -1308,47 +1469,67 @@ is
               Drv.Core.Resp_Pool (Q.Resp_Pool_Idx).Data (1 .. Q.Meta.Resp_Len);
          end if;
       end;
-      PG_Core.Consume_Completed_Reply (Drv.Core.Reply_Q, Drv.Core.Resp_Pool);
+      PG_Core.Consume_Completed_Reply_Core (Drv.Core);
       Found := True;
    end Take_Completed_Reply;
 
-   procedure Peek_Completed_Reply
-     (Drv      : Driver_Access;
-      Found    : out Boolean;
-      Reply    : out Completed_Reply_Access;
-      Resp_Buf : out PG_Bytes_Access)
+   procedure Peek_Completed_Reply_Meta
+     (Drv       : access constant Driver_State;
+      Found     : out Boolean;
+      Reply     : out Completed_Reply_Meta;
+      Has_Bytes : out Boolean)
    is
    begin
+      Reply :=
+        (HTTP_Conn      => 1,
+         Stream_ID      => 1,
+         Query_Tag      => 0,
+         Head_Only      => False,
+         Service_Error  => False,
+         In_Transaction => False,
+         Tx_Failed      => False,
+         HTTP_Status    => HTTP2_Router.Types.Status_503_Service_Unavailable,
+         Error_Code     => [others => ' '],
+         Error_Len      => 0,
+         Resp_Len       => 0);
       if Drv = null or else Drv.Core.Reply_Q.Count = 0 then
-         Found    := False;
-         Reply    := null;
-         Resp_Buf := null;
+         Found     := False;
+         Has_Bytes := False;
          return;
       end if;
       declare
-         Q : PG_Core.Queued_Reply renames
-           Drv.Core.Reply_Q.Replies (Drv.Core.Reply_Q.Head);
+         H : constant PG_Core.Reply_Slot_Index := Drv.Core.Reply_Q.Head;
+         Q : PG_Core.Queued_Reply renames Drv.Core.Reply_Q.Replies (H);
       begin
-         Reply := Q.Meta'Access;
-         if Q.Meta.Resp_Len > 0 and then Q.Resp_Pool_Idx > 0 then
-            Resp_Buf := Drv.Core.Resp_Pool (Q.Resp_Pool_Idx).Data'Access;
-         else
-            Resp_Buf := null;
-         end if;
+         Reply     := Q.Meta;
+         Has_Bytes := (Q.Meta.Resp_Len > 0 and then Q.Resp_Pool_Idx > 0);
       end;
       Found := True;
-   end Peek_Completed_Reply;
+   end Peek_Completed_Reply_Meta;
+
+   function Peek_Completed_Reply_Bytes
+     (Drv : access constant Driver_State)
+      return access constant DB_Resp_Buffer
+   is
+      Idx : constant PG_Core.DB_Resp_Pool_Index :=
+        Drv.Core.Reply_Q.Replies (Drv.Core.Reply_Q.Head).Resp_Pool_Idx;
+   begin
+      if Drv.Core.Reply_Q.Count > 0 and then Idx > 0 then
+         return Drv.Core.Resp_Pool (Idx).Data'Access;
+      end if;
+      return null;
+   end Peek_Completed_Reply_Bytes;
 
    procedure Consume_Completed_Reply (Drv : Driver_Access) is
    begin
       if Drv = null then
          return;
       end if;
-      PG_Core.Consume_Completed_Reply (Drv.Core.Reply_Q, Drv.Core.Resp_Pool);
+      PG_Core.Consume_Completed_Reply_Core (Drv.Core);
    end Consume_Completed_Reply;
 
    procedure Append_Poll_FDs
-     (Drv     : Driver_Access;
+     (Drv     : access constant Driver_State;
       FDs     : in out POSIX.Poll_FD_Array;
       Count   : in out Natural;
       Map_Idx : in out HTTP2.Types.Octet_Array;
@@ -1366,21 +1547,23 @@ is
 
       if Drv.DNS_Job.Active then
          for N in DNS_Local.Nameserver_Index loop
+            pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
             if Drv.DNS_UDP_FDs (N) /= POSIX.Invalid_FD
               and then Count < FDs'Length
             then
                Count := Count + 1;
-               FDs (FDs'First + Count - 1) :=
+               FDs (FDs'First + (Count - 1)) :=
                  (FD      => Drv.DNS_UDP_FDs (N),
                   Events  => POSIX.POLLIN,
                   Revents => 0);
-               Map_Idx (Map_Idx'First + Count - 1) :=
+               Map_Idx (Map_Idx'First + (Count - 1)) :=
                  HTTP2.Types.Octet (PG_DNS_UDP_Map_Base + N);
                Last := Count;
             end if;
          end loop;
 
          for QT in DNS_Resolver.Types.Query_Type loop
+            pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
             declare
                use type HTTP_Client_Logic.Poll_Interest;
                Int : constant HTTP_Client_Logic.Poll_Interest :=
@@ -1397,11 +1580,11 @@ is
                then
                   Mask  := To_Poll_Mask (Int);
                   Count := Count + 1;
-                  FDs (FDs'First + Count - 1) :=
+                  FDs (FDs'First + (Count - 1)) :=
                     (FD      => Drv.DNS_TCP_FDs (QT),
                      Events  => Mask,
                      Revents => 0);
-                  Map_Idx (Map_Idx'First + Count - 1) :=
+                  Map_Idx (Map_Idx'First + (Count - 1)) :=
                     HTTP2.Types.Octet (Tag);
                   Last := Count;
                end if;
@@ -1410,6 +1593,7 @@ is
       end if;
 
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
+         pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
          if Drv.Backend_IO (I).FD /= POSIX.Invalid_FD
            and then Count < FDs'Length
          then
@@ -1419,14 +1603,15 @@ is
                   Drv.Core.Backends (I).Tx_Len > 0));
 
             Count := Count + 1;
-            FDs (FDs'First + Count - 1) :=
+            FDs (FDs'First + (Count - 1)) :=
               (FD => Drv.Backend_IO (I).FD, Events => Mask, Revents => 0);
-            Map_Idx (Map_Idx'First + Count - 1) := HTTP2.Types.Octet (I);
+            Map_Idx (Map_Idx'First + (Count - 1)) := HTTP2.Types.Octet (I);
             Last := Count;
          end if;
       end loop;
 
       for I in Drv.Cancels'Range loop
+         pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
          if Drv.Cancels (I).State /= Cancel_Unused
            and then Drv.Cancels (I).FD /= POSIX.Invalid_FD
            and then Count < FDs'Length
@@ -1434,41 +1619,58 @@ is
             Mask := To_Poll_Mask
               (Cancel_Poll_Interest (Drv.Cancels (I).State));
             Count := Count + 1;
-            FDs (FDs'First + Count - 1) :=
+            FDs (FDs'First + (Count - 1)) :=
               (FD => Drv.Cancels (I).FD, Events => Mask, Revents => 0);
-            Map_Idx (Map_Idx'First + Count - 1) :=
+            Map_Idx (Map_Idx'First + (Count - 1)) :=
               HTTP2.Types.Octet (PG_Cancel_Map_Base + I);
             Last := Count;
          end if;
       end loop;
    end Append_Poll_FDs;
 
-   procedure Step
-     (Drv   : Driver_Access;
+   procedure Step_State
+     (Drv   : in out Driver_State;
+      FDs   : POSIX.Poll_FD_Array;
+      First : Natural;
+      Last  : Natural;
+      Map   : HTTP2.Types.Octet_Array)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv)
+                    and then FDs'Length = Map'Length
+                    and then (Last < First
+                              or else (First >= 1
+                                       and then Last <= FDs'Length)),
+          Post   => State_Valid (Drv);
+
+   procedure Step_State
+     (Drv   : in out Driver_State;
       FDs   : POSIX.Poll_FD_Array;
       First : Natural;
       Last  : Natural;
       Map   : HTTP2.Types.Octet_Array)
    is
       use Interfaces.C;
-      Raw_Tag : Natural;
-      B_Idx   : Positive;
-      Rev     : short;
-      ConnOK  : Boolean;
-      StartOK : Boolean;
-      Space   : Natural;
-      N_Read  : Natural;
-      EOF     : Boolean;
-      WBlock  : Boolean;
-      IO_OK   : Boolean;
+      Raw_Tag  : Natural;
+      B_Idx    : PG_Core.Backend_Index;
+      Rev      : short;
+      ConnOK   : Boolean;
+      StartOK  : Boolean;
+      Space    : Natural;
+      N_Read   : Natural;
+      EOF      : Boolean;
+      WBlock   : Boolean;
+      IO_OK    : Boolean;
+      Rx_Chunk : PG_Wire.Types.Octet_Array (1 .. 4_096) := [others => 0];
    begin
       if Last < First then
          return;
       end if;
 
       for P in First .. Last loop
-         Raw_Tag := Natural (Map (Map'First + P - 1));
-         Rev     := FDs (FDs'First + P - 1).Revents;
+         pragma Loop_Invariant (State_Valid (Drv));
+         Raw_Tag := Natural (Map (Map'First + (P - 1)));
+         Rev     := FDs (FDs'First + (P - 1)).Revents;
          if Rev /= 0 then
             if Raw_Tag > PG_Cancel_Map_Base
               and then Raw_Tag - PG_Cancel_Map_Base <= Max_PG_Servers
@@ -1484,87 +1686,111 @@ is
             elsif Raw_Tag = PG_DNS_TCP_AAAA_Tag then
                Step_PG_DNS_TCP (Drv, DNS_Resolver.Types.Query_AAAA, Rev);
             elsif Raw_Tag in 1 .. Drv.Cfg.PG_Pool_Size
-              and then Drv.Backend_IO (Raw_Tag).FD /= POSIX.Invalid_FD
+              and then Drv.Backend_IO (Raw_Tag).FD >= 0
             then
                B_Idx := Raw_Tag;
-               declare
-                  BIO : Backend_IO_Slot renames Drv.Backend_IO (B_Idx);
-                  BC  : PG_Core.Backend_Core renames Drv.Core.Backends (B_Idx);
-               begin
-                  if BC.State = Slot_Connecting then
-                     POSIX.Check_Connect_Complete (BIO.FD, ConnOK);
-                     if not ConnOK then
-                        if Drv.Cfg.PG_Mode = PG_TCP
-                          and then BIO.Addr_Idx < Drv.PG_Addrs.Count
-                        then
-                           POSIX.Close_FD (BIO.FD);
-                           BIO.Addr_Idx := BIO.Addr_Idx + 1;
-                           Try_Connect_Backend_TCP (Drv, B_Idx);
-                        else
-                           if Drv.Cfg.PG_Mode = PG_TCP then
-                              Drv.PG_Addrs       := POSIX.Empty_DNS_List;
-                              Drv.PG_Addrs_Exp_S := 0;
-                           end if;
-                           Logger.Log_Event
-                             (Logger.Severity_WARNING, "pg_connect_retry",
-                              "PostgreSQL async connect failed; retrying");
-                           Drop_Backend (Drv, B_Idx);
-                        end if;
+               if Drv.Core.Backends (B_Idx).State = Slot_Connecting then
+                  POSIX.Check_Connect_Complete
+                    (Drv.Backend_IO (B_Idx).FD, ConnOK);
+                  if not ConnOK then
+                     if Drv.Cfg.PG_Mode = PG_TCP
+                       and then Drv.Backend_IO (B_Idx).Addr_Idx <
+                                  Drv.PG_Addrs.Count
+                     then
+                        POSIX.Close_FD (Drv.Backend_IO (B_Idx).FD);
+                        Drv.Backend_IO (B_Idx).Addr_Idx :=
+                          Drv.Backend_IO (B_Idx).Addr_Idx + 1;
+                        Try_Connect_Backend_TCP (Drv, B_Idx);
                      else
-                        Send_Startup_Packet (Drv, B_Idx, StartOK);
-                        if not StartOK then
-                           Drop_Backend (Drv, B_Idx);
+                        if Drv.Cfg.PG_Mode = PG_TCP then
+                           Drv.PG_Addrs       := POSIX.Empty_DNS_List;
+                           Drv.PG_Addrs_Exp_S := 0;
                         end if;
+                        Logger.Log_Event
+                          (Logger.Severity_WARNING, "pg_connect_retry",
+                           "PostgreSQL async connect failed; retrying");
+                        Drop_Backend (Drv, B_Idx);
                      end if;
                   else
-                     if POSIX.Event_Set (Rev, POSIX.POLLOUT) then
-                        Flush_Backend_Tx (Drv, B_Idx);
+                     Send_Startup_Packet (Drv, B_Idx, StartOK);
+                     if not StartOK then
+                        Drop_Backend (Drv, B_Idx);
                      end if;
+                  end if;
+               else
+                  if POSIX.Event_Set (Rev, POSIX.POLLOUT) then
+                     Flush_Backend_Tx (Drv, B_Idx);
+                  end if;
 
-                     if BIO.FD /= POSIX.Invalid_FD
-                       and then (POSIX.Event_Set (Rev, POSIX.POLLIN)
-                                 or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
-                                 or else POSIX.Event_Set (Rev, POSIX.POLLERR))
-                     then
-                        loop
-                           Space := Max_PG_Buf - BC.Rx_Len;
-                           exit when Space = 0;
+                  if Drv.Backend_IO (B_Idx).FD >= 0
+                    and then (POSIX.Event_Set (Rev, POSIX.POLLIN)
+                              or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
+                              or else POSIX.Event_Set (Rev, POSIX.POLLERR))
+                  then
+                     loop
+                        pragma Loop_Invariant (State_Valid (Drv));
+                        pragma Loop_Invariant
+                          (Drv.Backend_IO (B_Idx).FD >= 0);
+                        Space := Max_PG_Buf - Drv.Core.Backends (B_Idx).Rx_Len;
+                        exit when Space = 0;
+                        declare
+                           Want : constant Positive :=
+                             Positive'Min (Space, Rx_Chunk'Length);
+                        begin
                            POSIX.Read_PG_Non_Blocking
-                             (BIO.FD,
-                              BC.Rx_Buf (BC.Rx_Len + 1 .. Max_PG_Buf),
+                             (Drv.Backend_IO (B_Idx).FD,
+                              Rx_Chunk (1 .. Want),
                               N_Read, EOF, WBlock, IO_OK);
                            if not IO_OK or else EOF then
                               Drop_Backend (Drv, B_Idx);
                               exit;
                            end if;
                            exit when WBlock or else N_Read = 0;
-                           BC.Rx_Len := BC.Rx_Len + N_Read;
+                           PG_Core.Append_Backend_Rx
+                             (Drv.Core, B_Idx, Rx_Chunk (1 .. Want), N_Read);
                            Process_Backend_Rx (Drv, B_Idx);
-                           exit when BIO.FD = POSIX.Invalid_FD;
-                        end loop;
-                     elsif POSIX.Event_Set (Rev, POSIX.POLLNVAL) then
-                        Drop_Backend (Drv, B_Idx);
-                     end if;
+                           exit when Drv.Backend_IO (B_Idx).FD < 0;
+                        end;
+                     end loop;
+                  elsif POSIX.Event_Set (Rev, POSIX.POLLNVAL) then
+                     Drop_Backend (Drv, B_Idx);
                   end if;
-               end;
+               end if;
             end if;
          end if;
       end loop;
+   end Step_State;
+
+   procedure Step
+     (Drv   : Driver_Access;
+      FDs   : POSIX.Poll_FD_Array;
+      First : Natural;
+      Last  : Natural;
+      Map   : HTTP2.Types.Octet_Array)
+   is
+   begin
+      Step_State (Drv.all, FDs, First, Last, Map);
    end Step;
 
-   procedure Maintain_Connections (Drv : Driver_Access) is
-      Now : constant Time := Clock;
+   procedure Maintain_Connections_State (Drv : in out Driver_State)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Maintain_Connections_State (Drv : in out Driver_State) is
+      Now_Ms : Unsigned_64;
    begin
       if not Drv.Enabled or else Drv.Shutting_Down then
          return;
       end if;
 
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+
       if Drv.DNS_Job.Active
         and then DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0
       then
          declare
-            Now_Ms  : constant DNS_Resolver.Types.Timestamp_Ms :=
-              POSIX.Current_Monotonic_Ms;
             T_H     : DNS_Resolver.Client.Slot_Index;
             Act     : DNS_Resolver.Client.Resolver_Action;
             Retry_B : DNS_Resolver.Types.Octet_Array
@@ -1574,8 +1800,11 @@ is
             Found_Q : Boolean;
          begin
             for Step_N in 1 .. DNS_Resolver.Types.Max_Inflight_Queries loop
+               pragma Loop_Invariant (State_Valid (Drv));
                DNS_Resolver.Client.On_Tick
-                 (Drv.DNS_State, Now_Ms, T_H, Act, Retry_B, Retry_L);
+                 (Drv.DNS_State,
+                  DNS_Resolver.Types.Timestamp_Ms (Now_Ms),
+                  T_H, Act, Retry_B, Retry_L);
                exit when Act = DNS_Resolver.Client.Action_None;
 
                DNS_Coordinator.Find_Matching_Sub
@@ -1589,8 +1818,8 @@ is
                   declare
                      S_OK : Boolean;
                   begin
-                     if Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx) /=
-                          POSIX.Invalid_FD
+                     if Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx) >= 0
+                       and then Retry_L <= Retry_B'Length
                      then
                         POSIX.Send_UDP_Non_Blocking
                           (Drv.DNS_UDP_FDs (Drv.DNS_Job.NS_Idx),
@@ -1609,25 +1838,38 @@ is
       end if;
 
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Core.Backends (I).State = Slot_Disconnected
-           and then Now >= Drv.Backend_IO (I).Reconnect_At
+           and then Now_Ms >= Drv.Backend_IO (I).Reconnect_At_Ms
          then
             Start_Backend_Connect (Drv, I);
          end if;
       end loop;
+   end Maintain_Connections_State;
+
+   procedure Maintain_Connections (Drv : Driver_Access) is
+   begin
+      Maintain_Connections_State (Drv.all);
    end Maintain_Connections;
 
-   procedure Check_Timeouts (Drv : Driver_Access) is
+   procedure Check_Timeouts_State (Drv : in out Driver_State)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Check_Timeouts_State (Drv : in out Driver_State) is
       Now_Ms  : Unsigned_64;
       Actions : PG_Core.PG_Action_Set;
    begin
-      if Drv = null or else not Drv.Enabled then
+      if not Drv.Enabled then
          return;
       end if;
 
       Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
 
       for I in Drv.Cancels'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Cancels (I).State /= Cancel_Unused
            and then Server_Logic.Is_Deadline_Expired
                       (Drv.Cancels (I).Deadline_Ms > 0,
@@ -1639,6 +1881,14 @@ is
 
       PG_Core.Sweep_Query_Timeouts (Drv.Core, Now_Ms, Actions);
       Apply_PG_Actions (Drv, Actions);
+   end Check_Timeouts_State;
+
+   procedure Check_Timeouts (Drv : Driver_Access) is
+   begin
+      if Drv = null then
+         return;
+      end if;
+      Check_Timeouts_State (Drv.all);
    end Check_Timeouts;
 
    procedure Begin_Shutdown (Drv : Driver_Access) is
@@ -1646,7 +1896,13 @@ is
       Drv.Shutting_Down := True;
    end Begin_Shutdown;
 
-   procedure Shutdown_And_Close_All (Drv : Driver_Access) is
+   procedure Shutdown_And_Close_All_State (Drv : in out Driver_State)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Shutdown_And_Close_All_State (Drv : in out Driver_State) is
       Term_Buf : PG_Wire.Types.Octet_Array (1 .. 5) := [others => 0];
       Last     : PG_Wire.Types.Byte_Count;
       W_Stat   : PG_Wire.Types.Wire_Status;
@@ -1661,7 +1917,8 @@ is
          POSIX.Close_FD (Drv.DNS_UDP_FDs (N));
       end loop;
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
-         if Drv.Backend_IO (I).FD /= POSIX.Invalid_FD then
+         pragma Loop_Invariant (State_Valid (Drv));
+         if Drv.Backend_IO (I).FD >= 0 then
             if Drv.Core.Backends (I).State = Slot_Ready then
                PG_Wire.Frontend.Encode_Terminate (Term_Buf, Last, W_Stat);
                if PG_Wire.Types.Is_OK (W_Stat) then
@@ -1676,16 +1933,19 @@ is
          end if;
       end loop;
       PG_Core.Clear_Replies (Drv.Core);
+   end Shutdown_And_Close_All_State;
+
+   procedure Shutdown_And_Close_All (Drv : Driver_Access) is
+   begin
+      Shutdown_And_Close_All_State (Drv.all);
    end Shutdown_And_Close_All;
 
    function Next_Reconnect_Timeout_Ms
      (Drv        : Driver_Access;
       Default_Ms : Integer) return Integer
    is
-      Now     : constant Time := Clock;
       Now_Ms  : Unsigned_64;
       Best    : Natural;
-      Rem_Ms  : Integer;
    begin
       if not Drv.Enabled or else Drv.Shutting_Down or else Default_Ms <= 0 then
          return Default_Ms;
@@ -1707,14 +1967,11 @@ is
 
       for I in 1 .. Drv.Cfg.PG_Pool_Size loop
          if Drv.Core.Backends (I).State = Slot_Disconnected then
-            if Now >= Drv.Backend_IO (I).Reconnect_At then
+            if Now_Ms >= Drv.Backend_IO (I).Reconnect_At_Ms then
                return 0;
             end if;
-            Rem_Ms := Integer
-              (To_Duration (Drv.Backend_IO (I).Reconnect_At - Now) * 1_000.0);
-            if Rem_Ms < Best then
-               Best := Natural'Max (1, Rem_Ms);
-            end if;
+            Best := HTTP_Client_Logic.Compute_Min_Timeout_Ms
+              (Best, True, Now_Ms, Drv.Backend_IO (I).Reconnect_At_Ms);
          end if;
       end loop;
 

@@ -63,6 +63,10 @@ is
      with Import => True, Convention => C,
           External_Name => "ada4m_sync_monotonic_sec";
 
+   function C_Monotonic_Ms return Unsigned_64
+     with Import => True, Convention => C,
+          External_Name => "ada4m_sync_monotonic_ms";
+
    function C_Getsockopt
      (FD      : int;
       Level   : int;
@@ -306,7 +310,7 @@ is
          exit when N >= 0 or else Last_Errno /= EINTR;
       end loop;
 
-      if N > 0 then
+      if N > 0 and then N <= long (Buf'Length) then
          Bytes_Read := Natural (N);
          OK         := True;
       elsif N = 0 then
@@ -347,10 +351,10 @@ is
          exit when N >= 0 or else Last_Errno /= EINTR;
       end loop;
 
-      if N >= 0 then
+      if N >= 0 and then N <= long (Len) then
          Bytes_Written := Natural (N);
          OK            := True;
-      else
+      elsif N < 0 then
          Err := Last_Errno;
          if Err = EAGAIN or else Err = EWOULDBLOCK then
             Would_Block := True;
@@ -377,5 +381,10 @@ is
       end if;
       return Raw;
    end Current_Monotonic_Seconds;
+
+   function Current_Monotonic_Ms return Interfaces.Unsigned_64 is
+   begin
+      return C_Monotonic_Ms;
+   end Current_Monotonic_Ms;
 
 end HTTP_Client_Sync.POSIX;

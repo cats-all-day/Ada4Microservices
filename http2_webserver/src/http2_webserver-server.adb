@@ -1550,11 +1550,9 @@ is
    end Drain_Pending_Requests;
 
    procedure Deliver_DB_Replies (Srv : Server_Access) is
-      use type PG_Driver.Completed_Reply_Access;
-      use type PG_Driver.PG_Bytes_Access;
       Found      : Boolean;
-      Reply      : PG_Driver.Completed_Reply_Access;
-      Resp_Buf   : PG_Driver.PG_Bytes_Access;
+      Reply      : PG_Driver.Completed_Reply_Meta;
+      Has_Bytes  : Boolean;
       Empty_PG   : constant PG_Wire.Types.Octet_Array (1 .. 0) :=
         [others => 0];
       H_Conn     : Positive;
@@ -1564,8 +1562,9 @@ is
       Outcome    : DB_Outcome;
    begin
       loop
-         PG_Driver.Peek_Completed_Reply (Srv.PG, Found, Reply, Resp_Buf);
-         exit when not Found or else Reply = null;
+         PG_Driver.Peek_Completed_Reply_Meta
+           (Srv.PG, Found, Reply, Has_Bytes);
+         exit when not Found;
 
          H_Conn := Reply.HTTP_Conn;
          C      := Srv.Conns (H_Conn);
@@ -1587,8 +1586,9 @@ is
                  (Query_Tag => Reply.Query_Tag,
                   Outcome   => Outcome,
                   PG_Bytes  =>
-                    (if Reply.Resp_Len > 0 and then Resp_Buf /= null
-                     then Resp_Buf (1 .. Reply.Resp_Len)
+                    (if Reply.Resp_Len > 0 and then Has_Bytes
+                     then PG_Driver.Peek_Completed_Reply_Bytes (Srv.PG)
+                            (1 .. Reply.Resp_Len)
                      else Empty_PG),
                   Head_Only => Reply.Head_Only,
                   Ctx       => C.Slot_Ctx (Slot_Idx),
@@ -1610,11 +1610,9 @@ is
    procedure Deliver_HTTP_Replies (Srv : Server_Access);
 
    procedure Deliver_HTTP_Replies (Srv : Server_Access) is
-      use type HTTP_Client_Driver.Completed_HTTP_Reply_Access;
-      use type HTTP_Client_Driver.Body_Bytes_Access;
       Found      : Boolean;
-      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Access;
-      Body_Buf   : HTTP_Client_Driver.Body_Bytes_Access;
+      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Meta;
+      Has_Bytes  : Boolean;
       Empty_Body : constant HTTP2.Types.Octet_Array (1 .. 0) :=
         [others => 0];
       H_Conn     : Positive;
@@ -1623,9 +1621,9 @@ is
       Slot_Idx   : Session_Slot_Index;
    begin
       loop
-         HTTP_Client_Driver.Peek_Completed_Reply
-           (Srv.Out_HTTP, Found, Reply, Body_Buf);
-         exit when not Found or else Reply = null;
+         HTTP_Client_Driver.Peek_Completed_Reply_Meta
+           (Srv.Out_HTTP, Found, Reply, Has_Bytes);
+         exit when not Found;
 
          H_Conn := Reply.HTTP_Conn;
          C      := Srv.Conns (H_Conn);
@@ -1640,8 +1638,9 @@ is
                  (Request_Tag   => Reply.Request_Tag,
                   Outcome       => Reply.Outcome,
                   Upstream_Body =>
-                    (if Reply.Resp_Body_Len > 0 and then Body_Buf /= null
-                     then Body_Buf (1 .. Reply.Resp_Body_Len)
+                    (if Reply.Resp_Body_Len > 0 and then Has_Bytes
+                     then HTTP_Client_Driver.Peek_Completed_Reply_Bytes
+                            (Srv.Out_HTTP) (1 .. Reply.Resp_Body_Len)
                      else Empty_Body),
                   Head_Only     => Reply.Head_Only,
                   Ctx           => C.Slot_Ctx (Slot_Idx),

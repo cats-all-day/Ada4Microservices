@@ -1,17 +1,15 @@
---  Implementation of HTTP_Client_Sync.Client (SPARK_Mode => Off).
+--  Implementation of HTTP_Client_Sync.Client (SPARK_Mode => On).
 
-with Ada.Real_Time;
 with Interfaces;
 with HTTP_Client.Session;
 with TLS_Client.Types;
 with TLS_Client.Session;
 with TTL_Cache.Types;
-with HTTP_Client_Sync.POSIX;
 
 package body HTTP_Client_Sync.Client
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
-   use Ada.Real_Time;
+   use Interfaces;
    use HTTP_Client.Types;
    use type TLS_Client.Types.Status_Code;
    use type TLS_Client.Types.Session_State;
@@ -19,22 +17,42 @@ is
    use type TTL_Cache.Types.Lookup_Status;
    use type HTTP_Client_Sync.POSIX.FD_Type;
 
-   function Remaining_Ms (Deadline : Time) return Natural;
+   function Compute_Deadline_Ms
+     (Now_Ms     : Unsigned_64;
+      Timeout_Ms : Positive) return Unsigned_64
+     with Global => null;
 
-   function Remaining_Ms (Deadline : Time) return Natural is
-      Now  : constant Time := Clock;
-      Diff : Time_Span;
-      Ms   : Integer;
+   function Remaining_Ms
+     (Now_Ms      : Unsigned_64;
+      Deadline_Ms : Unsigned_64) return Natural
+     with Global => null;
+
+   function Compute_Deadline_Ms
+     (Now_Ms     : Unsigned_64;
+      Timeout_Ms : Positive) return Unsigned_64
+   is
+      Delta_Ms : constant Unsigned_64 := Unsigned_64 (Timeout_Ms);
    begin
-      if Now >= Deadline then
+      if Unsigned_64'Last - Now_Ms >= Delta_Ms then
+         return Now_Ms + Delta_Ms;
+      end if;
+      return Unsigned_64'Last;
+   end Compute_Deadline_Ms;
+
+   function Remaining_Ms
+     (Now_Ms      : Unsigned_64;
+      Deadline_Ms : Unsigned_64) return Natural
+   is
+      Diff : Unsigned_64;
+   begin
+      if Now_Ms >= Deadline_Ms then
          return 0;
       end if;
-      Diff := Deadline - Now;
-      Ms   := Integer (To_Duration (Diff) * 1_000.0);
-      if Ms <= 0 then
-         return 1;
+      Diff := Deadline_Ms - Now_Ms;
+      if Diff > Unsigned_64 (Natural'Last) then
+         return Natural'Last;
       end if;
-      return Natural (Ms);
+      return Natural (Diff);
    end Remaining_Ms;
 
    procedure Initialize (C : out Sync_Client) is
@@ -58,7 +76,9 @@ is
       Net_Status    : out Transport_Status;
       Proto_Status  : out HTTP_Client.Types.Client_Status)
    is
-      Deadline    : constant Time := Clock + Milliseconds (Cfg.Timeout_Ms);
+      Start_Ms    : constant Unsigned_64 := POSIX.Current_Monotonic_Ms;
+      Deadline_Ms : constant Unsigned_64 :=
+        Compute_Deadline_Ms (Start_Ms, Cfg.Timeout_Ms);
       CA_Str      : constant String := Cfg.CA_File (1 .. Cfg.CA_File_Len);
       DNS_Key     : TTL_Cache.Types.Cache_Key;
       Key_OK      : Boolean;
@@ -73,18 +93,18 @@ is
       Use_TLS     : constant Boolean := (Req.Scheme = Scheme_HTTPS);
       TLS_Sess    : TLS_Client.Session.Client_Session;
       TLS_Stat    : TLS_Client.Types.Status_Code;
-      Neg_ALPN    : TLS_Client.Types.Negotiated_ALPN :=
-        TLS_Client.Types.Negotiated_None;
-      Proto       : Protocol_Version := Proto_HTTP_1_1;
+      Neg_ALPN    : TLS_Client.Types.Negotiated_ALPN;
+      Proto       : Protocol_Version;
       Exch        : HTTP_Client.Session.Client_Exchange;
       Out_Buf     : Octet_Array
-        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size) := [others => 0];
-      Out_Len     : Natural := 0;
+        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+      Out_Len     : Natural;
       Rx_Chunk    : Octet_Array (1 .. 16_384) := [others => 0];
       TLS_Rx      : TLS_Client.Types.Octet_Array (1 .. 16_384);
       TLS_Tx      : TLS_Client.Types.Octet_Array
-        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size) := [others => 0];
       Rem_Ms      : Natural;
+      Now_Ms      : Unsigned_64;
       Readable    : Boolean;
       Writable    : Boolean;
       Hangup_Err  : Boolean;
@@ -95,23 +115,48 @@ is
       Would_Block : Boolean;
       IO_OK       : Boolean;
 
-      procedure Cleanup;
+      procedure Cleanup
+        with Global => (Input  => (Use_TLS, FD, TLS_Sess),
+                        In_Out => (POSIX.POSIX_Runtime,
+                                   TLS_Client.Shim.TLS_Runtime)),
+             Pre    => TLS_Client.Session.Valid_Session (TLS_Sess);
+
       procedure Write_All
         (Data : Octet_Array;
          Len  : Natural;
-         Stat : out Transport_Status);
+         Stat : out Transport_Status)
+        with Global => (Input  => (Deadline_Ms, Use_TLS, FD,
+                                   POSIX.Monotonic_Clock),
+                        In_Out => (TLS_Sess, TLS_Tx,
+                                   POSIX.POSIX_Runtime,
+                                   TLS_Client.Shim.TLS_Runtime)),
+             Pre    => FD >= 0
+                       and then Len <= Data'Length
+                       and then Len <= TLS_Tx'Length
+                       and then TLS_Client.Session.Valid_Session (TLS_Sess)
+                       and then (if Use_TLS then
+                                   TLS_Client.Session.State (TLS_Sess) =
+                                     TLS_Client.Types.State_Established),
+             Post   => TLS_Client.Session.Valid_Session (TLS_Sess)
+                       and then (if Use_TLS and then Stat = Transport_OK then
+                                   TLS_Client.Session.State (TLS_Sess) =
+                                     TLS_Client.Types.State_Established);
 
       procedure Cleanup is
-         Close_St : TLS_Client.Types.Status_Code;
+         Local_FD   : POSIX.FD_Type := FD;
+         Local_Sess : TLS_Client.Session.Client_Session := TLS_Sess;
+         Close_St   : TLS_Client.Types.Status_Code;
       begin
+         pragma Warnings (Off, "is set by * but not used after the call");
          if Use_TLS
-           and then TLS_Client.Session.State (TLS_Sess) /=
+           and then TLS_Client.Session.State (Local_Sess) /=
              TLS_Client.Types.State_Closed
          then
-            TLS_Client.Session.Close (TLS_Sess, Close_St);
+            TLS_Client.Session.Close (Local_Sess, Close_St);
             pragma Unreferenced (Close_St);
          end if;
-         POSIX.Close_FD (FD);
+         POSIX.Close_FD (Local_FD);
+         pragma Warnings (On, "is set by * but not used after the call");
       end Cleanup;
 
       procedure Write_All
@@ -123,32 +168,51 @@ is
          Chunk_Sent : Natural;
          Wait_R     : Boolean;
          Wait_W     : Boolean;
+         W_TLS_Stat : TLS_Client.Types.Status_Code;
+         W_Now_Ms   : Unsigned_64;
+         W_Rem_Ms   : Natural;
+         W_R, W_W, W_H, W_TO, W_POK : Boolean;
+         W_WB, W_IO : Boolean;
+         Rem_Len    : Natural;
       begin
          Stat := Transport_OK;
          while Sent < Len loop
+            pragma Loop_Invariant (Sent < Len);
+            pragma Loop_Invariant
+              (TLS_Client.Session.Valid_Session (TLS_Sess));
+            pragma Loop_Invariant
+              (if Use_TLS then
+                 TLS_Client.Session.State (TLS_Sess) =
+                   TLS_Client.Types.State_Established);
+
+            Rem_Len := Len - Sent;
             if Use_TLS then
-               for I in 1 .. Len - Sent loop
+               for I in 1 .. Rem_Len loop
+                  pragma Loop_Invariant (I in 1 .. Rem_Len);
                   TLS_Tx (I) := Data (Data'First + Sent + I - 1);
                end loop;
                TLS_Client.Session.Write
-                 (TLS_Sess, TLS_Tx (1 .. Len - Sent), Chunk_Sent, TLS_Stat);
-               if TLS_Stat = TLS_Client.Types.Status_OK then
+                 (TLS_Sess, TLS_Tx (1 .. Rem_Len), Chunk_Sent, W_TLS_Stat);
+               if W_TLS_Stat = TLS_Client.Types.Status_OK then
                   Sent := Sent + Chunk_Sent;
-               elsif TLS_Client.Types.Is_Retryable (TLS_Stat) then
-                  Rem_Ms := Remaining_Ms (Deadline);
-                  if Rem_Ms = 0 then
+               elsif TLS_Client.Types.Is_Retryable (W_TLS_Stat) then
+                  W_Now_Ms := POSIX.Current_Monotonic_Ms;
+                  W_Rem_Ms := Remaining_Ms (W_Now_Ms, Deadline_Ms);
+                  if W_Rem_Ms = 0 then
                      Stat := Transport_Timeout;
                      return;
                   end if;
-                  Wait_R := (TLS_Stat = TLS_Client.Types.Status_Want_Read);
-                  Wait_W := (TLS_Stat = TLS_Client.Types.Status_Want_Write);
+                  Wait_R := (W_TLS_Stat = TLS_Client.Types.Status_Want_Read);
+                  Wait_W := (W_TLS_Stat = TLS_Client.Types.Status_Want_Write);
                   POSIX.Poll_Single
-                    (FD, Wait_R, Wait_W, Rem_Ms,
-                     Readable, Writable, Hangup_Err, Timed_Out, Poll_OK);
-                  if not Poll_OK or else Hangup_Err then
+                    (FD, Wait_R, Wait_W, W_Rem_Ms,
+                     W_R, W_W, W_H, W_TO, W_POK);
+                  if not W_POK
+                    or else (W_H and then not W_R and then not W_W)
+                  then
                      Stat := Transport_IO_Error;
                      return;
-                  elsif Timed_Out then
+                  elsif W_TO then
                      Stat := Transport_Timeout;
                      return;
                   end if;
@@ -159,23 +223,26 @@ is
             else
                POSIX.Write_Non_Blocking
                  (FD, Data (Data'First + Sent .. Data'First + Len - 1),
-                  Len - Sent, Chunk_Sent, Would_Block, IO_OK);
-               if not IO_OK then
+                  Rem_Len, Chunk_Sent, W_WB, W_IO);
+               if not W_IO then
                   Stat := Transport_IO_Error;
                   return;
-               elsif Would_Block then
-                  Rem_Ms := Remaining_Ms (Deadline);
-                  if Rem_Ms = 0 then
+               elsif W_WB then
+                  W_Now_Ms := POSIX.Current_Monotonic_Ms;
+                  W_Rem_Ms := Remaining_Ms (W_Now_Ms, Deadline_Ms);
+                  if W_Rem_Ms = 0 then
                      Stat := Transport_Timeout;
                      return;
                   end if;
                   POSIX.Poll_Single
-                    (FD, False, True, Rem_Ms,
-                     Readable, Writable, Hangup_Err, Timed_Out, Poll_OK);
-                  if not Poll_OK or else Hangup_Err then
+                    (FD, False, True, W_Rem_Ms,
+                     W_R, W_W, W_H, W_TO, W_POK);
+                  if not W_POK
+                    or else (W_H and then not W_R and then not W_W)
+                  then
                      Stat := Transport_IO_Error;
                      return;
-                  elsif Timed_Out then
+                  elsif W_TO then
                      Stat := Transport_Timeout;
                      return;
                   end if;
@@ -237,6 +304,14 @@ is
 
          --  2. Non-blocking dual-stack TCP connect trying endpoints in order.
          for I in 1 .. Addrs.Count loop
+            pragma Loop_Invariant (not Connected);
+            pragma Loop_Invariant (FD = POSIX.Invalid_FD);
+            pragma Loop_Invariant
+              (TLS_Client.Session.Valid_Session (TLS_Sess));
+            pragma Loop_Invariant
+              (TLS_Client.Session.State (TLS_Sess) =
+                 TLS_Client.Types.State_Closed);
+
             POSIX.Connect_Endpoint_Non_Blocking
               (Addrs.Items (I), Req.Port, FD, In_Prog, Conn_OK);
             if Conn_OK then
@@ -244,7 +319,8 @@ is
                   Connected := True;
                   exit;
                end if;
-               Rem_Ms := Remaining_Ms (Deadline);
+               Now_Ms := POSIX.Current_Monotonic_Ms;
+               Rem_Ms := Remaining_Ms (Now_Ms, Deadline_Ms);
                if Rem_Ms = 0 then
                   Cleanup;
                   Net_Status := Transport_Timeout;
@@ -258,7 +334,9 @@ is
                   Net_Status := Transport_Timeout;
                   return;
                end if;
-               if Poll_OK then
+               if Poll_OK
+                 and then (Writable or else Readable or else Hangup_Err)
+               then
                   POSIX.Check_Connect_Complete (FD, Conn_OK);
                   if Conn_OK then
                      Connected := True;
@@ -269,7 +347,7 @@ is
             end if;
          end loop;
 
-         if not Connected then
+         if not Connected or else FD < 0 then
             Cleanup;
             Net_Status := Transport_Connect_Error;
             return;
@@ -277,7 +355,9 @@ is
 
          --  3. Optional TLS handshake with ALPN negotiation.
          if Use_TLS then
-            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str) then
+            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str)
+              or else not TLS_Client.Types.Is_Valid_CA_Path (CA_Str)
+            then
                Cleanup;
                Net_Status := Transport_Invalid_Request;
                return;
@@ -297,6 +377,13 @@ is
             end if;
 
             loop
+               pragma Loop_Invariant (FD >= 0);
+               pragma Loop_Invariant
+                 (TLS_Client.Session.Valid_Session (TLS_Sess));
+               pragma Loop_Invariant
+                 (TLS_Client.Session.State (TLS_Sess) =
+                    TLS_Client.Types.State_Handshaking);
+
                TLS_Client.Session.Handshake (TLS_Sess, TLS_Stat);
                exit when TLS_Stat = TLS_Client.Types.Status_OK;
                if not TLS_Client.Types.Is_Retryable (TLS_Stat) then
@@ -304,7 +391,8 @@ is
                   Net_Status := Transport_TLS_Error;
                   return;
                end if;
-               Rem_Ms := Remaining_Ms (Deadline);
+               Now_Ms := POSIX.Current_Monotonic_Ms;
+               Rem_Ms := Remaining_Ms (Now_Ms, Deadline_Ms);
                if Rem_Ms = 0 then
                   Cleanup;
                   Net_Status := Transport_Timeout;
@@ -316,7 +404,10 @@ is
                   TLS_Stat = TLS_Client.Types.Status_Want_Write,
                   Rem_Ms,
                   Readable, Writable, Hangup_Err, Timed_Out, Poll_OK);
-               if not Poll_OK or else Hangup_Err then
+               if not Poll_OK
+                 or else (Hangup_Err and then not Readable
+                          and then not Writable)
+               then
                   Cleanup;
                   Net_Status := Transport_TLS_Error;
                   return;
@@ -368,10 +459,21 @@ is
 
       --  5. Drive response read/feed loop until complete, EOF, or timeout.
       loop
+         pragma Loop_Invariant (FD >= 0);
+         pragma Loop_Invariant (Resp_Body_Len <= Resp_Body'Length);
+         pragma Loop_Invariant (TLS_Client.Session.Valid_Session (TLS_Sess));
+         pragma Loop_Invariant
+           (if Use_TLS then
+              TLS_Client.Session.State (TLS_Sess) =
+                TLS_Client.Types.State_Established);
+         pragma Loop_Invariant
+           (HTTP_Client.Session.Exchange_Valid (Exch));
+
          if Use_TLS then
             TLS_Client.Session.Read (TLS_Sess, TLS_Rx, Got_Bytes, TLS_Stat);
             if TLS_Stat = TLS_Client.Types.Status_OK then
                for I in 1 .. Got_Bytes loop
+                  pragma Loop_Invariant (I in 1 .. Got_Bytes);
                   Rx_Chunk (I) := TLS_Rx (I);
                end loop;
                EOF_Flag    := False;
@@ -381,7 +483,8 @@ is
                EOF_Flag    := True;
                Would_Block := False;
             elsif TLS_Client.Types.Is_Retryable (TLS_Stat) then
-               Rem_Ms := Remaining_Ms (Deadline);
+               Now_Ms := POSIX.Current_Monotonic_Ms;
+               Rem_Ms := Remaining_Ms (Now_Ms, Deadline_Ms);
                if Rem_Ms = 0 then
                   Cleanup;
                   Net_Status := Transport_Timeout;
@@ -393,7 +496,10 @@ is
                   TLS_Stat = TLS_Client.Types.Status_Want_Write,
                   Rem_Ms,
                   Readable, Writable, Hangup_Err, Timed_Out, Poll_OK);
-               if not Poll_OK then
+               if not Poll_OK
+                 or else (Hangup_Err and then not Readable
+                          and then not Writable)
+               then
                   Cleanup;
                   Net_Status := Transport_IO_Error;
                   return;
@@ -418,7 +524,8 @@ is
                Net_Status := Transport_IO_Error;
                return;
             elsif Would_Block then
-               Rem_Ms := Remaining_Ms (Deadline);
+               Now_Ms := POSIX.Current_Monotonic_Ms;
+               Rem_Ms := Remaining_Ms (Now_Ms, Deadline_Ms);
                if Rem_Ms = 0 then
                   Cleanup;
                   Net_Status := Transport_Timeout;
@@ -427,7 +534,10 @@ is
                POSIX.Poll_Single
                  (FD, True, False, Rem_Ms,
                   Readable, Writable, Hangup_Err, Timed_Out, Poll_OK);
-               if not Poll_OK then
+               if not Poll_OK
+                 or else (Hangup_Err and then not Readable
+                          and then not Writable)
+               then
                   Cleanup;
                   Net_Status := Transport_IO_Error;
                   return;

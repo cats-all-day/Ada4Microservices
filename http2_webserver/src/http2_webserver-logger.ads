@@ -1,11 +1,12 @@
---  Thin stdout I/O shell wrapping pure SPARK Gold HTTP2_Webserver.Log_Format
---  (SPARK_Mode => Off).
+--  SPARK Gold stdout logger wrapping HTTP2_Webserver.Log_Format and the
+--  SPARK-contracted HTTP2_Webserver.POSIX boundary.
 
 with Interfaces;
 with HTTP2_Webserver.Log_Format;
+with HTTP2_Webserver.POSIX;
 
 package HTTP2_Webserver.Logger
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
    subtype Log_Severity is HTTP2_Webserver.Log_Format.Log_Severity;
 
@@ -50,11 +51,14 @@ is
       Len          : out Natural)
      renames HTTP2_Webserver.Log_Format.Format_Event_Log;
 
-   procedure Log_Access (Entry_Item : Access_Log_Entry);
+   procedure Log_Access (Entry_Item : Access_Log_Entry)
+     with Global => (In_Out => HTTP2_Webserver.POSIX.OS_Runtime);
 
    procedure Log_Event
      (Severity : Log_Severity;
       Event    : String;
-      Message  : String);
+      Message  : String)
+     with Global => (Input  => HTTP2_Webserver.POSIX.Monotonic_Clock,
+                     In_Out => HTTP2_Webserver.POSIX.OS_Runtime);
 
 end HTTP2_Webserver.Logger;

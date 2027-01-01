@@ -1,26 +1,28 @@
---  Thin stdout I/O shell for HTTP2_Webserver.Logger (SPARK_Mode => Off).
-
-with HTTP2_Webserver.POSIX;
+--  SPARK Gold stdout I/O shell for HTTP2_Webserver.Logger.
 
 package body HTTP2_Webserver.Logger
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
    procedure Write_Line
-     (Buf : in out Log_Buffer;
-      Len : in out Natural);
+     (Buf : Log_Buffer;
+      Len : Natural)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => Len <= Max_Log_Line_Bytes;
 
    procedure Write_Line
-     (Buf : in out Log_Buffer;
-      Len : in out Natural)
+     (Buf : Log_Buffer;
+      Len : Natural)
    is
+      Line    : Log_Buffer := Buf;
+      Out_Len : Natural := Len;
    begin
-      if Len < Max_Log_Line_Bytes then
-         Len := Len + 1;
-         Buf (Len) := ASCII.LF;
+      if Out_Len < Max_Log_Line_Bytes then
+         Out_Len := Out_Len + 1;
+         Line (Out_Len) := ASCII.LF;
       else
-         Buf (Max_Log_Line_Bytes) := ASCII.LF;
+         Line (Max_Log_Line_Bytes) := ASCII.LF;
       end if;
-      POSIX.Write_Stdout (Buf, Len);
+      POSIX.Write_Stdout (Line, Out_Len);
    end Write_Line;
 
    procedure Log_Access (Entry_Item : Access_Log_Entry) is

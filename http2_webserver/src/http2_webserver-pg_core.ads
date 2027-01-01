@@ -9,6 +9,7 @@
 with Interfaces;
 with HTTP2.Types;
 with HTTP2_Router.Types;
+with HTTP2_Router.Health;
 with PG_Wire.Types;
 with PG_Wire.Auth;
 with PG_Wire.Session;
@@ -22,6 +23,7 @@ package HTTP2_Webserver.PG_Core
   with SPARK_Mode => On
 is
    use type PG_Pooler.Types.Pool_Error;
+   use type HTTP2_Webserver.PG_Logic.Backend_Slot_State;
 
    subtype Query_Tag_Type is Interfaces.Unsigned_32;
 
@@ -138,7 +140,33 @@ is
    end record;
 
    function Core_Valid (Core : PG_Core_State) return Boolean
-   is (PG_Pooler.Pool.Pool_Invariant (Core.Pool));
+     with Global => null;
+
+   procedure Set_Backend_State
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index;
+      State : HTTP2_Webserver.PG_Logic.Backend_Slot_State)
+     with Pre  => Core_Valid (Core),
+          Post => Core_Valid (Core)
+                  and then Core.Backends (B_Idx).State = State;
+
+   procedure Reset_Backend_Buffers
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index)
+     with Pre  => Core_Valid (Core),
+          Post => Core_Valid (Core)
+                  and then Core.Backends (B_Idx).Rx_Len = 0
+                  and then Core.Backends (B_Idx).Tx_Len = 0;
+
+   procedure Append_Backend_Rx
+     (Core  : in out PG_Core_State;
+      B_Idx : Backend_Index;
+      Chunk : PG_Wire.Types.Octet_Array;
+      Len   : Natural)
+     with Pre  => Core_Valid (Core)
+                  and then Len <= Chunk'Length
+                  and then Len <= Max_PG_Buf - Core.Backends (B_Idx).Rx_Len,
+          Post => Core_Valid (Core);
 
    type Backend_Bool_Array is array (Backend_Index) of Boolean;
 
@@ -383,5 +411,20 @@ is
    procedure Clear_Replies (Core : in out PG_Core_State)
      with Pre  => Core_Valid (Core),
           Post => Core_Valid (Core) and then Core.Reply_Q.Count = 0;
+
+   --  Consumes head reply while preserving Core_Valid.
+   procedure Consume_Completed_Reply_Core (Core : in out PG_Core_State)
+     with Pre  => Core_Valid (Core),
+          Post => Core_Valid (Core);
+
+   --  Computes HTTP/2 readiness state from PG_Core's underlying pool.
+   function Compute_Readiness
+     (Core          : PG_Core_State;
+      Shutting_Down : Boolean;
+      PG_Enabled    : Boolean;
+      Active_HTTP   : Natural;
+      Max_HTTP      : Natural) return HTTP2_Router.Health.Readiness_State
+     with Global => null,
+          Pre    => Core_Valid (Core);
 
 end HTTP2_Webserver.PG_Core;
