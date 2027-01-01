@@ -25,7 +25,9 @@ is
      (Kind         : Tx_Action_Kind;
       Query_Tag    : Interfaces.Unsigned_32;
       PG_Query_Len : PG_Wire.Types.Byte_Count := 0;
-      Next         : out Next_Action)
+      Next         : out Next_Action;
+      Tx_Opts      : PG_Pooler.Transaction.Tx_Options :=
+        PG_Pooler.Transaction.Default_Tx_Options)
    is
    begin
       Next           := Default_Next_Action;
@@ -35,6 +37,11 @@ is
          Next.PG_Query_Len := PG_Query_Len;
       else
          Next.PG_Query_Len := 0;
+      end if;
+      if Kind = Action_Tx_Begin then
+         Next.Tx_Opts := Tx_Opts;
+      else
+         Next.Tx_Opts := PG_Pooler.Transaction.Default_Tx_Options;
       end if;
    end Emit_Tx_Step;
 

@@ -131,25 +131,56 @@ is
       Chunk_Len  : out Natural;
       Done       : out Boolean);
 
+   --  Optional push-based zero-heap inbound DATA chunk consumer.
+   --  When set to a custom hook (not Default_On_Request_Chunk), inbound DATA
+   --  frames are buffered in the stream slot's uniform Body_Buf and flushed
+   --  whenever the buffer fills or END_STREAM arrives, enabling arbitrary-size
+   --  uploads/webhooks with zero extra RSS and zero heap allocation.
+   --  State accumulated in Ctx is preserved when On_Request is invoked.
+   type Request_Chunk_Hook is not null access procedure
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Stream_Context;
+      Abort_Stream : out Boolean);
+
+   procedure Default_On_Request_Chunk
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Stream_Context;
+      Abort_Stream : out Boolean);
+
    type App_Handlers is record
-      On_Request      : Request_Dispatch_Hook := Default_On_Request'Access;
-      On_DB_Reply     : DB_Reply_Hook         := Default_On_DB_Reply'Access;
-      On_HTTP_Reply   : HTTP_Reply_Hook       := Default_On_HTTP_Reply'Access;
-      On_Stream_Chunk : Stream_Chunk_Hook     :=
+      On_Request       : Request_Dispatch_Hook := Default_On_Request'Access;
+      On_DB_Reply      : DB_Reply_Hook         := Default_On_DB_Reply'Access;
+      On_HTTP_Reply    : HTTP_Reply_Hook       := Default_On_HTTP_Reply'Access;
+      On_Stream_Chunk  : Stream_Chunk_Hook     :=
         Default_On_Stream_Chunk'Access;
+      On_Request_Chunk : Request_Chunk_Hook    :=
+        Default_On_Request_Chunk'Access;
    end record;
 
    Default_Handlers : constant App_Handlers :=
-     (On_Request      => Default_On_Request'Access,
-      On_DB_Reply     => Default_On_DB_Reply'Access,
-      On_HTTP_Reply   => Default_On_HTTP_Reply'Access,
-      On_Stream_Chunk => Default_On_Stream_Chunk'Access);
+     (On_Request       => Default_On_Request'Access,
+      On_DB_Reply      => Default_On_DB_Reply'Access,
+      On_HTTP_Reply    => Default_On_HTTP_Reply'Access,
+      On_Stream_Chunk  => Default_On_Stream_Chunk'Access,
+      On_Request_Chunk => Default_On_Request_Chunk'Access);
 
    --  Returns the active W3C traceparent context for the stream currently
    --  being dispatched inside On_Request (either parsed from the inbound
    --  header or freshly minted as a root trace).
    function Current_Request_Trace
      return HTTP2_Webserver.Traceparent.Trace_Context;
+
+   --  Returns the active W3C tracestate for the stream currently being
+   --  dispatched inside On_Request (Empty_Tracestate if absent or if inbound
+   --  traceparent was missing/invalid).
+   function Current_Request_Tracestate
+     return HTTP2_Webserver.Traceparent.Bounded_Tracestate;
 
    --  Returns the decoded HTTP/2 request header fields for the stream
    --  currently being dispatched inside On_Request (or Empty_Field_List

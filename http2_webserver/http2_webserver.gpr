@@ -11,6 +11,7 @@ with "ttl_cache.gpr";
 library project Http2_Webserver is
 
    type Payload_Ceiling_Type is ("16k", "64k", "256k", "1m");
+   type Query_Ceiling_Type is ("2k", "8k", "32k", "128k");
 
    Outbound_HTTP_Body_Ceiling : Payload_Ceiling_Type :=
      external ("ADA4M_OUTBOUND_HTTP_BODY_CEILING", "16k");
@@ -18,17 +19,27 @@ library project Http2_Webserver is
    DB_Resp_Ceiling : Payload_Ceiling_Type :=
      external ("ADA4M_DB_RESP_CEILING", "16k");
 
+   Inbound_Body_Ceiling : Payload_Ceiling_Type :=
+     external ("ADA4M_INBOUND_BODY_CEILING", "16k");
+
+   DB_Query_Ceiling : Query_Ceiling_Type :=
+     external ("ADA4M_DB_QUERY_CEILING", "2k");
+
    for Languages use ("Ada", "C");
    for Library_Name use "Http2_Webserver";
    for Library_Kind use "static";
    for Source_Dirs use
      ("src",
       "src/limits/http_" & Outbound_HTTP_Body_Ceiling,
-      "src/limits/db_" & DB_Resp_Ceiling);
+      "src/limits/db_" & DB_Resp_Ceiling,
+      "src/limits/inbound_" & Inbound_Body_Ceiling,
+      "src/limits/db_query_" & DB_Query_Ceiling);
    for Object_Dir use
-     "obj/" & Outbound_HTTP_Body_Ceiling & "_" & DB_Resp_Ceiling;
+     "obj/" & Outbound_HTTP_Body_Ceiling & "_" & DB_Resp_Ceiling
+     & "_" & Inbound_Body_Ceiling & "_" & DB_Query_Ceiling;
    for Library_Dir use
-     "lib/" & Outbound_HTTP_Body_Ceiling & "_" & DB_Resp_Ceiling;
+     "lib/" & Outbound_HTTP_Body_Ceiling & "_" & DB_Resp_Ceiling
+     & "_" & Inbound_Body_Ceiling & "_" & DB_Query_Ceiling;
 
    package Compiler is
       for Default_Switches ("Ada") use

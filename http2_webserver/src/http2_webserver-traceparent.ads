@@ -17,11 +17,12 @@ is
    use type Interfaces.Unsigned_8;
    use type HTTP2.Types.Octet_Array;
 
-   Traceparent_Length  : constant Positive := 55;
-   Trace_ID_Bytes_Len  : constant Positive := 16;
-   Span_ID_Bytes_Len   : constant Positive := 8;
-   Trace_ID_Hex_Len    : constant Positive := 32;
-   Span_ID_Hex_Len     : constant Positive := 16;
+   Traceparent_Length    : constant Positive := 55;
+   Trace_ID_Bytes_Len    : constant Positive := 16;
+   Span_ID_Bytes_Len     : constant Positive := 8;
+   Trace_ID_Hex_Len      : constant Positive := 32;
+   Span_ID_Hex_Len       : constant Positive := 16;
+   Max_Tracestate_Length : constant Positive := 512;
 
    Version_00   : constant HTTP2.Types.Octet := 16#00#;
    Version_FF   : constant HTTP2.Types.Octet := 16#FF#;
@@ -34,6 +35,28 @@ is
    subtype Trace_ID_Hex is String (1 .. Trace_ID_Hex_Len);
    subtype Span_ID_Hex is String (1 .. Span_ID_Hex_Len);
    subtype Traceparent_String is String (1 .. Traceparent_Length);
+   subtype Tracestate_Length is Natural range 0 .. Max_Tracestate_Length;
+
+   type Bounded_Tracestate is record
+      Data   : String (1 .. Max_Tracestate_Length) := [others => ' '];
+      Length : Tracestate_Length                   := 0;
+   end record;
+
+   Empty_Tracestate : constant Bounded_Tracestate :=
+     (Data => [others => ' '], Length => 0);
+
+   function Is_Valid_Tracestate_Byte (B : HTTP2.Types.Octet) return Boolean is
+     ((B >= 16#20# and then B <= 16#7E#) or else B = 16#09#);
+
+   function Is_Valid_Tracestate (TS : Bounded_Tracestate) return Boolean is
+     (TS.Length > 0
+      and then
+        (for all I in 1 .. TS.Length =>
+           Is_Valid_Tracestate_Byte
+             (HTTP2.Types.Octet (Character'Pos (TS.Data (I))))));
+
+   function Tracestate_To_String (TS : Bounded_Tracestate) return String is
+     (TS.Data (1 .. TS.Length));
 
    type Trace_Context is record
       Valid     : Boolean           := False;
@@ -147,5 +170,31 @@ is
       Ctx : Trace_Context;
       OK  : out Boolean)
      with Pre => Is_Valid_Context (Ctx);
+
+   --  Parses and validates a bounded W3C `tracestate` header value (octets),
+   --  trimming leading/trailing OWS (SP/HTAB) and rejecting empty, overlong,
+   --  or non-printable/CTL bytes.
+   procedure Parse_Tracestate
+     (Raw : HTTP2.Types.Octet_Array;
+      TS  : out Bounded_Tracestate;
+      OK  : out Boolean)
+     with Post =>
+       (if OK then Is_Valid_Tracestate (TS) else TS.Length = 0);
+
+   --  Parses and validates a bounded W3C `tracestate` header value (String).
+   procedure Parse_Tracestate_String
+     (Raw : String;
+      TS  : out Bounded_Tracestate;
+      OK  : out Boolean)
+     with Post =>
+       (if OK then Is_Valid_Tracestate (TS) else TS.Length = 0);
+
+   --  Injects a `tracestate` header unchanged into an outbound HTTP_Client
+   --  Request_Spec if one is not already explicitly present.
+   procedure Inject_Tracestate_Header
+     (Req : in out HTTP_Client.Types.Request_Spec;
+      TS  : Bounded_Tracestate;
+      OK  : out Boolean)
+     with Pre => Is_Valid_Tracestate (TS);
 
 end HTTP2_Webserver.Traceparent;

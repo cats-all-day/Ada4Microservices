@@ -7,12 +7,7 @@
 with Ada.Real_Time;
 with Interfaces.C;
 with HTTP2.Frames;
-with HTTP2.Settings;
-with HTTP2.Streams;
 with HTTP2.Connection;
-with HTTP2_Router.Auth;
-with HTTP2_Router.Params;
-with HTTP2_Router.Pipeline;
 with HTTP2_Router.Health;
 with HTTP_Client.Types;
 with Rate_Limiter.Types;
@@ -21,6 +16,8 @@ with HTTP2_Webserver.Logger;
 with HTTP2_Webserver.POSIX;
 with HTTP2_Webserver.PG_Driver;
 with HTTP2_Webserver.HTTP_Client_Driver;
+with HTTP2_Webserver.Server_Logic;
+with HTTP2_Webserver.Server_Core;
 
 package body HTTP2_Webserver.Server
   with SPARK_Mode => Off
@@ -30,9 +27,9 @@ is
    use HTTP2_Webserver.Config;
    use HTTP2_Webserver.Bookends;
    use HTTP2_Webserver.Workflow;
+   use HTTP2_Webserver.Server_Logic;
+   use HTTP2_Webserver.Server_Core;
    use type HTTP2.Types.Stream_ID;
-   use type HTTP2.Types.Error_Scope;
-   use type HTTP2.Types.Window_Size;
    use type HTTP2.Types.UInt24;
    use type HTTP2.Connection.Connection_State;
    use type HTTP2_Router.Types.HTTP_Method;
@@ -40,111 +37,25 @@ is
    use type HTTP2_Router.Dispatch.Route_Target_Kind;
    use type POSIX.FD_Type;
 
-   Tx_Buf_Cap          : constant := 65_536;
-   Max_Session_Streams : constant := 8;
-   Max_Rx_Buffer_Size  : constant := 32_768;
-   Max_Rx_Payload_Size : constant :=
-     Max_Rx_Buffer_Size - HTTP2.Types.Frame_Header_Size;
-
-   subtype Session_Slot_Index is Positive range 1 .. Max_Session_Streams;
-   subtype Rx_Len_Type is Natural range 0 .. Max_Rx_Buffer_Size;
-   subtype Rx_Buffer is HTTP2.Types.Octet_Array (1 .. Max_Rx_Buffer_Size);
-
-   type Slot_Phase is
-     (Slot_Unused,
-      Slot_Receiving_Body,
-      Slot_Pending_App,
-      Slot_Sending_Buffered,
-      Slot_Streaming_Response,
-      Slot_Streaming_External);
-
-   type Stream_Slot is record
-      Phase             : Slot_Phase := Slot_Unused;
-      ID                : HTTP2.Types.Non_Zero_Stream_ID := 1;
-      Head              : HTTP2_Router.Types.Request_Head :=
-        HTTP2_Router.Types.Empty_Request_Head;
-      Meta              : App.Request_Metadata := App.Empty_Request_Metadata;
-      Started_At        : Time := Time_First;
-      Match             : HTTP2_Router.Dispatch.Match_Result;
-      Body_Buf          : HTTP2.Types.Octet_Array
-        (1 .. HTTP2_Router.Types.Max_Request_Body_Size) := [others => 0];
-      Body_Len          : HTTP2_Router.Types.Request_Body_Len_Type := 0;
-      Body_Overflowed   : Boolean := False;
-      Resp_Buf          : HTTP2.Types.Octet_Array
-        (1 .. HTTP2_Router.Types.Max_Response_Body_Size) := [others => 0];
-      Resp_Len          : HTTP2_Router.Types.Response_Body_Len_Type := 0;
-      Resp_Sent         : HTTP2_Router.Types.Response_Body_Len_Type := 0;
-      Stream_Tag        : Interfaces.Unsigned_32 := 0;
-      Stream_Status     : HTTP2_Router.Types.HTTP_Status_Code :=
-        HTTP2_Router.Types.Status_200_OK;
-      Stream_Bytes_Sent : Unsigned_64 := 0;
-      Stream_EOF        : Boolean := False;
-      Ctx               : Stream_Context := Empty_Context;
-      Steps             : Step_Count_Type := 0;
-   end record;
-
-   type Stream_Slot_Array is array (Session_Slot_Index) of Stream_Slot;
-
    type Field_List_Access is access HTTP2.HPACK.Field_List;
    type Field_List_Access_Array is
      array (Session_Slot_Index) of Field_List_Access;
+   type Slot_Ctx_Array is array (Session_Slot_Index) of Stream_Context;
+   type Slot_Time_Array is array (Session_Slot_Index) of Time;
 
-   Active_Request_Fields : Field_List_Access := null;
-   Active_Request_Trace  : Traceparent.Trace_Context :=
+   Active_Request_Fields     : Field_List_Access := null;
+   Active_Request_Trace      : Traceparent.Trace_Context :=
      Traceparent.Empty_Trace_Context;
-
-   Empty_Slot : constant Stream_Slot :=
-     (Phase             => Slot_Unused,
-      ID                => 1,
-      Head              => HTTP2_Router.Types.Empty_Request_Head,
-      Meta              => App.Empty_Request_Metadata,
-      Started_At        => Time_First,
-      Match             =>
-        (Outcome         => HTTP2_Router.Dispatch.Match_Not_Found,
-         HTTP_Status     => HTTP2_Router.Types.Status_404_Not_Found,
-         Matched_Index   => 0,
-         Target          => HTTP2_Router.Dispatch.Target_None,
-         Handler         => HTTP2_Router.Dispatch.No_Handler,
-         Max_Body_Bytes  => HTTP2_Router.Types.Max_Request_Body_Size,
-         Allowed_Methods => HTTP2_Router.Types.No_Methods,
-         Auth_Policy     => HTTP2_Router.Auth.Default_Deny_Policy,
-         Pipeline        => HTTP2_Router.Pipeline.Default_Route_Pipeline,
-         Params          => HTTP2_Router.Params.Empty_Path_Params),
-      Body_Buf          => [others => 0],
-      Body_Len          => 0,
-      Body_Overflowed   => False,
-      Resp_Buf          => [others => 0],
-      Resp_Len          => 0,
-      Resp_Sent         => 0,
-      Stream_Tag        => 0,
-      Stream_Status     => HTTP2_Router.Types.Status_200_OK,
-      Stream_Bytes_Sent => 0,
-      Stream_EOF        => False,
-      Ctx               => Empty_Context,
-      Steps             => 0);
+   Active_Request_Tracestate : Traceparent.Bounded_Tracestate :=
+     Traceparent.Empty_Tracestate;
 
    type HTTP_Conn_Slot is record
-      Active         : Boolean                         := False;
-      FD             : POSIX.FD_Type                   := POSIX.Invalid_FD;
-      Peer_IP        : String (1 .. 64)                := [others => ' '];
-      Peer_IP_Len    : Natural                         := 0;
-      Conn           : HTTP2.Connection.Connection;
-      Preface_Done   : Boolean                         := False;
-      Should_Close   : Boolean                         := False;
-      Peer_GoAway    : Boolean                         := False;
-      Rx_Buf         : Rx_Buffer                       := [others => 0];
-      Rx_Len         : Rx_Len_Type                     := 0;
-      Slots          : Stream_Slot_Array               :=
-        [others => Empty_Slot];
-      Slot_Fields    : Field_List_Access_Array         := [others => null];
-      Tx_Buf         : HTTP2.Types.Octet_Array (1 .. Tx_Buf_Cap) :=
-        [others => 0];
-      Tx_Len         : Natural                         := 0;
-      Last_Activity  : Time                            := Time_First;
-      GoAway_Queued  : Boolean                         := False;
-      Close_After_Tx : Boolean                         := False;
-      Pending_DB     : Natural                         := 0;
-      Pending_HTTP   : Natural                         := 0;
+      Core          : HTTP_Conn_Core;
+      FD            : POSIX.FD_Type           := POSIX.Invalid_FD;
+      Slot_Fields   : Field_List_Access_Array := [others => null];
+      Slot_Ctx      : Slot_Ctx_Array          := [others => Empty_Context];
+      Slot_Started  : Slot_Time_Array         := [others => Time_First];
+      Last_Activity : Time                    := Time_First;
    end record;
 
    type HTTP_Conn_Access is access HTTP_Conn_Slot;
@@ -165,7 +76,7 @@ is
       Shutting_Down : Boolean := False;
       Deadline      : Time := Time_Last;
       Scratch_Body  : HTTP2.Types.Octet_Array
-        (1 .. HTTP2_Router.Types.Max_Request_Body_Size) := [others => 0];
+        (1 .. Max_Inbound_Body_Bytes) := [others => 0];
       Scratch_Resp  : HTTP2.Types.Octet_Array
         (1 .. HTTP2_Router.Types.Max_Response_Body_Size) := [others => 0];
       Scratch_PG    : PG_Wire.Types.Octet_Array (1 .. Max_DB_Query_Bytes)
@@ -177,15 +88,9 @@ is
 
    type Server_Access is access Server_State;
 
-   procedure Shift_Out
-     (Buf   : in out HTTP2.Types.Octet_Array;
-      Len   : in out Natural;
-      Count : Natural);
-
-   procedure Shift_Rx
-     (Buf   : in out Rx_Buffer;
-      Len   : in out Rx_Len_Type;
-      Count : Natural);
+   procedure Reset_Slot_With_Shell
+     (C    : HTTP_Conn_Access;
+      Slot : Session_Slot_Index);
 
    procedure Emit_Access_Log
      (Meta         : App.Request_Metadata;
@@ -195,17 +100,6 @@ is
       Rate_Limited : Boolean := False;
       Retry_After  : Natural := 0);
 
-   procedure Find_Slot
-     (Slots : Stream_Slot_Array;
-      SID   : HTTP2.Types.Non_Zero_Stream_ID;
-      Found : out Boolean;
-      Slot  : out Session_Slot_Index);
-
-   procedure Alloc_Slot
-     (Slots : Stream_Slot_Array;
-      Found : out Boolean;
-      Slot  : out Session_Slot_Index);
-
    procedure Initialize_HTTP_Conn (C : HTTP_Conn_Access);
 
    procedure Mint_Root_Trace (Ctx : out Traceparent.Trace_Context);
@@ -214,42 +108,40 @@ is
      (Srv : Server_Access;
       C   : HTTP_Conn_Access);
 
-   procedure Check_Preface (C : HTTP_Conn_Access);
-
    procedure Handle_Headers_Event
-     (Srv   : Server_Access;
-      C     : HTTP_Conn_Access;
-      Evt   : HTTP2.Connection.Inbound_Event);
+     (Srv : Server_Access;
+      C   : HTTP_Conn_Access;
+      Evt : HTTP2.Connection.Inbound_Event);
 
    procedure Handle_Data_Event
-     (C       : HTTP_Conn_Access;
-      Hdr     : HTTP2.Frames.Frame_Header;
-      Evt     : HTTP2.Connection.Inbound_Event;
-      Pay_End : Rx_Len_Type);
-
-   procedure Dispatch_Inbound_Event
      (Srv     : Server_Access;
       C       : HTTP_Conn_Access;
       Hdr     : HTTP2.Frames.Frame_Header;
       Evt     : HTTP2.Connection.Inbound_Event;
       Pay_End : Rx_Len_Type);
 
+   procedure Dispatch_Inbound_Event
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      C        : HTTP_Conn_Access;
+      Hdr      : HTTP2.Frames.Frame_Header;
+      Evt      : HTTP2.Connection.Inbound_Event;
+      Pay_End  : Rx_Len_Type);
+
    procedure Process_Buffered_Frames
-     (Srv : Server_Access;
-      C   : HTTP_Conn_Access);
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      C        : HTTP_Conn_Access);
 
    procedure Feed_Bytes
      (Srv      : Server_Access;
+      Conn_Idx : Positive;
       C        : HTTP_Conn_Access;
       Input    : HTTP2.Types.Octet_Array;
       Consumed : out Natural);
 
-   function Should_Close_Conn (C : HTTP_Conn_Access) return Boolean;
-   function Has_Pending_Request (C : HTTP_Conn_Access) return Boolean;
    function Active_HTTP_Count (Srv : Server_Access) return Natural;
-   function Has_Open_Stream_Slots (C : HTTP_Conn_Access) return Boolean;
 
-   procedure Pull_Outbound (C : HTTP_Conn_Access);
    procedure Flush_HTTP_Tx (C : HTTP_Conn_Access; OK : out Boolean);
    procedure Close_HTTP_Conn (Srv : Server_Access; Conn_Idx : Positive);
 
@@ -288,8 +180,21 @@ is
      (Srv      : Server_Access;
       Conn_Idx : Positive;
       Slot_Idx : Session_Slot_Index;
-      Body_Len : HTTP2_Router.Types.Request_Body_Len_Type;
+      Body_Len : Inbound_Body_Len_Type;
       Overflow : Boolean);
+
+   procedure Expire_Stream_Slot
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      Slot_Idx : Session_Slot_Index);
+
+   procedure Check_Stream_Deadlines (Srv : Server_Access);
+
+   procedure Earliest_Stream_Deadline_Rem_Ms
+     (Srv     : Server_Access;
+      Now_Ms  : Unsigned_64;
+      Has_DL  : out Boolean;
+      Best_Ms : out Natural);
 
    procedure Drain_Pending_Requests
      (Srv      : Server_Access;
@@ -304,42 +209,15 @@ is
    procedure Begin_Graceful_Shutdown (Srv : Server_Access);
    function All_Drained (Srv : Server_Access) return Boolean;
 
-   procedure Shift_Out
-     (Buf   : in out HTTP2.Types.Octet_Array;
-      Len   : in out Natural;
-      Count : Natural)
+   procedure Reset_Slot_With_Shell
+     (C    : HTTP_Conn_Access;
+      Slot : Session_Slot_Index)
    is
-      Rem_Len : Natural;
    begin
-      if Count = 0 then
-         return;
-      end if;
-      if Count >= Len then
-         Len := 0;
-         return;
-      end if;
-      Rem_Len := Len - Count;
-      for I in 1 .. Rem_Len loop
-         Buf (I) := Buf (I + Count);
-      end loop;
-      Len := Rem_Len;
-   end Shift_Out;
-
-   procedure Shift_Rx
-     (Buf   : in out Rx_Buffer;
-      Len   : in out Rx_Len_Type;
-      Count : Natural)
-   is
-      New_Len : constant Rx_Len_Type := Len - Count;
-   begin
-      if Count = 0 then
-         return;
-      end if;
-      for I in 1 .. New_Len loop
-         Buf (I) := Buf (I + Count);
-      end loop;
-      Len := New_Len;
-   end Shift_Rx;
+      Reset_Stream_Slot (C.Core.Slots (Slot));
+      C.Slot_Ctx (Slot)     := Empty_Context;
+      C.Slot_Started (Slot) := Time_First;
+   end Reset_Slot_With_Shell;
 
    procedure Emit_Access_Log
      (Meta         : App.Request_Metadata;
@@ -355,14 +233,6 @@ is
       Sec      : Integer_64;
       Ms       : Natural;
       Item     : Logger.Access_Log_Entry;
-      M_Len    : constant Natural :=
-        Natural'Min (Meta.Raw_Method.Length, Item.Method'Length);
-      P_Len    : constant Natural :=
-        Natural'Min (Meta.Raw_Path.Length, Item.Path'Length);
-      R_Len    : constant Natural :=
-        Natural'Min (Meta.Request_ID.Length, Item.Request_ID'Length);
-      T_Len    : constant Natural :=
-        Natural'Min (Meta.Trace_Context.Length, Item.Trace'Length);
    begin
       POSIX.Current_Wall_Time (Sec, Ms);
       if Now_Mono > Started_At then
@@ -372,96 +242,29 @@ is
          end if;
       end if;
 
-      Item.Severity     := Logger.Severity_For_Status (Status);
-      Item.Unix_Seconds := Sec;
-      Item.Millis       := Ms;
-      Item.Method_Len   := M_Len;
-      for I in 1 .. M_Len loop
-         Item.Method (I) := Character'Val (Meta.Raw_Method.Data (I));
-      end loop;
-      Item.Path_Len := P_Len;
-      for I in 1 .. P_Len loop
-         Item.Path (I) := Character'Val (Meta.Raw_Path.Data (I));
-      end loop;
-      Item.Status         := Status;
-      Item.Latency_Ms     := Lat_Ms;
-      Item.Bytes_Sent     := Bytes_Sent;
-      Item.Has_Request_ID := Meta.Has_Request_ID and then R_Len > 0;
-      Item.Request_ID_Len := R_Len;
-      for I in 1 .. R_Len loop
-         Item.Request_ID (I) := Character'Val (Meta.Request_ID.Data (I));
-      end loop;
-      Item.Has_Trace := Meta.Has_Trace and then T_Len > 0;
-      Item.Trace_Len := T_Len;
-      for I in 1 .. T_Len loop
-         Item.Trace (I) := Character'Val (Meta.Trace_Context.Data (I));
-      end loop;
-      if Meta.Has_Traceparent
-        and then Traceparent.Is_Valid_Context (Meta.Traceparent_Ctx)
-      then
-         Traceparent.Format_Trace_ID (Meta.Traceparent_Ctx, Item.Trace_ID);
-         Item.Has_Trace_ID := True;
-         Traceparent.Format_Span_ID (Meta.Traceparent_Ctx, Item.Span_ID);
-         Item.Has_Span_ID := True;
-      end if;
-      Item.Rate_Limited := Rate_Limited;
-      Item.Retry_After  := Retry_After;
+      Build_Access_Log_Entry
+        (Meta         => Meta,
+         Unix_Seconds => Sec,
+         Millis       => Ms,
+         Latency_Ms   => Lat_Ms,
+         Status       => Status,
+         Bytes_Sent   => Bytes_Sent,
+         Rate_Limited => Rate_Limited,
+         Retry_After  => Retry_After,
+         Entry_Item   => Item);
 
       Logger.Log_Access (Item);
    end Emit_Access_Log;
 
-   procedure Find_Slot
-     (Slots : Stream_Slot_Array;
-      SID   : HTTP2.Types.Non_Zero_Stream_ID;
-      Found : out Boolean;
-      Slot  : out Session_Slot_Index)
-   is
-   begin
-      for I in Session_Slot_Index loop
-         if Slots (I).Phase /= Slot_Unused and then Slots (I).ID = SID then
-            Found := True;
-            Slot  := I;
-            return;
-         end if;
-      end loop;
-      Found := False;
-      Slot  := 1;
-   end Find_Slot;
-
-   procedure Alloc_Slot
-     (Slots : Stream_Slot_Array;
-      Found : out Boolean;
-      Slot  : out Session_Slot_Index)
-   is
-   begin
-      for I in Session_Slot_Index loop
-         if Slots (I).Phase = Slot_Unused then
-            Found := True;
-            Slot  := I;
-            return;
-         end if;
-      end loop;
-      Found := False;
-      Slot  := 1;
-   end Alloc_Slot;
-
    procedure Initialize_HTTP_Conn (C : HTTP_Conn_Access) is
-      Entries : constant HTTP2.Settings.Setting_Entry_Array (1 .. 1) :=
-        [1 => (ID    => HTTP2.Types.Settings_Max_Concurrent_Streams,
-               Value => HTTP2.Types.UInt32 (Max_Session_Streams))];
-      Stat    : HTTP2.Types.Protocol_Status;
+      Init_OK : Boolean;
    begin
-      C.Preface_Done := False;
-      C.Should_Close := False;
-      C.Peer_GoAway  := False;
-      C.Rx_Buf       := [others => 0];
-      C.Rx_Len       := 0;
-      C.Slots        := [others => Empty_Slot];
-      HTTP2.Connection.Initialize_With_Settings
-        (C.Conn, HTTP2.Types.Server, Entries, Stat);
-      if not HTTP2.Types.Is_OK (Stat) then
-         C.Should_Close := True;
-      end if;
+      Initialize_Conn_Core (C.Core, Init_OK);
+      pragma Unreferenced (Init_OK);
+      for I in Session_Slot_Index loop
+         C.Slot_Ctx (I)     := Empty_Context;
+         C.Slot_Started (I) := Time_First;
+      end loop;
    end Initialize_HTTP_Conn;
 
    procedure Mint_Root_Trace (Ctx : out Traceparent.Trace_Context) is
@@ -500,225 +303,102 @@ is
      (Srv : Server_Access;
       C   : HTTP_Conn_Access)
    is
-      S_Found    : Boolean;
-      S_Slot     : HTTP2.Streams.Stream_Slot_Index;
-      Remaining  : Natural;
-      Strm_Win   : HTTP2.Types.Window_Size;
-      Conn_Win   : Natural;
-      Max_F      : Positive;
-      Out_Space  : Natural;
-      Chunk      : Natural;
-      Sent       : Natural;
-      Is_End     : Boolean;
-      Stat       : HTTP2.Types.Protocol_Status;
-      Empty_Data : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+      Need_Refill : Boolean;
+      Sent_Any    : Boolean;
+      Completed   : Boolean;
+      Reset_Now   : Boolean;
    begin
-      if C.Conn.State = HTTP2.Connection.Closed then
+      Flush_Buffered_Responses (C.Core);
+      if C.Core.Conn.State = HTTP2.Connection.Closed then
          return;
       end if;
 
       for I in Session_Slot_Index loop
-         exit when C.Conn.State = HTTP2.Connection.Closed;
-         if C.Slots (I).Phase = Slot_Sending_Buffered then
-            Pull_Outbound (C);
-            Conn_Win := Natural (C.Conn.Send_Conn_Window);
-            exit when Conn_Win = 0;
-
-            HTTP2.Streams.Find_Slot
-              (C.Conn.Streams, C.Slots (I).ID, S_Found, S_Slot);
-            if not S_Found then
-               C.Slots (I) := Empty_Slot;
-            else
-               Strm_Win := C.Conn.Streams.Entries (S_Slot).Send_Window;
-               Out_Space :=
-                 HTTP2.Connection.Max_Outbound_Buffer_Size - C.Conn.Out_Len;
-               Remaining := C.Slots (I).Resp_Len - C.Slots (I).Resp_Sent;
-               Max_F := Positive (C.Conn.Peer_Settings.Max_Frame_Size_Val);
-               Chunk := Compute_Stream_Chunk_Size
-                 (Remaining, Max_F, Conn_Win, Strm_Win, Out_Space);
-               if Chunk > 0 then
-                  Sent   := C.Slots (I).Resp_Sent;
-                  Is_End := (Sent + Chunk = C.Slots (I).Resp_Len);
-                  HTTP2.Connection.Queue_Data
-                    (C.Conn,
-                     C.Slots (I).ID,
-                     C.Slots (I).Resp_Buf (Sent + 1 .. Sent + Chunk),
-                     End_Stream => Is_End,
-                     Status     => Stat);
-                  if not HTTP2.Types.Is_OK (Stat) or else Is_End then
-                     C.Slots (I) := Empty_Slot;
-                  else
-                     C.Slots (I).Resp_Sent := Sent + Chunk;
-                  end if;
-               end if;
-            end if;
-
-         elsif C.Slots (I).Phase = Slot_Streaming_Response then
+         exit when C.Core.Conn.State = HTTP2.Connection.Closed;
+         if C.Core.Slots (I).Phase = Slot_Streaming_Response then
             for Pump_Iter in 1 .. 8 loop
-               exit when C.Conn.State = HTTP2.Connection.Closed;
-               exit when C.Slots (I).Phase /= Slot_Streaming_Response;
+               exit when C.Core.Conn.State = HTTP2.Connection.Closed;
+               exit when C.Core.Slots (I).Phase /= Slot_Streaming_Response;
 
-               Pull_Outbound (C);
-               Out_Space :=
-                 HTTP2.Connection.Max_Outbound_Buffer_Size - C.Conn.Out_Len;
-               exit when Out_Space <= HTTP2.Types.Frame_Header_Size;
-
-               HTTP2.Streams.Find_Slot
-                 (C.Conn.Streams, C.Slots (I).ID, S_Found, S_Slot);
-               if not S_Found then
-                  C.Slots (I) := Empty_Slot;
-                  exit;
-               end if;
-
-               Conn_Win := Natural (C.Conn.Send_Conn_Window);
-               Strm_Win := C.Conn.Streams.Entries (S_Slot).Send_Window;
-
-               --  Refill the slot's uniform Resp_Buf on demand when empty
-               --  and peer flow-control windows allow sending.
-               if C.Slots (I).Resp_Sent = C.Slots (I).Resp_Len
-                 and then not C.Slots (I).Stream_EOF
-               then
-                  exit when Conn_Win = 0 or else Strm_Win <= 0;
+               Step_Streaming_Slot
+                 (C.Core, I, Need_Refill, Sent_Any, Completed, Reset_Now);
+               if Need_Refill then
                   declare
                      Prod_Len  : Natural := 0;
                      Prod_Done : Boolean := True;
                   begin
                      Srv.Handlers.On_Stream_Chunk
-                       (Stream_Tag => C.Slots (I).Stream_Tag,
-                        Ctx        => C.Slots (I).Ctx,
-                        Chunk_Buf  => C.Slots (I).Resp_Buf,
+                       (Stream_Tag => C.Core.Slots (I).Stream_Tag,
+                        Ctx        => C.Slot_Ctx (I),
+                        Chunk_Buf  => C.Core.Slots (I).Resp_Buf,
                         Chunk_Len  => Prod_Len,
                         Done       => Prod_Done);
-                     if Prod_Len > C.Slots (I).Resp_Buf'Length then
-                        Prod_Len := C.Slots (I).Resp_Buf'Length;
+                     if Prod_Len > C.Core.Slots (I).Resp_Buf'Length then
+                        Prod_Len := C.Core.Slots (I).Resp_Buf'Length;
                      end if;
-                     C.Slots (I).Resp_Len  := Prod_Len;
-                     C.Slots (I).Resp_Sent := 0;
+                     C.Core.Slots (I).Resp_Len  := Prod_Len;
+                     C.Core.Slots (I).Resp_Sent := 0;
                      if Prod_Len = 0 and then not Prod_Done then
-                        C.Slots (I).Stream_EOF := True;
+                        C.Core.Slots (I).Stream_EOF := True;
                      else
-                        C.Slots (I).Stream_EOF := Prod_Done;
+                        C.Core.Slots (I).Stream_EOF := Prod_Done;
                      end if;
                   end;
+                  Step_Streaming_Slot
+                    (C.Core, I, Need_Refill, Sent_Any, Completed, Reset_Now);
                end if;
 
-               Remaining := C.Slots (I).Resp_Len - C.Slots (I).Resp_Sent;
-
-               --  Final empty DATA frame with END_STREAM (exempt from flow
-               --  control per RFC 9113 Section 6.9.1).
-               if Remaining = 0 and then C.Slots (I).Stream_EOF then
-                  HTTP2.Connection.Queue_Data
-                    (C.Conn,
-                     C.Slots (I).ID,
-                     Empty_Data,
-                     End_Stream => True,
-                     Status     => Stat);
-                  if HTTP2.Types.Is_OK (Stat) then
-                     Emit_Access_Log
-                       (C.Slots (I).Meta,
-                        C.Slots (I).Started_At,
-                        Natural (C.Slots (I).Stream_Status),
-                        C.Slots (I).Stream_Bytes_Sent);
-                     Notify_Response_Emit
-                       (Srv, C.Slots (I).ID,
-                        C.Slots (I).Head.Method, C.Slots (I).Head.Path,
-                        C.Slots (I).Stream_Status,
-                        C.Slots (I).Stream_Bytes_Sent);
-                  end if;
-                  C.Slots (I) := Empty_Slot;
-                  exit;
+               if Sent_Any then
+                  C.Last_Activity := Clock;
                end if;
 
-               Max_F := Positive (C.Conn.Peer_Settings.Max_Frame_Size_Val);
-               Chunk := Compute_Stream_Chunk_Size
-                 (Remaining, Max_F, Conn_Win, Strm_Win, Out_Space);
-               exit when Chunk = 0;
-
-               Sent   := C.Slots (I).Resp_Sent;
-               Is_End := C.Slots (I).Stream_EOF
-                         and then Sent + Chunk = C.Slots (I).Resp_Len;
-               HTTP2.Connection.Queue_Data
-                 (C.Conn,
-                  C.Slots (I).ID,
-                  C.Slots (I).Resp_Buf (Sent + 1 .. Sent + Chunk),
-                  End_Stream => Is_End,
-                  Status     => Stat);
-               if not HTTP2.Types.Is_OK (Stat) then
-                  C.Slots (I) := Empty_Slot;
-                  exit;
-               end if;
-
-               C.Slots (I).Resp_Sent := Sent + Chunk;
-               C.Slots (I).Stream_Bytes_Sent :=
-                 C.Slots (I).Stream_Bytes_Sent + Unsigned_64 (Chunk);
-               C.Last_Activity := Clock;
-
-               if Is_End then
+               if Completed then
                   Emit_Access_Log
-                    (C.Slots (I).Meta,
-                     C.Slots (I).Started_At,
-                     Natural (C.Slots (I).Stream_Status),
-                     C.Slots (I).Stream_Bytes_Sent);
+                    (C.Core.Slots (I).Meta,
+                     C.Slot_Started (I),
+                     Natural (C.Core.Slots (I).Stream_Status),
+                     C.Core.Slots (I).Stream_Bytes_Sent);
                   Notify_Response_Emit
-                    (Srv, C.Slots (I).ID,
-                     C.Slots (I).Head.Method, C.Slots (I).Head.Path,
-                     C.Slots (I).Stream_Status,
-                     C.Slots (I).Stream_Bytes_Sent);
-                  C.Slots (I) := Empty_Slot;
+                    (Srv, C.Core.Slots (I).ID,
+                     C.Core.Slots (I).Head.Method,
+                     C.Core.Slots (I).Head.Path,
+                     C.Core.Slots (I).Stream_Status,
+                     C.Core.Slots (I).Stream_Bytes_Sent);
+               end if;
+
+               if Reset_Now then
+                  Reset_Slot_With_Shell (C, I);
                   exit;
                end if;
 
-               Pull_Outbound (C);
-               exit when Tx_Buf_Cap - C.Tx_Len <
+               exit when not Sent_Any;
+               exit when Tx_Buf_Cap - C.Core.Tx_Len <
                  HTTP2.Connection.Max_Outbound_Buffer_Size;
             end loop;
          end if;
       end loop;
    end Flush_Pending_Responses;
 
-   procedure Check_Preface (C : HTTP_Conn_Access) is
-      Consumed : Natural;
-      Stat     : HTTP2.Types.Protocol_Status;
-   begin
-      if C.Preface_Done
-        or else C.Rx_Len < HTTP2.Types.Client_Preface_Length
-      then
-         return;
-      end if;
-
-      HTTP2.Connection.Consume_Client_Preface
-        (C.Conn, C.Rx_Buf (1 .. C.Rx_Len), Consumed, Stat);
-      if HTTP2.Types.Is_OK (Stat) and then Consumed <= C.Rx_Len then
-         Shift_Rx (C.Rx_Buf, C.Rx_Len, Consumed);
-         C.Preface_Done := True;
-      else
-         C.Should_Close := True;
-      end if;
-   end Check_Preface;
-
    procedure Handle_Headers_Event
      (Srv : Server_Access;
       C   : HTTP_Conn_Access;
       Evt : HTTP2.Connection.Inbound_Event)
    is
-      SID   : HTTP2.Types.Non_Zero_Stream_ID;
-      Found : Boolean;
-      Slot  : Session_Slot_Index;
-      Head  : HTTP2_Router.Types.Request_Head;
-      Meta  : App.Request_Metadata;
-      M     : HTTP2_Router.Dispatch.Match_Result;
+      SID       : HTTP2.Types.Non_Zero_Stream_ID;
+      Found     : Boolean;
+      Allocated : Boolean;
+      Slot      : Session_Slot_Index;
+      Head      : HTTP2_Router.Types.Request_Head;
+      Meta      : App.Request_Metadata;
+      M         : HTTP2_Router.Dispatch.Match_Result;
    begin
       if Evt.Stream = HTTP2.Types.Connection_Stream_ID then
          return;
       end if;
       SID := HTTP2.Types.Non_Zero_Stream_ID (Evt.Stream);
 
-      Find_Slot (C.Slots, SID, Found, Slot);
+      Find_Slot (C.Core.Slots, SID, Found, Slot);
       if not Found then
-         Alloc_Slot (C.Slots, Found, Slot);
-         if not Found then
-            return;
-         end if;
          HTTP2_Router.Types.Extract_Request_Head (Evt.Fields, Head);
          App.Extract_Request_Metadata (Evt.Fields, Meta);
          if not Meta.Has_Traceparent then
@@ -726,6 +406,20 @@ is
             Meta.Has_Traceparent := True;
          end if;
          HTTP2_Router.Dispatch.Match_Request_Head (Srv.Table, Head, M);
+         Init_New_Stream_Slot
+           (C          => C.Core,
+            SID        => SID,
+            Head       => Head,
+            Meta       => Meta,
+            Match      => M,
+            End_Stream => Evt.End_Stream,
+            Now_Ms     => Unsigned_64 (POSIX.Current_Monotonic_Ms),
+            Timeout_Ms => Srv.Cfg.Request_Timeout_Ms,
+            Allocated  => Allocated,
+            Slot       => Slot);
+         if not Allocated then
+            return;
+         end if;
          if C.Slot_Fields (Slot) = null then
             C.Slot_Fields (Slot) := new HTTP2.HPACK.Field_List;
          end if;
@@ -737,173 +431,234 @@ is
          for I in 1 .. Evt.Fields.Arena_Len loop
             C.Slot_Fields (Slot).Arena (I) := Evt.Fields.Arena (I);
          end loop;
-         C.Slots (Slot).ID              := SID;
-         C.Slots (Slot).Head            := Head;
-         C.Slots (Slot).Meta            := Meta;
-         C.Slots (Slot).Started_At      := Clock;
-         C.Slots (Slot).Match           := M;
-         C.Slots (Slot).Body_Len        := 0;
-         C.Slots (Slot).Body_Overflowed := False;
-         C.Slots (Slot).Resp_Len        := 0;
-         C.Slots (Slot).Resp_Sent       := 0;
-         C.Slots (Slot).Ctx             := Empty_Context;
-         C.Slots (Slot).Steps           := 0;
-         C.Slots (Slot).Phase           :=
-           (if Evt.End_Stream then Slot_Pending_App else Slot_Receiving_Body);
+         C.Slot_Started (Slot) := Clock;
+         C.Slot_Ctx (Slot)     := Empty_Context;
       else
          if Evt.End_Stream
-           and then C.Slots (Slot).Phase = Slot_Receiving_Body
+           and then C.Core.Slots (Slot).Phase = Slot_Receiving_Body
          then
-            C.Slots (Slot).Phase := Slot_Pending_App;
+            if Should_Stream_Inbound
+                 (Srv.Handlers.On_Request_Chunk /=
+                    Default_On_Request_Chunk'Access,
+                  C.Core.Slots (Slot).Match)
+              and then not C.Core.Slots (Slot).Inbound_Aborted
+            then
+               declare
+                  Aborted : Boolean := False;
+               begin
+                  Active_Request_Fields     := C.Slot_Fields (Slot);
+                  Active_Request_Trace      :=
+                    C.Core.Slots (Slot).Meta.Traceparent_Ctx;
+                  Active_Request_Tracestate :=
+                    C.Core.Slots (Slot).Meta.Tracestate;
+                  Srv.Handlers.On_Request_Chunk
+                    (Match        => C.Core.Slots (Slot).Match,
+                     Head         => C.Core.Slots (Slot).Head,
+                     Chunk        =>
+                       C.Core.Slots (Slot).Body_Buf
+                         (1 .. C.Core.Slots (Slot).Body_Len),
+                     Is_Final     => True,
+                     Ctx          => C.Slot_Ctx (Slot),
+                     Abort_Stream => Aborted);
+                  Active_Request_Fields     := null;
+                  Active_Request_Trace      := Traceparent.Empty_Trace_Context;
+                  Active_Request_Tracestate := Traceparent.Empty_Tracestate;
+                  C.Core.Slots (Slot).Streamed_Inbound := True;
+                  C.Core.Slots (Slot).Body_Len         := 0;
+                  if Aborted then
+                     C.Core.Slots (Slot).Inbound_Aborted := True;
+                     C.Core.Slots (Slot).Body_Overflowed := True;
+                  end if;
+               end;
+            end if;
+            C.Core.Slots (Slot).Phase := Slot_Pending_App;
          end if;
       end if;
    end Handle_Headers_Event;
 
    procedure Handle_Data_Event
-     (C       : HTTP_Conn_Access;
-      Hdr     : HTTP2.Frames.Frame_Header;
-      Evt     : HTTP2.Connection.Inbound_Event;
-      Pay_End : Rx_Len_Type)
-   is
-      Stat    : HTTP2.Types.Protocol_Status;
-      S_Found : Boolean;
-      S_Slot  : HTTP2.Streams.Stream_Slot_Index;
-      A_Found : Boolean;
-      A_Slot  : Session_Slot_Index;
-      SID     : HTTP2.Types.Non_Zero_Stream_ID;
-      Is_Builtin : Boolean;
-   begin
-      if Evt.Stream = HTTP2.Types.Connection_Stream_ID then
-         return;
-      end if;
-      SID := HTTP2.Types.Non_Zero_Stream_ID (Evt.Stream);
-
-      if Hdr.Length > 0 and then C.Conn.State /= HTTP2.Connection.Closed then
-         if HTTP2.Types.Window_Size (Hdr.Length)
-           <= HTTP2.Types.Max_Window_Size - C.Conn.Recv_Conn_Window
-         then
-            HTTP2.Connection.Queue_Window_Update
-              (C.Conn, HTTP2.Types.Connection_Stream_ID,
-               HTTP2.Types.Window_Increment (Hdr.Length), Stat);
-            if not HTTP2.Types.Is_OK (Stat) then
-               C.Should_Close := True;
-            end if;
-         end if;
-
-         if not Evt.End_Stream then
-            HTTP2.Streams.Find_Slot (C.Conn.Streams, SID, S_Found, S_Slot);
-            if S_Found
-              and then Long_Long_Integer
-                         (C.Conn.Streams.Entries (S_Slot).Recv_Window)
-                       + Long_Long_Integer (Hdr.Length)
-                       <= Long_Long_Integer (HTTP2.Types.Max_Window_Size)
-            then
-               HTTP2.Connection.Queue_Window_Update
-                 (C.Conn, SID,
-                  HTTP2.Types.Window_Increment (Hdr.Length), Stat);
-               if not HTTP2.Types.Is_OK (Stat)
-                 and then Stat.Scope = HTTP2.Types.Connection_Error
-               then
-                  C.Should_Close := True;
-               end if;
-            end if;
-         end if;
-      end if;
-
-      Find_Slot (C.Slots, SID, A_Found, A_Slot);
-      if not A_Found then
-         return;
-      end if;
-
-      Is_Builtin :=
-        (C.Slots (A_Slot).Match.Outcome /= HTTP2_Router.Dispatch.Match_OK
-         or else C.Slots (A_Slot).Match.Target =
-                   HTTP2_Router.Dispatch.Target_Health_Live
-         or else C.Slots (A_Slot).Match.Target =
-                   HTTP2_Router.Dispatch.Target_Health_Ready
-         or else C.Slots (A_Slot).Match.Target =
-                   HTTP2_Router.Dispatch.Target_None);
-
-      if C.Slots (A_Slot).Phase = Slot_Receiving_Body
-        and then not Is_Builtin
-        and then Evt.Data_Length > 0
-      then
-         declare
-            Data_Start : constant Natural :=
-              HTTP2.Types.Frame_Header_Size + Natural (Evt.Data_Offset) + 1;
-            Data_Len   : constant Natural := Natural (Evt.Data_Length);
-            Limit      : constant HTTP2_Router.Types.Request_Body_Len_Type :=
-              C.Slots (A_Slot).Match.Max_Body_Bytes;
-            Cur_Len    : constant HTTP2_Router.Types.Request_Body_Len_Type :=
-              C.Slots (A_Slot).Body_Len;
-         begin
-            if Data_Len <= Pay_End
-              and then Data_Start - 1 <= Pay_End - Data_Len
-            then
-               if C.Slots (A_Slot).Body_Overflowed
-                 or else Data_Len > Limit - Cur_Len
-               then
-                  C.Slots (A_Slot).Body_Overflowed := True;
-               else
-                  for I in 0 .. Data_Len - 1 loop
-                     C.Slots (A_Slot).Body_Buf (Cur_Len + 1 + I) :=
-                       C.Rx_Buf (Data_Start + I);
-                  end loop;
-                  C.Slots (A_Slot).Body_Len := Cur_Len + Data_Len;
-               end if;
-            end if;
-         end;
-      end if;
-
-      if Evt.End_Stream
-        and then C.Slots (A_Slot).Phase = Slot_Receiving_Body
-      then
-         C.Slots (A_Slot).Phase := Slot_Pending_App;
-      end if;
-   end Handle_Data_Event;
-
-   procedure Dispatch_Inbound_Event
      (Srv     : Server_Access;
       C       : HTTP_Conn_Access;
       Hdr     : HTTP2.Frames.Frame_Header;
       Evt     : HTTP2.Connection.Inbound_Event;
       Pay_End : Rx_Len_Type)
    is
-      Stat    : HTTP2.Types.Protocol_Status;
       A_Found : Boolean;
       A_Slot  : Session_Slot_Index;
+      SID     : HTTP2.Types.Non_Zero_Stream_ID;
+   begin
+      if Evt.Stream = HTTP2.Types.Connection_Stream_ID then
+         return;
+      end if;
+      SID := HTTP2.Types.Non_Zero_Stream_ID (Evt.Stream);
+
+      Apply_Data_Window_Updates (C.Core, SID, Hdr.Length, Evt.End_Stream);
+
+      Find_Slot (C.Core.Slots, SID, A_Found, A_Slot);
+      if not A_Found then
+         return;
+      end if;
+
+      if C.Core.Slots (A_Slot).Phase = Slot_Receiving_Body
+        and then Should_Stream_Inbound
+                   (Srv.Handlers.On_Request_Chunk /=
+                      Default_On_Request_Chunk'Access,
+                    C.Core.Slots (A_Slot).Match)
+      then
+         if Evt.Data_Length > 0
+           and then not C.Core.Slots (A_Slot).Inbound_Aborted
+         then
+            declare
+               Data_Start : constant Natural :=
+                 HTTP2.Types.Frame_Header_Size
+                 + Natural (Evt.Data_Offset) + 1;
+               Data_Len   : constant Natural := Natural (Evt.Data_Length);
+               Pay_Off    : Natural := 0;
+               B_Len      : Natural := C.Core.Slots (A_Slot).Body_Len;
+               Flush_Now  : Boolean := False;
+               Aborted    : Boolean := False;
+            begin
+               if Data_Len <= Pay_End
+                 and then Data_Start - 1 <= Pay_End - Data_Len
+               then
+                  while Pay_Off < Data_Len
+                    and then not C.Core.Slots (A_Slot).Inbound_Aborted
+                  loop
+                     Step_Streaming_Data
+                       (Buf            => C.Core.Slots (A_Slot).Body_Buf,
+                        Body_Len       => B_Len,
+                        Slot_Cap       => Max_Inbound_Body_Bytes,
+                        Payload        => C.Core.Rx_Buf
+                          (Data_Start .. Data_Start + Data_Len - 1),
+                        Payload_Offset => Pay_Off,
+                        Flush_Needed   => Flush_Now);
+                     C.Core.Slots (A_Slot).Body_Len := B_Len;
+                     if Flush_Now then
+                        Active_Request_Fields     := C.Slot_Fields (A_Slot);
+                        Active_Request_Trace      :=
+                          C.Core.Slots (A_Slot).Meta.Traceparent_Ctx;
+                        Active_Request_Tracestate :=
+                          C.Core.Slots (A_Slot).Meta.Tracestate;
+                        Srv.Handlers.On_Request_Chunk
+                          (Match        => C.Core.Slots (A_Slot).Match,
+                           Head         => C.Core.Slots (A_Slot).Head,
+                           Chunk        =>
+                             C.Core.Slots (A_Slot).Body_Buf (1 .. B_Len),
+                           Is_Final     => False,
+                           Ctx          => C.Slot_Ctx (A_Slot),
+                           Abort_Stream => Aborted);
+                        Active_Request_Fields     := null;
+                        Active_Request_Trace      :=
+                          Traceparent.Empty_Trace_Context;
+                        Active_Request_Tracestate :=
+                          Traceparent.Empty_Tracestate;
+                        C.Core.Slots (A_Slot).Streamed_Inbound := True;
+                        B_Len                                  := 0;
+                        C.Core.Slots (A_Slot).Body_Len         := 0;
+                        if Aborted then
+                           C.Core.Slots (A_Slot).Inbound_Aborted := True;
+                           C.Core.Slots (A_Slot).Body_Overflowed := True;
+                        end if;
+                     end if;
+                  end loop;
+               end if;
+            end;
+         end if;
+
+         if Evt.End_Stream
+           and then not C.Core.Slots (A_Slot).Inbound_Aborted
+         then
+            declare
+               Aborted : Boolean := False;
+            begin
+               Active_Request_Fields     := C.Slot_Fields (A_Slot);
+               Active_Request_Trace      :=
+                 C.Core.Slots (A_Slot).Meta.Traceparent_Ctx;
+               Active_Request_Tracestate :=
+                 C.Core.Slots (A_Slot).Meta.Tracestate;
+               Srv.Handlers.On_Request_Chunk
+                 (Match        => C.Core.Slots (A_Slot).Match,
+                  Head         => C.Core.Slots (A_Slot).Head,
+                  Chunk        =>
+                    C.Core.Slots (A_Slot).Body_Buf
+                      (1 .. C.Core.Slots (A_Slot).Body_Len),
+                  Is_Final     => True,
+                  Ctx          => C.Slot_Ctx (A_Slot),
+                  Abort_Stream => Aborted);
+               Active_Request_Fields     := null;
+               Active_Request_Trace      := Traceparent.Empty_Trace_Context;
+               Active_Request_Tracestate := Traceparent.Empty_Tracestate;
+               C.Core.Slots (A_Slot).Streamed_Inbound := True;
+               C.Core.Slots (A_Slot).Body_Len         := 0;
+               if Aborted then
+                  C.Core.Slots (A_Slot).Inbound_Aborted := True;
+                  C.Core.Slots (A_Slot).Body_Overflowed := True;
+               end if;
+            end;
+         end if;
+
+         if Evt.End_Stream
+           and then C.Core.Slots (A_Slot).Phase = Slot_Receiving_Body
+         then
+            C.Core.Slots (A_Slot).Phase := Slot_Pending_App;
+         end if;
+      else
+         Apply_Buffered_Data_Frame (C.Core, A_Slot, Evt, Pay_End);
+      end if;
+   end Handle_Data_Event;
+
+   procedure Dispatch_Inbound_Event
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      C        : HTTP_Conn_Access;
+      Hdr      : HTTP2.Frames.Frame_Header;
+      Evt      : HTTP2.Connection.Inbound_Event;
+      Pay_End  : Rx_Len_Type)
+   is
+      Was_Found   : Boolean;
+      Cancel_DB   : Boolean;
+      Abort_Tx    : Boolean;
+      Cancel_HTTP : Boolean;
+      Reset_Slot  : Session_Slot_Index;
    begin
       case Evt.Kind is
          when HTTP2.Connection.Event_Headers_Received =>
             Handle_Headers_Event (Srv, C, Evt);
 
          when HTTP2.Connection.Event_Data_Received =>
-            Handle_Data_Event (C, Hdr, Evt, Pay_End);
+            Handle_Data_Event (Srv, C, Hdr, Evt, Pay_End);
 
          when HTTP2.Connection.Event_RST_Stream_Received
             | HTTP2.Connection.Event_Stream_Error =>
             if Evt.Stream /= HTTP2.Types.Connection_Stream_ID then
-               Find_Slot
-                 (C.Slots, HTTP2.Types.Non_Zero_Stream_ID (Evt.Stream),
-                  A_Found, A_Slot);
-               if A_Found then
-                  C.Slots (A_Slot) := Empty_Slot;
-               end if;
+               declare
+                  SID : constant HTTP2.Types.Non_Zero_Stream_ID :=
+                    HTTP2.Types.Non_Zero_Stream_ID (Evt.Stream);
+               begin
+                  Apply_Stream_Reset_Or_Error
+                    (C.Core, SID, Was_Found, Cancel_DB, Abort_Tx,
+                     Cancel_HTTP, Reset_Slot);
+                  if Was_Found then
+                     if Cancel_DB then
+                        PG_Driver.Cancel_For_Stream (Srv.PG, Conn_Idx, SID);
+                     elsif Abort_Tx then
+                        PG_Driver.Abort_Tx_For_Stream (Srv.PG, Conn_Idx, SID);
+                     end if;
+                     if Cancel_HTTP then
+                        HTTP_Client_Driver.Cancel_For_Stream
+                          (Srv.Out_HTTP, Conn_Idx, SID);
+                     end if;
+                     C.Slot_Ctx (Reset_Slot)     := Empty_Context;
+                     C.Slot_Started (Reset_Slot) := Time_First;
+                  end if;
+               end;
             end if;
 
          when HTTP2.Connection.Event_GoAway_Received =>
-            C.Peer_GoAway := True;
+            C.Core.Peer_GoAway := True;
 
          when HTTP2.Connection.Event_Connection_Error =>
-            if C.Conn.State /= HTTP2.Connection.Closed then
-               HTTP2.Connection.Queue_GoAway
-                 (C.Conn, C.Conn.Streams.Last_Peer_Stream_ID,
-                  Evt.Status.Conn_Err_Code, Stat);
-               if not HTTP2.Types.Is_OK (Stat) then
-                  C.Conn.State := HTTP2.Connection.Closed;
-               end if;
-            end if;
-            C.Should_Close := True;
+            Apply_Connection_Error (C.Core, Evt.Status.Conn_Err_Code);
 
          when HTTP2.Connection.Event_None
             | HTTP2.Connection.Event_Settings_Received
@@ -917,125 +672,53 @@ is
    end Dispatch_Inbound_Event;
 
    procedure Process_Buffered_Frames
-     (Srv : Server_Access;
-      C   : HTTP_Conn_Access)
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      C        : HTTP_Conn_Access)
    is
+      Has_Frame : Boolean;
       Hdr       : HTTP2.Frames.Frame_Header;
-      Pay_Len   : Natural;
-      Total_Len : Natural;
       Evt       : HTTP2.Connection.Inbound_Event;
-      Stat      : HTTP2.Types.Protocol_Status;
+      Total_Len : Rx_Len_Type;
    begin
-      while C.Preface_Done
-        and then not C.Should_Close
-        and then C.Conn.State /= HTTP2.Connection.Closed
-        and then C.Rx_Len >= HTTP2.Types.Frame_Header_Size
       loop
-         Hdr := HTTP2.Frames.Decode_Header
-           (C.Rx_Buf (1 .. HTTP2.Types.Frame_Header_Size));
-
-         Pay_Len := Natural (Hdr.Length);
-         if Pay_Len > Max_Rx_Payload_Size then
-            HTTP2.Connection.Queue_GoAway
-              (C.Conn, C.Conn.Streams.Last_Peer_Stream_ID,
-               HTTP2.Types.Err_Frame_Size_Error, Stat);
-            if not HTTP2.Types.Is_OK (Stat) then
-               C.Conn.State := HTTP2.Connection.Closed;
-            end if;
-            C.Should_Close := True;
-            return;
-         end if;
-
-         Total_Len := HTTP2.Types.Frame_Header_Size + Pay_Len;
-         exit when C.Rx_Len < Total_Len;
-
-         HTTP2.Connection.Process_Frame
-           (C.Conn, Hdr,
-            C.Rx_Buf (HTTP2.Types.Frame_Header_Size + 1 .. Total_Len), Evt);
-
-         Dispatch_Inbound_Event (Srv, C, Hdr, Evt, Total_Len);
-         Shift_Rx (C.Rx_Buf, C.Rx_Len, Total_Len);
+         Pop_Next_Frame (C.Core, Has_Frame, Hdr, Evt, Total_Len);
+         exit when not Has_Frame;
+         Dispatch_Inbound_Event (Srv, Conn_Idx, C, Hdr, Evt, Total_Len);
+         Consume_Rx_Frame (C.Core, Total_Len);
       end loop;
    end Process_Buffered_Frames;
 
    procedure Feed_Bytes
      (Srv      : Server_Access;
+      Conn_Idx : Positive;
       C        : HTTP_Conn_Access;
       Input    : HTTP2.Types.Octet_Array;
       Consumed : out Natural)
    is
-      Space : constant Natural := Max_Rx_Buffer_Size - C.Rx_Len;
-      Copy  : constant Natural := Natural'Min (Space, Input'Length);
    begin
-      for I in 0 .. Copy - 1 loop
-         C.Rx_Buf (C.Rx_Len + 1 + I) := Input (Input'First + I);
-      end loop;
-      C.Rx_Len := C.Rx_Len + Copy;
-      Consumed := Copy;
+      Append_Rx_Bytes (C.Core, Input, Consumed);
 
-      if not C.Preface_Done then
-         Check_Preface (C);
+      if not C.Core.Preface_Done then
+         Check_Preface (C.Core);
       end if;
 
-      if C.Preface_Done and then not C.Should_Close then
-         Process_Buffered_Frames (Srv, C);
+      if C.Core.Preface_Done and then not C.Core.Should_Close then
+         Process_Buffered_Frames (Srv, Conn_Idx, C);
          Flush_Pending_Responses (Srv, C);
       end if;
    end Feed_Bytes;
-
-   function Should_Close_Conn (C : HTTP_Conn_Access) return Boolean is
-     (C.Should_Close or else C.Conn.State = HTTP2.Connection.Closed);
-
-   function Has_Pending_Request (C : HTTP_Conn_Access) return Boolean is
-   begin
-      for I in Session_Slot_Index loop
-         if C.Slots (I).Phase = Slot_Pending_App then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Has_Pending_Request;
 
    function Active_HTTP_Count (Srv : Server_Access) return Natural is
       Cnt : Natural := 0;
    begin
       for I in Srv.Conns'Range loop
-         if Srv.Conns (I) /= null and then Srv.Conns (I).Active then
+         if Srv.Conns (I) /= null and then Srv.Conns (I).Core.Active then
             Cnt := Cnt + 1;
          end if;
       end loop;
       return Cnt;
    end Active_HTTP_Count;
-
-   function Has_Open_Stream_Slots (C : HTTP_Conn_Access) return Boolean is
-   begin
-      for I in Session_Slot_Index loop
-         if C.Slots (I).Phase /= Slot_Unused then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Has_Open_Stream_Slots;
-
-   procedure Pull_Outbound (C : HTTP_Conn_Access) is
-      Out_Len : Natural;
-   begin
-      while C.Conn.Out_Len > 0 loop
-         exit when Tx_Buf_Cap - C.Tx_Len <
-           HTTP2.Connection.Max_Outbound_Buffer_Size;
-         declare
-            Out_Buf : HTTP2.Types.Octet_Array
-              (1 .. HTTP2.Connection.Max_Outbound_Buffer_Size);
-         begin
-            HTTP2.Connection.Drain_Outbound (C.Conn, Out_Buf, Out_Len);
-            exit when Out_Len = 0;
-            for I in 0 .. Out_Len - 1 loop
-               C.Tx_Buf (C.Tx_Len + 1 + I) := Out_Buf (1 + I);
-            end loop;
-            C.Tx_Len := C.Tx_Len + Out_Len;
-         end;
-      end loop;
-   end Pull_Outbound;
 
    procedure Flush_HTTP_Tx (C : HTTP_Conn_Access; OK : out Boolean) is
       Written : Natural;
@@ -1043,35 +726,35 @@ is
       Step_OK : Boolean;
    begin
       OK := True;
-      Pull_Outbound (C);
-      while C.FD /= POSIX.Invalid_FD and then C.Tx_Len > 0 loop
+      Pull_Outbound (C.Core);
+      while C.FD /= POSIX.Invalid_FD and then C.Core.Tx_Len > 0 loop
          POSIX.Write_Non_Blocking
-           (C.FD, C.Tx_Buf, C.Tx_Len, Written, WBlock, Step_OK);
+           (C.FD, C.Core.Tx_Buf, C.Core.Tx_Len, Written, WBlock, Step_OK);
          if not Step_OK then
             OK := False;
             return;
          end if;
          exit when WBlock or else Written = 0;
-         Shift_Out (C.Tx_Buf, C.Tx_Len, Written);
+         Consume_Tx_Bytes (C.Core, Written);
          C.Last_Activity := Clock;
-         Pull_Outbound (C);
+         Pull_Outbound (C.Core);
       end loop;
    end Flush_HTTP_Tx;
 
    procedure Close_HTTP_Conn (Srv : Server_Access; Conn_Idx : Positive) is
       C : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
    begin
-      if C = null or else not C.Active then
+      if C = null or else not C.Core.Active then
          return;
       end if;
 
       PG_Driver.Cancel_For_HTTP_Connection (Srv.PG, Conn_Idx);
       HTTP_Client_Driver.Cancel_For_HTTP_Connection (Srv.Out_HTTP, Conn_Idx);
-      C.Pending_DB   := 0;
-      C.Pending_HTTP := 0;
+      C.Core.Pending_DB   := 0;
+      C.Core.Pending_HTTP := 0;
 
       for I in Session_Slot_Index loop
-         C.Slots (I) := Empty_Slot;
+         Reset_Slot_With_Shell (C, I);
       end loop;
 
       if C.FD /= POSIX.Invalid_FD then
@@ -1079,11 +762,11 @@ is
          POSIX.Close_FD (C.FD);
       end if;
 
-      C.Active         := False;
-      C.Tx_Len         := 0;
-      C.Peer_IP_Len    := 0;
-      C.GoAway_Queued  := False;
-      C.Close_After_Tx := False;
+      C.Core.Active         := False;
+      C.Core.Tx_Len         := 0;
+      C.Core.Peer_IP_Len    := 0;
+      C.Core.GoAway_Queued  := False;
+      C.Core.Close_After_Tx := False;
    end Close_HTTP_Conn;
 
    procedure Send_Buffered
@@ -1094,41 +777,15 @@ is
       Body_Buf : HTTP2.Types.Octet_Array;
       Body_Len : Natural)
    is
-      Found    : Boolean;
-      Slot     : Session_Slot_Index;
-      Stat     : HTTP2.Types.Protocol_Status;
-      End_Flag : constant Boolean := (Body_Len = 0);
+      pragma Unreferenced (Srv);
+      Reset_Ctx  : Boolean;
+      Reset_Slot : Session_Slot_Index;
    begin
-      Find_Slot (C.Slots, SID, Found, Slot);
-      if not Found then
-         return;
+      Queue_Buffered_Response
+        (C.Core, SID, Headers, Body_Buf, Body_Len, Reset_Ctx, Reset_Slot);
+      if Reset_Ctx then
+         C.Slot_Ctx (Reset_Slot) := Empty_Context;
       end if;
-
-      HTTP2.Connection.Queue_Response_Headers
-        (C.Conn, SID, Headers, End_Stream => End_Flag,
-         Use_Huffman => True, Status => Stat);
-      if not HTTP2.Types.Is_OK (Stat) then
-         C.Slots (Slot) := Empty_Slot;
-         return;
-      end if;
-
-      if End_Flag then
-         C.Slots (Slot) := Empty_Slot;
-         Pull_Outbound (C);
-         return;
-      end if;
-
-      C.Slots (Slot).Resp_Buf := [others => 0];
-      for I in 0 .. Body_Len - 1 loop
-         C.Slots (Slot).Resp_Buf (1 + I) := Body_Buf (Body_Buf'First + I);
-      end loop;
-      C.Slots (Slot).Resp_Len  := Body_Len;
-      C.Slots (Slot).Resp_Sent := 0;
-      C.Slots (Slot).Ctx       := Empty_Context;
-      C.Slots (Slot).Steps     := 0;
-      C.Slots (Slot).Phase     := Slot_Sending_Buffered;
-      Flush_Pending_Responses (Srv, C);
-      Pull_Outbound (C);
    end Send_Buffered;
 
    procedure Start_Streaming
@@ -1140,44 +797,28 @@ is
       Stream_Tag  : Interfaces.Unsigned_32;
       Head_Only   : Boolean)
    is
-      Found : Boolean;
-      Slot  : Session_Slot_Index;
-      Stat  : HTTP2.Types.Protocol_Status;
+      Slot_Found     : Boolean;
+      Slot_Used      : Session_Slot_Index;
+      Completed_Head : Boolean;
    begin
-      Find_Slot (C.Slots, SID, Found, Slot);
-      if not Found then
+      Start_Streaming_Response
+        (C.Core, SID, HTTP_Status, Headers, Stream_Tag, Head_Only,
+         Slot_Found, Slot_Used, Completed_Head);
+      if not Slot_Found then
          return;
       end if;
-
-      HTTP2.Connection.Queue_Response_Headers
-        (C.Conn, SID, Headers, End_Stream => Head_Only,
-         Use_Huffman => True, Status => Stat);
-      if not HTTP2.Types.Is_OK (Stat) then
-         C.Slots (Slot) := Empty_Slot;
-         return;
-      end if;
-
-      if Head_Only then
+      if Completed_Head then
          Emit_Access_Log
-           (C.Slots (Slot).Meta, C.Slots (Slot).Started_At,
+           (C.Core.Slots (Slot_Used).Meta, C.Slot_Started (Slot_Used),
             Natural (HTTP_Status), 0);
          Notify_Response_Emit
-           (Srv, SID, C.Slots (Slot).Head.Method, C.Slots (Slot).Head.Path,
-            HTTP_Status, 0);
-         C.Slots (Slot) := Empty_Slot;
-         Pull_Outbound (C);
+           (Srv, SID, C.Core.Slots (Slot_Used).Head.Method,
+            C.Core.Slots (Slot_Used).Head.Path, HTTP_Status, 0);
+         Reset_Slot_With_Shell (C, Slot_Used);
          return;
       end if;
-
-      C.Slots (Slot).Resp_Len          := 0;
-      C.Slots (Slot).Resp_Sent         := 0;
-      C.Slots (Slot).Stream_Tag        := Stream_Tag;
-      C.Slots (Slot).Stream_Status     := HTTP_Status;
-      C.Slots (Slot).Stream_Bytes_Sent := 0;
-      C.Slots (Slot).Stream_EOF        := False;
-      C.Slots (Slot).Phase             := Slot_Streaming_Response;
       Flush_Pending_Responses (Srv, C);
-      Pull_Outbound (C);
+      Pull_Outbound (C.Core);
    end Start_Streaming;
 
    procedure Notify_Response_Emit
@@ -1206,6 +847,13 @@ is
    begin
       return Active_Request_Trace;
    end Current_Request_Trace;
+
+   function Current_Request_Tracestate
+     return HTTP2_Webserver.Traceparent.Bounded_Tracestate
+   is
+   begin
+      return Active_Request_Tracestate;
+   end Current_Request_Tracestate;
 
    function Current_Request_Headers return HTTP2.HPACK.Field_List is
    begin
@@ -1343,41 +991,18 @@ is
       Done      := True;
    end Default_On_Stream_Chunk;
 
-   procedure Ensure_Probe_Routes
-     (Table : in out HTTP2_Router.Dispatch.Route_Table);
-
-   procedure Ensure_Probe_Routes
-     (Table : in out HTTP2_Router.Dispatch.Route_Table)
+   procedure Default_On_Request_Chunk
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Stream_Context;
+      Abort_Stream : out Boolean)
    is
-      M  : HTTP2_Router.Dispatch.Match_Result;
-      OK : Boolean;
+      pragma Unreferenced (Match, Head, Chunk, Is_Final, Ctx);
    begin
-      HTTP2_Router.Dispatch.Match_Route
-        (Table,
-         HTTP2_Router.Types.Method_GET,
-         HTTP2_Router.Types.Make_Path ("/healthz"),
-         False,
-         M);
-      if M.Outcome /= HTTP2_Router.Dispatch.Match_OK
-        or else M.Target /= HTTP2_Router.Dispatch.Target_Health_Live
-      then
-         HTTP2_Router.Dispatch.Add_Route
-           (Table, HTTP2_Router.Health.Liveness_Route, OK);
-      end if;
-
-      HTTP2_Router.Dispatch.Match_Route
-        (Table,
-         HTTP2_Router.Types.Method_GET,
-         HTTP2_Router.Types.Make_Path ("/readyz"),
-         False,
-         M);
-      if M.Outcome /= HTTP2_Router.Dispatch.Match_OK
-        or else M.Target /= HTTP2_Router.Dispatch.Target_Health_Ready
-      then
-         HTTP2_Router.Dispatch.Add_Route
-           (Table, HTTP2_Router.Health.Readiness_Route, OK);
-      end if;
-   end Ensure_Probe_Routes;
+      Abort_Stream := False;
+   end Default_On_Request_Chunk;
 
    procedure Execute_Next_Action
      (Srv      : Server_Access;
@@ -1386,12 +1011,12 @@ is
    is
       C          : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
       SID        : constant HTTP2.Types.Non_Zero_Stream_ID :=
-        C.Slots (Slot_Idx).ID;
+        C.Core.Slots (Slot_Idx).ID;
       Head       : constant HTTP2_Router.Types.Request_Head :=
-        C.Slots (Slot_Idx).Head;
+        C.Core.Slots (Slot_Idx).Head;
       Meta       : constant App.Request_Metadata :=
-        C.Slots (Slot_Idx).Meta;
-      Started_At : constant Time := C.Slots (Slot_Idx).Started_At;
+        C.Core.Slots (Slot_Idx).Meta;
+      Started_At : constant Time := C.Slot_Started (Slot_Idx);
       Head_Only  : constant Boolean :=
         (Head.Method = HTTP2_Router.Types.Method_HEAD);
       Allowed    : Boolean;
@@ -1404,7 +1029,7 @@ is
    begin
       loop
          Advance_Step
-           (C.Slots (Slot_Idx).Steps, Srv.Scratch_Next.Kind, Allowed);
+           (C.Core.Slots (Slot_Idx).Steps, Srv.Scratch_Next.Kind, Allowed);
          if not Allowed then
             Logger.Log_Event
               (Logger.Severity_ERROR, "workflow_step_limit",
@@ -1456,34 +1081,56 @@ is
                | Action_Tx_Query
                | Action_Tx_Commit
                | Action_Tx_Rollback =>
-               case Srv.Scratch_Next.Kind is
-                  when Action_Query_DB =>
-                     PG_Driver.Submit_Query
-                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
-                        Head_Only, Srv.Scratch_PG,
-                        Srv.Scratch_Next.PG_Query_Len, Accepted);
-                  when Action_Tx_Begin =>
-                     PG_Driver.Submit_Tx_Begin
-                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
-                        Head_Only, Accepted);
-                  when Action_Tx_Query =>
-                     PG_Driver.Submit_Tx_Query
-                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
-                        Head_Only, Srv.Scratch_PG,
-                        Srv.Scratch_Next.PG_Query_Len, Accepted);
-                  when Action_Tx_Commit =>
-                     PG_Driver.Submit_Tx_Commit
-                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
-                        Head_Only, Accepted);
-                  when Action_Tx_Rollback =>
-                     PG_Driver.Submit_Tx_Rollback
-                       (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
-                        Head_Only, Accepted);
-                  when others =>
-                     Accepted := False;
-               end case;
+               declare
+                  Now_Ms : constant Unsigned_64 :=
+                    Unsigned_64 (POSIX.Current_Monotonic_Ms);
+                  Rem_Ms : constant Natural :=
+                    (if C.Core.Slots (Slot_Idx).Has_Deadline
+                     then Remaining_Budget_Ms
+                            (Now_Ms, C.Core.Slots (Slot_Idx).Deadline_Ms)
+                     else Srv.Cfg.Request_Timeout_Ms);
+               begin
+                  if Rem_Ms = 0 then
+                     Expire_Stream_Slot (Srv, Conn_Idx, Slot_Idx);
+                     return;
+                  end if;
+
+                  case Srv.Scratch_Next.Kind is
+                     when Action_Query_DB =>
+                        PG_Driver.Submit_Query
+                          (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                           Head_Only, Srv.Scratch_PG,
+                           Srv.Scratch_Next.PG_Query_Len, Accepted,
+                           Timeout_Ms => Rem_Ms);
+                     when Action_Tx_Begin =>
+                        PG_Driver.Submit_Tx_Begin
+                          (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                           Head_Only, Accepted,
+                           Timeout_Ms => Rem_Ms,
+                           Tx_Opts    => Srv.Scratch_Next.Tx_Opts);
+                     when Action_Tx_Query =>
+                        PG_Driver.Submit_Tx_Query
+                          (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                           Head_Only, Srv.Scratch_PG,
+                           Srv.Scratch_Next.PG_Query_Len, Accepted,
+                           Timeout_Ms => Rem_Ms);
+                     when Action_Tx_Commit =>
+                        PG_Driver.Submit_Tx_Commit
+                          (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                           Head_Only, Accepted,
+                           Timeout_Ms => Rem_Ms);
+                     when Action_Tx_Rollback =>
+                        PG_Driver.Submit_Tx_Rollback
+                          (Srv.PG, Conn_Idx, SID, Srv.Scratch_Next.Query_Tag,
+                           Head_Only, Accepted,
+                           Timeout_Ms => Rem_Ms);
+                     when others =>
+                        Accepted := False;
+                  end case;
+               end;
                if Accepted then
-                  C.Pending_DB := C.Pending_DB + 1;
+                  C.Core.Slots (Slot_Idx).Pending_DB := True;
+                  C.Core.Pending_DB := Inc_Pending (C.Core.Pending_DB);
                   return;
                else
                   declare
@@ -1504,7 +1151,7 @@ is
                         Outcome   => Fail_Out,
                         PG_Bytes  => Empty_PG,
                         Head_Only => Head_Only,
-                        Ctx       => C.Slots (Slot_Idx).Ctx,
+                        Ctx       => C.Slot_Ctx (Slot_Idx),
                         Next      => Srv.Scratch_Next,
                         Resp_Body => Srv.Scratch_Resp,
                         PG_Query  => Srv.Scratch_PG,
@@ -1513,23 +1160,45 @@ is
                end if;
 
             when Action_Call_HTTP =>
-               HTTP_Client_Driver.Submit_Request
-                 (Drv          => Srv.Out_HTTP,
-                  HTTP_Conn    => Conn_Idx,
-                  Stream_ID    => SID,
-                  Request_Tag  => Srv.Scratch_Next.Request_Tag,
-                  Head_Only    => Head_Only,
-                  Req          => Srv.Scratch_Next.Out_Req,
-                  Req_Body     => Srv.Scratch_Out,
-                  Req_Body_Len => Srv.Scratch_Next.Out_Body_Len,
-                  Proto_Pref   => Srv.Scratch_Next.Proto_Pref,
-                  Timeout_Ms   => Srv.Scratch_Next.Timeout_Ms,
-                  CA_File      => Srv.Scratch_Next.CA_File
-                    (1 .. Srv.Scratch_Next.CA_File_Len),
-                  Parent_Trace => Meta.Traceparent_Ctx,
-                  Accepted     => Accepted);
+               declare
+                  Now_Ms  : constant Unsigned_64 :=
+                    Unsigned_64 (POSIX.Current_Monotonic_Ms);
+                  Rem_Ms  : constant Natural :=
+                    (if C.Core.Slots (Slot_Idx).Has_Deadline
+                     then Remaining_Budget_Ms
+                            (Now_Ms, C.Core.Slots (Slot_Idx).Deadline_Ms)
+                     else Srv.Cfg.Request_Timeout_Ms);
+                  Step_Ms : Positive;
+               begin
+                  if Rem_Ms = 0 then
+                     Expire_Stream_Slot (Srv, Conn_Idx, Slot_Idx);
+                     return;
+                  end if;
+                  Step_Ms := Clamp_Step_Timeout_Ms
+                    (Srv.Scratch_Next.Timeout_Ms, Rem_Ms);
+                  HTTP_Client_Driver.Submit_Request
+                    (Drv               => Srv.Out_HTTP,
+                     HTTP_Conn         => Conn_Idx,
+                     Stream_ID         => SID,
+                     Request_Tag       => Srv.Scratch_Next.Request_Tag,
+                     Head_Only         => Head_Only,
+                     Req               => Srv.Scratch_Next.Out_Req,
+                     Req_Body          => Srv.Scratch_Out,
+                     Req_Body_Len      => Srv.Scratch_Next.Out_Body_Len,
+                     Proto_Pref        => Srv.Scratch_Next.Proto_Pref,
+                     Timeout_Ms        => Step_Ms,
+                     CA_File           => Srv.Scratch_Next.CA_File
+                       (1 .. Srv.Scratch_Next.CA_File_Len),
+                     Parent_Trace      => Meta.Traceparent_Ctx,
+                     Accepted          => Accepted,
+                     Parent_Tracestate =>
+                       (if Meta.Has_Tracestate
+                        then Meta.Tracestate
+                        else Traceparent.Empty_Tracestate));
+               end;
                if Accepted then
-                  C.Pending_HTTP := C.Pending_HTTP + 1;
+                  C.Core.Slots (Slot_Idx).Pending_HTTP := True;
+                  C.Core.Pending_HTTP := Inc_Pending (C.Core.Pending_HTTP);
                   return;
                else
                   declare
@@ -1546,7 +1215,7 @@ is
                         Outcome       => Fail_Out,
                         Upstream_Body => Empty_HTTP,
                         Head_Only     => Head_Only,
-                        Ctx           => C.Slots (Slot_Idx).Ctx,
+                        Ctx           => C.Slot_Ctx (Slot_Idx),
                         Next          => Srv.Scratch_Next,
                         Resp_Body     => Srv.Scratch_Resp,
                         PG_Query      => Srv.Scratch_PG,
@@ -1561,19 +1230,19 @@ is
      (Srv      : Server_Access;
       Conn_Idx : Positive;
       Slot_Idx : Session_Slot_Index;
-      Body_Len : HTTP2_Router.Types.Request_Body_Len_Type;
+      Body_Len : Inbound_Body_Len_Type;
       Overflow : Boolean)
    is
       C          : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
       SID        : constant HTTP2.Types.Non_Zero_Stream_ID :=
-        C.Slots (Slot_Idx).ID;
+        C.Core.Slots (Slot_Idx).ID;
       Match      : constant HTTP2_Router.Dispatch.Match_Result :=
-        C.Slots (Slot_Idx).Match;
+        C.Core.Slots (Slot_Idx).Match;
       Head       : constant HTTP2_Router.Types.Request_Head :=
-        C.Slots (Slot_Idx).Head;
+        C.Core.Slots (Slot_Idx).Head;
       Meta       : constant App.Request_Metadata :=
-        C.Slots (Slot_Idx).Meta;
-      Started_At : constant Time := C.Slots (Slot_Idx).Started_At;
+        C.Core.Slots (Slot_Idx).Meta;
+      Started_At : constant Time := C.Slot_Started (Slot_Idx);
       Hdrs       : HTTP2.HPACK.Field_List;
       Resp_Len   : Natural;
       Disp_Buf   : HTTP2.Types.Octet_Array
@@ -1592,23 +1261,149 @@ is
          return;
       end if;
 
-      Active_Request_Fields := C.Slot_Fields (Slot_Idx);
-      Active_Request_Trace  := Meta.Traceparent_Ctx;
+      Active_Request_Fields     := C.Slot_Fields (Slot_Idx);
+      Active_Request_Trace      := Meta.Traceparent_Ctx;
+      Active_Request_Tracestate :=
+        (if Meta.Has_Tracestate
+         then Meta.Tracestate
+         else Traceparent.Empty_Tracestate);
       Srv.Handlers.On_Request
         (Match           => Match,
          Head            => Head,
          Request_Body    => Srv.Scratch_Body (1 .. Body_Len),
          Body_Overflowed => Overflow,
-         Ctx             => C.Slots (Slot_Idx).Ctx,
+         Ctx             => C.Slot_Ctx (Slot_Idx),
          Next            => Srv.Scratch_Next,
          Resp_Body       => Srv.Scratch_Resp,
          PG_Query        => Srv.Scratch_PG,
          Out_Body        => Srv.Scratch_Out);
-      Active_Request_Fields := null;
-      Active_Request_Trace  := Traceparent.Empty_Trace_Context;
+      Active_Request_Fields     := null;
+      Active_Request_Trace      := Traceparent.Empty_Trace_Context;
+      Active_Request_Tracestate := Traceparent.Empty_Tracestate;
 
       Execute_Next_Action (Srv, Conn_Idx, Slot_Idx);
    end Dispatch_Matched_Request;
+
+   procedure Expire_Stream_Slot
+     (Srv      : Server_Access;
+      Conn_Idx : Positive;
+      Slot_Idx : Session_Slot_Index)
+   is
+      C          : constant HTTP_Conn_Access := Srv.Conns (Conn_Idx);
+      SID        : constant HTTP2.Types.Non_Zero_Stream_ID :=
+        C.Core.Slots (Slot_Idx).ID;
+      Head       : constant HTTP2_Router.Types.Request_Head :=
+        C.Core.Slots (Slot_Idx).Head;
+      Meta       : constant App.Request_Metadata :=
+        C.Core.Slots (Slot_Idx).Meta;
+      Started_At : constant Time := C.Slot_Started (Slot_Idx);
+      Head_Only  : constant Boolean :=
+        (Head.Method = HTTP2_Router.Types.Method_HEAD);
+      Act        : constant Timeout_Action :=
+        Plan_Timeout_Action (C.Core.Slots (Slot_Idx).Phase);
+      Hdrs       : HTTP2.HPACK.Field_List;
+      Resp_Len   : Natural;
+      Stat       : HTTP2.Types.Protocol_Status;
+      Send_OK    : Boolean;
+   begin
+      if Act = Timeout_None then
+         return;
+      end if;
+
+      Logger.Log_Event
+        (Logger.Severity_WARNING, "request_deadline_exceeded",
+         "Per-stream request deadline exceeded; returning 504");
+
+      if C.Core.Slots (Slot_Idx).Pending_DB then
+         PG_Driver.Cancel_For_Stream (Srv.PG, Conn_Idx, SID);
+         C.Core.Slots (Slot_Idx).Pending_DB := False;
+         C.Core.Pending_DB := Dec_Pending (C.Core.Pending_DB);
+      else
+         PG_Driver.Abort_Tx_For_Stream (Srv.PG, Conn_Idx, SID);
+      end if;
+
+      if C.Core.Slots (Slot_Idx).Pending_HTTP then
+         HTTP_Client_Driver.Cancel_For_Stream (Srv.Out_HTTP, Conn_Idx, SID);
+         C.Core.Slots (Slot_Idx).Pending_HTTP := False;
+         C.Core.Pending_HTTP := Dec_Pending (C.Core.Pending_HTTP);
+      end if;
+
+      case Act is
+         when Timeout_Send_504 =>
+            App.Build_Service_Error_Response
+              (App.Status_504_Gateway_Timeout, "request_timeout", Head_Only,
+               Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Send_Buffered (Srv, C, SID, Hdrs, Srv.Scratch_Resp, Resp_Len);
+            Emit_Access_Log
+              (Meta, Started_At, Natural (App.Status_504_Gateway_Timeout),
+               Unsigned_64 (Resp_Len));
+            Notify_Response_Emit
+              (Srv, SID, Head.Method, Head.Path,
+               App.Status_504_Gateway_Timeout, Unsigned_64 (Resp_Len));
+            Flush_HTTP_Tx (C, Send_OK);
+            if not Send_OK then
+               Close_HTTP_Conn (Srv, Conn_Idx);
+            end if;
+
+         when Timeout_Reset_Stream =>
+            if C.Core.Conn.State /= HTTP2.Connection.Closed then
+               HTTP2.Connection.Queue_RST_Stream
+                 (C.Core.Conn, SID, HTTP2.Types.Err_Cancel, Stat);
+               if not HTTP2.Types.Is_OK (Stat) then
+                  null;
+               end if;
+            end if;
+            Reset_Slot_With_Shell (C, Slot_Idx);
+            Flush_HTTP_Tx (C, Send_OK);
+            if not Send_OK then
+               Close_HTTP_Conn (Srv, Conn_Idx);
+            end if;
+
+         when Timeout_None =>
+            null;
+      end case;
+   end Expire_Stream_Slot;
+
+   procedure Check_Stream_Deadlines (Srv : Server_Access) is
+      Now_Ms : constant Unsigned_64 :=
+        Unsigned_64 (POSIX.Current_Monotonic_Ms);
+   begin
+      for I in Srv.Conns'Range loop
+         declare
+            C : constant HTTP_Conn_Access := Srv.Conns (I);
+         begin
+            if C /= null and then C.Core.Active then
+               for S in Session_Slot_Index loop
+                  exit when not C.Core.Active;
+                  if C.Core.Slots (S).Phase /= Slot_Unused
+                    and then Is_Deadline_Expired
+                               (C.Core.Slots (S).Has_Deadline, Now_Ms,
+                                C.Core.Slots (S).Deadline_Ms)
+                  then
+                     Expire_Stream_Slot (Srv, I, S);
+                  end if;
+               end loop;
+            end if;
+         end;
+      end loop;
+   end Check_Stream_Deadlines;
+
+   procedure Earliest_Stream_Deadline_Rem_Ms
+     (Srv     : Server_Access;
+      Now_Ms  : Unsigned_64;
+      Has_DL  : out Boolean;
+      Best_Ms : out Natural)
+   is
+   begin
+      Has_DL  := False;
+      Best_Ms := Max_Timeout_Ms;
+      for I in Srv.Conns'Range loop
+         if Srv.Conns (I) /= null then
+            Update_Earliest_Deadline
+              (Srv.Conns (I).Core, Now_Ms, Has_DL, Best_Ms);
+         end if;
+      end loop;
+   end Earliest_Stream_Deadline_Rem_Ms;
 
    procedure Drain_Pending_Requests
      (Srv      : Server_Access;
@@ -1621,7 +1416,7 @@ is
       Head       : HTTP2_Router.Types.Request_Head;
       Meta       : App.Request_Metadata;
       Started_At : Time;
-      Body_Len   : HTTP2_Router.Types.Request_Body_Len_Type;
+      Body_Len   : Inbound_Body_Len_Type;
       Overflow   : Boolean;
       Hdrs       : HTTP2.HPACK.Field_List;
       Resp_Len   : Natural;
@@ -1639,41 +1434,35 @@ is
       loop
          Slot_Idx := 0;
          for I in Session_Slot_Index loop
-            if C.Slots (I).Phase = Slot_Pending_App then
+            if C.Core.Slots (I).Phase = Slot_Pending_App then
                Slot_Idx := I;
                exit;
             end if;
          end loop;
          exit when Slot_Idx = 0;
 
-         SID        := C.Slots (Slot_Idx).ID;
-         Match      := C.Slots (Slot_Idx).Match;
-         Head       := C.Slots (Slot_Idx).Head;
-         Meta       := C.Slots (Slot_Idx).Meta;
-         Started_At := C.Slots (Slot_Idx).Started_At;
-         Body_Len   := C.Slots (Slot_Idx).Body_Len;
-         Overflow   := C.Slots (Slot_Idx).Body_Overflowed;
+         SID        := C.Core.Slots (Slot_Idx).ID;
+         Match      := C.Core.Slots (Slot_Idx).Match;
+         Head       := C.Core.Slots (Slot_Idx).Head;
+         Meta       := C.Core.Slots (Slot_Idx).Meta;
+         Started_At := C.Slot_Started (Slot_Idx);
+         Body_Len   := C.Core.Slots (Slot_Idx).Body_Len;
+         Overflow   := C.Core.Slots (Slot_Idx).Body_Overflowed;
          for K in 0 .. Body_Len - 1 loop
-            Srv.Scratch_Body (1 + K) := C.Slots (Slot_Idx).Body_Buf (1 + K);
+            Srv.Scratch_Body (1 + K) :=
+              C.Core.Slots (Slot_Idx).Body_Buf (1 + K);
          end loop;
-         C.Slots (Slot_Idx).Phase    := Slot_Streaming_External;
-         C.Slots (Slot_Idx).Body_Len := 0;
-         C.Slots (Slot_Idx).Ctx      := Empty_Context;
-         C.Slots (Slot_Idx).Steps    := 0;
-         C.Last_Activity             := Clock;
+         C.Core.Slots (Slot_Idx).Phase    := Slot_Streaming_External;
+         C.Core.Slots (Slot_Idx).Body_Len := 0;
+         if not C.Core.Slots (Slot_Idx).Streamed_Inbound then
+            C.Slot_Ctx (Slot_Idx) := Empty_Context;
+         end if;
+         C.Core.Slots (Slot_Idx).Steps    := 0;
+         C.Last_Activity                  := Clock;
          Head_Only := (Head.Method = HTTP2_Router.Types.Method_HEAD);
 
          --  0. Global outer entry bookend (before pipeline entry).
-         Req_Info :=
-           (Stream_ID      => SID,
-            Method         => Head.Method,
-            Path           => Head.Path,
-            Has_Request_ID => Meta.Has_Request_ID,
-            Request_ID     => Meta.Request_ID,
-            Has_Trace      => Meta.Has_Trace,
-            Trace_Context  => Meta.Trace_Context,
-            Matched        => (Match.Outcome = HTTP2_Router.Dispatch.Match_OK),
-            Handler        => Match.Handler);
+         Req_Info := Build_Bookend_Request_Info (SID, Head, Meta, Match);
          Srv.Bookends.On_Request_Enter (Req_Info, Enter_Dec);
 
          if not Enter_Dec.Proceed then
@@ -1725,7 +1514,7 @@ is
          --  2. Enforce per-instance rate limit for all non-exempt requests.
          elsif Srv.Cfg.Rate_Limit_Enabled then
             App.Resolve_Client_Key
-              (Meta, C.Peer_IP (1 .. C.Peer_IP_Len), Client_Key);
+              (Meta, C.Core.Peer_IP (1 .. C.Core.Peer_IP_Len), Client_Key);
             Rule := Rate_Limiter.Types.Make_Policy
               (Limit          => Srv.Cfg.Rate_Limit_Requests,
                Window_Seconds => Srv.Cfg.Rate_Limit_Window_S);
@@ -1761,11 +1550,9 @@ is
    end Drain_Pending_Requests;
 
    procedure Deliver_DB_Replies (Srv : Server_Access) is
-      use type PG_Driver.Completed_Reply_Access;
-      use type PG_Driver.PG_Bytes_Access;
       Found      : Boolean;
-      Reply      : PG_Driver.Completed_Reply_Access;
-      Resp_Buf   : PG_Driver.PG_Bytes_Access;
+      Reply      : PG_Driver.Completed_Reply_Meta;
+      Has_Bytes  : Boolean;
       Empty_PG   : constant PG_Wire.Types.Octet_Array (1 .. 0) :=
         [others => 0];
       H_Conn     : Positive;
@@ -1775,19 +1562,19 @@ is
       Outcome    : DB_Outcome;
    begin
       loop
-         PG_Driver.Peek_Completed_Reply (Srv.PG, Found, Reply, Resp_Buf);
-         exit when not Found or else Reply = null;
+         PG_Driver.Peek_Completed_Reply_Meta
+           (Srv.PG, Found, Reply, Has_Bytes);
+         exit when not Found;
 
          H_Conn := Reply.HTTP_Conn;
          C      := Srv.Conns (H_Conn);
-         if C /= null and then C.Active then
-            if C.Pending_DB > 0 then
-               C.Pending_DB := C.Pending_DB - 1;
-            end if;
-            C.Last_Activity := Clock;
+         if C /= null and then C.Core.Active then
+            C.Core.Pending_DB := Dec_Pending (C.Core.Pending_DB);
+            C.Last_Activity   := Clock;
 
-            Find_Slot (C.Slots, Reply.Stream_ID, Slot_Found, Slot_Idx);
+            Find_Slot (C.Core.Slots, Reply.Stream_ID, Slot_Found, Slot_Idx);
             if Slot_Found then
+               C.Core.Slots (Slot_Idx).Pending_DB := False;
                Outcome :=
                  (Succeeded      => not Reply.Service_Error,
                   In_Transaction => Reply.In_Transaction,
@@ -1799,11 +1586,12 @@ is
                  (Query_Tag => Reply.Query_Tag,
                   Outcome   => Outcome,
                   PG_Bytes  =>
-                    (if Reply.Resp_Len > 0 and then Resp_Buf /= null
-                     then Resp_Buf (1 .. Reply.Resp_Len)
+                    (if Reply.Resp_Len > 0 and then Has_Bytes
+                     then PG_Driver.Peek_Completed_Reply_Bytes (Srv.PG)
+                            (1 .. Reply.Resp_Len)
                      else Empty_PG),
                   Head_Only => Reply.Head_Only,
-                  Ctx       => C.Slots (Slot_Idx).Ctx,
+                  Ctx       => C.Slot_Ctx (Slot_Idx),
                   Next      => Srv.Scratch_Next,
                   Resp_Body => Srv.Scratch_Resp,
                   PG_Query  => Srv.Scratch_PG,
@@ -1822,11 +1610,9 @@ is
    procedure Deliver_HTTP_Replies (Srv : Server_Access);
 
    procedure Deliver_HTTP_Replies (Srv : Server_Access) is
-      use type HTTP_Client_Driver.Completed_HTTP_Reply_Access;
-      use type HTTP_Client_Driver.Body_Bytes_Access;
       Found      : Boolean;
-      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Access;
-      Body_Buf   : HTTP_Client_Driver.Body_Bytes_Access;
+      Reply      : HTTP_Client_Driver.Completed_HTTP_Reply_Meta;
+      Has_Bytes  : Boolean;
       Empty_Body : constant HTTP2.Types.Octet_Array (1 .. 0) :=
         [others => 0];
       H_Conn     : Positive;
@@ -1835,29 +1621,29 @@ is
       Slot_Idx   : Session_Slot_Index;
    begin
       loop
-         HTTP_Client_Driver.Peek_Completed_Reply
-           (Srv.Out_HTTP, Found, Reply, Body_Buf);
-         exit when not Found or else Reply = null;
+         HTTP_Client_Driver.Peek_Completed_Reply_Meta
+           (Srv.Out_HTTP, Found, Reply, Has_Bytes);
+         exit when not Found;
 
          H_Conn := Reply.HTTP_Conn;
          C      := Srv.Conns (H_Conn);
-         if C /= null and then C.Active then
-            if C.Pending_HTTP > 0 then
-               C.Pending_HTTP := C.Pending_HTTP - 1;
-            end if;
-            C.Last_Activity := Clock;
+         if C /= null and then C.Core.Active then
+            C.Core.Pending_HTTP := Dec_Pending (C.Core.Pending_HTTP);
+            C.Last_Activity     := Clock;
 
-            Find_Slot (C.Slots, Reply.Stream_ID, Slot_Found, Slot_Idx);
+            Find_Slot (C.Core.Slots, Reply.Stream_ID, Slot_Found, Slot_Idx);
             if Slot_Found then
+               C.Core.Slots (Slot_Idx).Pending_HTTP := False;
                Srv.Handlers.On_HTTP_Reply
                  (Request_Tag   => Reply.Request_Tag,
                   Outcome       => Reply.Outcome,
                   Upstream_Body =>
-                    (if Reply.Resp_Body_Len > 0 and then Body_Buf /= null
-                     then Body_Buf (1 .. Reply.Resp_Body_Len)
+                    (if Reply.Resp_Body_Len > 0 and then Has_Bytes
+                     then HTTP_Client_Driver.Peek_Completed_Reply_Bytes
+                            (Srv.Out_HTTP) (1 .. Reply.Resp_Body_Len)
                      else Empty_Body),
                   Head_Only     => Reply.Head_Only,
-                  Ctx           => C.Slots (Slot_Idx).Ctx,
+                  Ctx           => C.Slot_Ctx (Slot_Idx),
                   Next          => Srv.Scratch_Next,
                   Resp_Body     => Srv.Scratch_Resp,
                   PG_Query      => Srv.Scratch_PG,
@@ -1892,7 +1678,7 @@ is
 
          Slot_Idx := 0;
          for I in Srv.Conns'Range loop
-            if Srv.Conns (I) = null or else not Srv.Conns (I).Active then
+            if Srv.Conns (I) = null or else not Srv.Conns (I).Core.Active then
                Slot_Idx := I;
                exit;
             end if;
@@ -1908,17 +1694,12 @@ is
                C       : constant HTTP_Conn_Access := Srv.Conns (Slot_Idx);
                Send_OK : Boolean;
             begin
-               C.Active         := True;
-               C.FD             := Client_FD;
-               C.Peer_IP        := Peer_IP;
-               C.Peer_IP_Len    := Peer_IP_Len;
-               C.Tx_Len         := 0;
-               C.Last_Activity  := Clock;
-               C.GoAway_Queued  := False;
-               C.Close_After_Tx := False;
-               C.Pending_DB     := 0;
-               C.Pending_HTTP   := 0;
                Initialize_HTTP_Conn (C);
+               C.Core.Active         := True;
+               C.FD                  := Client_FD;
+               C.Core.Peer_IP        := Peer_IP;
+               C.Core.Peer_IP_Len    := Peer_IP_Len;
+               C.Last_Activity       := Clock;
                Flush_HTTP_Tx (C, Send_OK);
                if not Send_OK then
                   Close_HTTP_Conn (Srv, Slot_Idx);
@@ -1944,7 +1725,7 @@ is
       Offset     : Natural;
       Send_OK    : Boolean;
    begin
-      if C = null or else not C.Active then
+      if C = null or else not C.Core.Active then
          return;
       end if;
 
@@ -1987,8 +1768,11 @@ is
 
             C.Last_Activity := Clock;
             Offset := 0;
-            while Offset < N_Read and then not Should_Close_Conn (C) loop
-               Feed_Bytes (Srv, C, Read_Buf (Offset + 1 .. N_Read), Consumed);
+            while Offset < N_Read
+              and then not Should_Close_Conn (C.Core)
+            loop
+               Feed_Bytes
+                 (Srv, Conn_Idx, C, Read_Buf (Offset + 1 .. N_Read), Consumed);
                Offset := Offset + Consumed;
                Drain_Pending_Requests (Srv, Conn_Idx);
                Flush_Pending_Responses (Srv, C);
@@ -2000,14 +1784,14 @@ is
                exit when Consumed = 0;
             end loop;
 
-            exit when Should_Close_Conn (C);
+            exit when Should_Close_Conn (C.Core);
          end loop;
       end if;
 
       for Step in 1 .. 4 loop
-         exit when Should_Close_Conn (C);
-         exit when C.Rx_Len = 0 and then C.Conn.Out_Len = 0;
-         Feed_Bytes (Srv, C, Empty_Data, Consumed);
+         exit when Should_Close_Conn (C.Core);
+         exit when C.Core.Rx_Len = 0 and then C.Core.Conn.Out_Len = 0;
+         Feed_Bytes (Srv, Conn_Idx, C, Empty_Data, Consumed);
          Drain_Pending_Requests (Srv, Conn_Idx);
          Flush_Pending_Responses (Srv, C);
          Flush_HTTP_Tx (C, Send_OK);
@@ -2017,18 +1801,17 @@ is
          end if;
       end loop;
 
-      if Should_Close_Conn (C) then
+      if Should_Close_Conn (C.Core) then
          Flush_HTTP_Tx (C, Send_OK);
-         if not Send_OK or else C.Tx_Len = 0 then
+         if not Send_OK or else C.Core.Tx_Len = 0 then
             Close_HTTP_Conn (Srv, Conn_Idx);
          else
-            C.Close_After_Tx := True;
+            C.Core.Close_After_Tx := True;
          end if;
       end if;
    end Handle_HTTP_IO;
 
    procedure Begin_Graceful_Shutdown (Srv : Server_Access) is
-      Stat    : HTTP2.Types.Protocol_Status;
       Send_OK : Boolean;
    begin
       if Srv.Shutting_Down then
@@ -2046,20 +1829,11 @@ is
          declare
             C : constant HTTP_Conn_Access := Srv.Conns (I);
          begin
-            if C /= null and then C.Active and then not C.GoAway_Queued then
-               if C.Conn.State = HTTP2.Connection.Open then
-                  HTTP2.Connection.Queue_GoAway
-                    (C.Conn,
-                     HTTP2.Types.Stream_ID'Last,
-                     HTTP2.Types.Err_No_Error,
-                     Stat);
-                  if HTTP2.Types.Is_OK (Stat) then
-                     C.GoAway_Queued := True;
-                  end if;
-                  Flush_HTTP_Tx (C, Send_OK);
-                  if not Send_OK then
-                     Close_HTTP_Conn (Srv, I);
-                  end if;
+            if C /= null and then C.Core.Active then
+               Queue_Graceful_GoAway (C.Core);
+               Flush_HTTP_Tx (C, Send_OK);
+               if not Send_OK then
+                  Close_HTTP_Conn (Srv, I);
                end if;
             end if;
          end;
@@ -2067,7 +1841,6 @@ is
    end Begin_Graceful_Shutdown;
 
    function All_Drained (Srv : Server_Access) return Boolean is
-      C : HTTP_Conn_Access;
    begin
       if PG_Driver.In_Flight_Count (Srv.PG) > 0
         or else HTTP_Client_Driver.In_Flight_Count (Srv.Out_HTTP) > 0
@@ -2075,17 +1848,10 @@ is
          return False;
       end if;
       for I in Srv.Conns'Range loop
-         C := Srv.Conns (I);
-         if C /= null and then C.Active then
-            if C.Tx_Len > 0
-              or else C.Conn.Out_Len > 0
-              or else Has_Pending_Request (C)
-              or else C.Pending_DB > 0
-              or else C.Pending_HTTP > 0
-              or else Has_Open_Stream_Slots (C)
-            then
-               return False;
-            end if;
+         if Srv.Conns (I) /= null
+           and then not Is_Conn_Drained (Srv.Conns (I).Core)
+         then
+            return False;
          end if;
       end loop;
       return True;
@@ -2102,6 +1868,7 @@ is
       Srv          : constant Server_Access := new Server_State;
       Sig_OK       : Boolean;
       Listen_OK    : Boolean;
+      Probe_OK     : Boolean;
       Max_Poll_FDs : constant :=
         2 + Max_HTTP_Connections + Max_PG_Servers
         + Max_Outbound_HTTP_Requests + 48;
@@ -2132,7 +1899,8 @@ is
       Srv.Bookends := Bookends;
       Srv.Handlers := Handlers;
       Srv.Table    := Routes;
-      Ensure_Probe_Routes (Srv.Table);
+      Ensure_Probe_Routes (Srv.Table, Probe_OK);
+      pragma Unreferenced (Probe_OK);
       App.Client_Rate_Table.Initialize (Srv.Limiter);
 
       POSIX.Setup_Shutdown_Signal_FD (Srv.Sig_FD, Sig_OK);
@@ -2164,7 +1932,9 @@ is
 
       Event_Loop :
       loop
+         Check_Stream_Deadlines (Srv);
          PG_Driver.Maintain_Connections (Srv.PG);
+         PG_Driver.Check_Timeouts (Srv.PG);
          Deliver_DB_Replies (Srv);
          HTTP_Client_Driver.Check_Timeouts (Srv.Out_HTTP);
          Deliver_HTTP_Replies (Srv);
@@ -2174,17 +1944,19 @@ is
             declare
                C : constant HTTP_Conn_Access := Srv.Conns (I);
             begin
-               if C /= null and then C.Active then
-                  if C.Close_After_Tx
-                    and then C.Tx_Len = 0
-                    and then C.Conn.Out_Len = 0
+               if C /= null and then C.Core.Active then
+                  if C.Core.Close_After_Tx
+                    and then C.Core.Tx_Len = 0
+                    and then C.Core.Conn.Out_Len = 0
                   then
                      Close_HTTP_Conn (Srv, I);
-                  elsif not Srv.Shutting_Down
-                    and then C.Pending_DB = 0
-                    and then C.Pending_HTTP = 0
-                    and then C.Tx_Len = 0
-                    and then Now - C.Last_Activity >= Idle_Span
+                  elsif Can_Reap_Idle_Conn
+                          (Shutting_Down => Srv.Shutting_Down,
+                           Pending_DB    => C.Core.Pending_DB,
+                           Pending_HTTP  => C.Core.Pending_HTTP,
+                           Tx_Len        => C.Core.Tx_Len,
+                           Idle_Elapsed  =>
+                             (Now - C.Last_Activity >= Idle_Span))
                   then
                      Close_HTTP_Conn (Srv, I);
                   end if;
@@ -2222,10 +1994,10 @@ is
             declare
                C : constant HTTP_Conn_Access := Srv.Conns (I);
             begin
-               if C /= null and then C.Active then
+               if C /= null and then C.Core.Active then
                   Flush_Pending_Responses (Srv, C);
-                  Pull_Outbound (C);
-                  if C.Tx_Len > 0 then
+                  Pull_Outbound (C.Core);
+                  if C.Core.Tx_Len > 0 then
                      Mask := short (Unsigned_16 (POSIX.POLLIN)
                                     or Unsigned_16 (POSIX.POLLOUT));
                   else
@@ -2244,20 +2016,40 @@ is
          HTTP_Client_Driver.Append_Poll_FDs
            (Srv.Out_HTTP, FDs, Count, Out_Map, Out_First, Out_Last);
 
-         Timeout_Ms := PG_Driver.Next_Reconnect_Timeout_Ms
-           (Srv.PG, 100);
+         Timeout_Ms := Integer'Min
+           (PG_Driver.Next_Reconnect_Timeout_Ms (Srv.PG, 100),
+            HTTP_Client_Driver.Next_Timeout_Ms (Srv.Out_HTTP, 100));
 
-         if Srv.Shutting_Down then
-            if Clock >= Srv.Deadline then
-               exit Event_Loop;
+         declare
+            Has_Strm_DL  : Boolean;
+            Strm_Rem_Ms  : Natural;
+            Shut_Rem_Ms  : Natural := 0;
+            Now_Mono_Ms  : constant Unsigned_64 :=
+              Unsigned_64 (POSIX.Current_Monotonic_Ms);
+            Base_Poll_Ms : constant Natural :=
+              (if Timeout_Ms > 0 then Natural (Timeout_Ms) else 0);
+         begin
+            if Srv.Shutting_Down then
+               if Clock >= Srv.Deadline then
+                  exit Event_Loop;
+               end if;
+               declare
+                  R : constant Integer :=
+                    Integer (To_Duration (Srv.Deadline - Clock) * 1_000.0);
+               begin
+                  Shut_Rem_Ms := (if R > 0 then Natural (R) else 1);
+               end;
             end if;
-            declare
-               Rem_Ms : constant Integer :=
-                 Integer (To_Duration (Srv.Deadline - Clock) * 1_000.0);
-            begin
-               Timeout_Ms := Integer'Max (1, Integer'Min (Timeout_Ms, Rem_Ms));
-            end;
-         end if;
+            Earliest_Stream_Deadline_Rem_Ms
+              (Srv, Now_Mono_Ms, Has_Strm_DL, Strm_Rem_Ms);
+            Timeout_Ms := Integer
+              (Compute_Poll_Timeout_Ms
+                 (Default_Ms      => Base_Poll_Ms,
+                  Shutting_Down   => Srv.Shutting_Down,
+                  Shutdown_Rem_Ms => Shut_Rem_Ms,
+                  Has_Stream_DL   => Has_Strm_DL,
+                  Stream_Rem_Ms   => Strm_Rem_Ms));
+         end;
 
          POSIX.Poll_FDs (FDs, Count, Timeout_Ms, Ready, Poll_OK);
          exit Event_Loop when not Poll_OK;
@@ -2302,20 +2094,10 @@ is
 
       for I in Srv.Conns'Range loop
          declare
-            C    : constant HTTP_Conn_Access := Srv.Conns (I);
-            Stat : HTTP2.Types.Protocol_Status;
+            C : constant HTTP_Conn_Access := Srv.Conns (I);
          begin
-            if C /= null and then C.Active then
-               if C.Conn.State /= HTTP2.Connection.Closed then
-                  HTTP2.Connection.Queue_GoAway
-                    (C.Conn,
-                     C.Conn.Streams.Last_Peer_Stream_ID,
-                     HTTP2.Types.Err_No_Error,
-                     Stat);
-                  if not HTTP2.Types.Is_OK (Stat) then
-                     null;
-                  end if;
-               end if;
+            if C /= null and then C.Core.Active then
+               Queue_Final_GoAway (C.Core);
                Flush_HTTP_Tx (C, Send_OK);
                Close_HTTP_Conn (Srv, I);
             end if;

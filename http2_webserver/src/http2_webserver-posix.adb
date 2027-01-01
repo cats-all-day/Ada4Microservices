@@ -182,7 +182,6 @@ is
      with Import => True, Convention => C, External_Name => "signalfd";
 
    function Last_Errno return int;
-   function Host_To_Net_16 (V : Positive) return unsigned_short;
    procedure Set_Non_Blocking (FD : FD_Type; OK : out Boolean);
    procedure Resolve_IPv4
      (Host : String;
@@ -197,13 +196,6 @@ is
       end if;
       return Ptr.all;
    end Last_Errno;
-
-   function Host_To_Net_16 (V : Positive) return unsigned_short is
-      U : constant Unsigned_16 := Unsigned_16 (V);
-   begin
-      return unsigned_short (Shift_Left (U and 16#00FF#, 8)
-                             or Shift_Right (U and 16#FF00#, 8));
-   end Host_To_Net_16;
 
    procedure Set_Non_Blocking (FD : FD_Type; OK : out Boolean) is
       Flag : aliased int := 1;
@@ -220,21 +212,6 @@ is
       LitOK : Boolean;
       Addrs : DNS_Address_List;
       ResOK : Boolean;
-
-      function Pack_IPv4
-        (B : DNS_Resolver.Types.IPv4_Address) return unsigned;
-
-      function Pack_IPv4
-        (B : DNS_Resolver.Types.IPv4_Address) return unsigned
-      is
-      begin
-         --  Little-endian network-order IPv4 bytes on x86_64 Linux.
-         return unsigned
-           (Unsigned_32 (B (1))
-            or Shift_Left (Unsigned_32 (B (2)), 8)
-            or Shift_Left (Unsigned_32 (B (3)), 16)
-            or Shift_Left (Unsigned_32 (B (4)), 24));
-      end Pack_IPv4;
    begin
       Addr := 0;
       OK   := False;
@@ -248,7 +225,7 @@ is
       if Host'Length <= 256 then
          DNS_Local.Parse_IPv4_Literal (Host, V4, LitOK);
          if LitOK then
-            Addr := Pack_IPv4 (V4);
+            Addr := unsigned (DNS_Local.Pack_IPv4_Network_Order (V4));
             OK   := True;
             return;
          end if;
@@ -261,21 +238,13 @@ is
                for K in 1 .. 4 loop
                   V4 (K) := Addrs.Items (I).Addr (K);
                end loop;
-               Addr := Pack_IPv4 (V4);
+               Addr := unsigned (DNS_Local.Pack_IPv4_Network_Order (V4));
                OK   := True;
                return;
             end if;
          end loop;
       end if;
    end Resolve_IPv4;
-
-   function Event_Set
-     (Mask : Interfaces.C.short;
-      Flag : Interfaces.C.short) return Boolean
-   is
-   begin
-      return (Unsigned_16 (Mask) and Unsigned_16 (Flag)) /= 0;
-   end Event_Set;
 
    procedure Create_TCP_Listener
      (Host : String;
@@ -320,7 +289,7 @@ is
 
       Bind_Addr :=
         (Sin_Family => unsigned_short (AF_INET),
-         Sin_Port   => Host_To_Net_16 (Port),
+         Sin_Port   => unsigned_short (DNS_Local.Host_To_Net_16 (Port)),
          Sin_Addr   => Addr_Val,
          Sin_Zero   => [others => 0]);
 
@@ -341,65 +310,6 @@ is
       FD := Sock;
       OK := True;
    end Create_TCP_Listener;
-
-   procedure Format_IPv4_Addr
-     (Net_Addr : unsigned;
-      Output   : out String;
-      Out_Len  : out Natural);
-
-   procedure Format_IPv4_Addr
-     (Net_Addr : unsigned;
-      Output   : out String;
-      Out_Len  : out Natural)
-   is
-      V   : constant Unsigned_32 := Unsigned_32 (Net_Addr);
-      Pos : Natural := 0;
-
-      procedure Append_Octet (Byte_Val : Unsigned_32);
-      procedure Append_Octet (Byte_Val : Unsigned_32) is
-         B : constant Natural := Natural (Byte_Val and 16#FF#);
-      begin
-         if B >= 100 then
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + B / 100);
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + (B / 10) mod 10);
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + B mod 10);
-         elsif B >= 10 then
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + B / 10);
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + B mod 10);
-         else
-            Pos := Pos + 1;
-            Output (Output'First + Pos - 1) :=
-              Character'Val (Character'Pos ('0') + B);
-         end if;
-      end Append_Octet;
-   begin
-      Output  := [others => ' '];
-      Out_Len := 0;
-      if Output'Length < 15 then
-         return;
-      end if;
-      Append_Octet (V);
-      Pos := Pos + 1;
-      Output (Output'First + Pos - 1) := '.';
-      Append_Octet (Shift_Right (V, 8));
-      Pos := Pos + 1;
-      Output (Output'First + Pos - 1) := '.';
-      Append_Octet (Shift_Right (V, 16));
-      Pos := Pos + 1;
-      Output (Output'First + Pos - 1) := '.';
-      Append_Octet (Shift_Right (V, 24));
-      Out_Len := Pos;
-   end Format_IPv4_Addr;
 
    procedure Accept_Client
      (Listen_FD   : FD_Type;
@@ -449,7 +359,8 @@ is
       if Peer_Addr.Sin_Family = unsigned_short (AF_INET)
         and then Peer_IP'Length >= 15
       then
-         Format_IPv4_Addr (Peer_Addr.Sin_Addr, Peer_IP, Peer_IP_Len);
+         DNS_Local.Format_IPv4_Network_Order
+           (Unsigned_32 (Peer_Addr.Sin_Addr), Peer_IP, Peer_IP_Len);
       elsif Peer_IP'Length >= 7 then
          declare
             Unk : constant String := "unknown";

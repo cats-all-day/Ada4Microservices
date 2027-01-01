@@ -167,3 +167,13 @@ int64_t ada4m_sync_monotonic_sec(void) {
     }
     return (int64_t)ts.tv_sec;
 }
+
+uint64_t ada4m_sync_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 ||
+        ts.tv_nsec < 0) {
+        return 0;
+    }
+    return ((uint64_t)ts.tv_sec * 1000ULL) +
+           ((uint64_t)ts.tv_nsec / 1000000ULL);
+}

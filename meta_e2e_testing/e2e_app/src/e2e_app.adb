@@ -21,8 +21,10 @@ is
       On_DB_Reply     => E2E_Callbacks.On_DB_Reply'Access,
       On_HTTP_Reply   =>
         E2E_Callbacks.E2E_Server.Default_On_HTTP_Reply'Access,
-      On_Stream_Chunk =>
-        E2E_Callbacks.E2E_Server.Default_On_Stream_Chunk'Access);
+      On_Stream_Chunk  =>
+        E2E_Callbacks.E2E_Server.Default_On_Stream_Chunk'Access,
+      On_Request_Chunk =>
+        E2E_Callbacks.E2E_Server.Default_On_Request_Chunk'Access);
    OK       : Boolean;
 begin
    HTTP2_Webserver.Env.Load_Config (Cfg, OK);

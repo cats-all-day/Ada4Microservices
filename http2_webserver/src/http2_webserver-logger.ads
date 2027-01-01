@@ -1,53 +1,45 @@
---  Zero-allocation structured single-line JSON logger for Cloud Run / Cloud
---  Logging ingestion via stdout (SPARK_Mode => Off I/O shell).
+--  SPARK Gold stdout logger wrapping HTTP2_Webserver.Log_Format and the
+--  SPARK-contracted HTTP2_Webserver.POSIX boundary.
 
 with Interfaces;
+with HTTP2_Webserver.Log_Format;
+with HTTP2_Webserver.POSIX;
 
 package HTTP2_Webserver.Logger
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
-   type Log_Severity is (Severity_INFO, Severity_WARNING, Severity_ERROR);
+   subtype Log_Severity is HTTP2_Webserver.Log_Format.Log_Severity;
 
-   Max_Log_Line_Bytes : constant := 4_096;
-   subtype Log_Buffer is String (1 .. Max_Log_Line_Bytes);
+   function Severity_INFO return Log_Severity
+     renames HTTP2_Webserver.Log_Format.Severity_INFO;
+   function Severity_WARNING return Log_Severity
+     renames HTTP2_Webserver.Log_Format.Severity_WARNING;
+   function Severity_ERROR return Log_Severity
+     renames HTTP2_Webserver.Log_Format.Severity_ERROR;
+   function "=" (Left, Right : Log_Severity) return Boolean
+     renames HTTP2_Webserver.Log_Format."=";
 
-   type Access_Log_Entry is record
-      Severity       : Log_Severity          := Severity_INFO;
-      Unix_Seconds   : Interfaces.Integer_64 := 0;
-      Millis         : Natural               := 0;
-      Method         : String (1 .. 32)      := [others => ' '];
-      Method_Len     : Natural               := 0;
-      Path           : String (1 .. 256)     := [others => ' '];
-      Path_Len       : Natural               := 0;
-      Status         : Natural               := 0;
-      Latency_Ms     : Interfaces.Unsigned_64 := 0;
-      Bytes_Sent     : Interfaces.Unsigned_64 := 0;
-      Has_Request_ID : Boolean               := False;
-      Request_ID     : String (1 .. 256)     := [others => ' '];
-      Request_ID_Len : Natural               := 0;
-      Has_Trace      : Boolean               := False;
-      Trace          : String (1 .. 256)     := [others => ' '];
-      Trace_Len      : Natural               := 0;
-      Has_Trace_ID   : Boolean               := False;
-      Trace_ID       : String (1 .. 32)      := [others => '0'];
-      Has_Span_ID    : Boolean               := False;
-      Span_ID        : String (1 .. 16)      := [others => '0'];
-      Rate_Limited   : Boolean               := False;
-      Retry_After    : Natural               := 0;
-   end record;
+   Max_Log_Line_Bytes : constant :=
+     HTTP2_Webserver.Log_Format.Max_Log_Line_Bytes;
 
-   function Severity_For_Status (Status : Natural) return Log_Severity;
+   subtype Log_Buffer is HTTP2_Webserver.Log_Format.Log_Buffer;
+   subtype Access_Log_Entry is HTTP2_Webserver.Log_Format.Access_Log_Entry;
+
+   function Severity_For_Status (Status : Natural) return Log_Severity
+     renames HTTP2_Webserver.Log_Format.Severity_For_Status;
 
    procedure Format_UTC_Timestamp
      (Unix_Seconds : Interfaces.Integer_64;
       Millis       : Natural;
       Buf          : out String;
-      Len          : out Natural);
+      Len          : out Natural)
+     renames HTTP2_Webserver.Log_Format.Format_UTC_Timestamp;
 
    procedure Format_Access_Log
      (Entry_Item : Access_Log_Entry;
       Buf        : out Log_Buffer;
-      Len        : out Natural);
+      Len        : out Natural)
+     renames HTTP2_Webserver.Log_Format.Format_Access_Log;
 
    procedure Format_Event_Log
      (Severity     : Log_Severity;
@@ -56,13 +48,17 @@ is
       Event        : String;
       Message      : String;
       Buf          : out Log_Buffer;
-      Len          : out Natural);
+      Len          : out Natural)
+     renames HTTP2_Webserver.Log_Format.Format_Event_Log;
 
-   procedure Log_Access (Entry_Item : Access_Log_Entry);
+   procedure Log_Access (Entry_Item : Access_Log_Entry)
+     with Global => (In_Out => HTTP2_Webserver.POSIX.OS_Runtime);
 
    procedure Log_Event
      (Severity : Log_Severity;
       Event    : String;
-      Message  : String);
+      Message  : String)
+     with Global => (Input  => HTTP2_Webserver.POSIX.Monotonic_Clock,
+                     In_Out => HTTP2_Webserver.POSIX.OS_Runtime);
 
 end HTTP2_Webserver.Logger;

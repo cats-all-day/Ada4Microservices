@@ -157,6 +157,9 @@ is
       Meta := Empty_Request_Metadata;
 
       for I in 1 .. Fields.Count loop
+         pragma Loop_Invariant
+           (if Meta.Has_Tracestate then
+              Traceparent.Is_Valid_Tracestate (Meta.Tracestate));
          declare
             Name : constant HTTP2.Types.Octet_Array :=
               HTTP2.HPACK.Field_Name (Fields, I);
@@ -201,9 +204,30 @@ is
                      Meta.Traceparent_Ctx := Parsed;
                   end if;
                end;
+            elsif not Meta.Has_Tracestate
+              and then HTTP2.Fields.Octets_Equal_String
+                         (Name, "tracestate")
+            then
+               declare
+                  Parsed_TS : Traceparent.Bounded_Tracestate;
+                  TS_OK     : Boolean;
+               begin
+                  Traceparent.Parse_Tracestate (Val, Parsed_TS, TS_OK);
+                  if TS_OK then
+                     Meta.Has_Tracestate := True;
+                     Meta.Tracestate     := Parsed_TS;
+                  end if;
+               end;
             end if;
          end;
       end loop;
+
+      --  Per W3C Trace Context Level 1, discard tracestate whenever the
+      --  inbound traceparent is missing or invalid.
+      if not Meta.Has_Traceparent then
+         Meta.Has_Tracestate := False;
+         Meta.Tracestate     := Traceparent.Empty_Tracestate;
+      end if;
    end Extract_Request_Metadata;
 
    procedure Resolve_Client_Key

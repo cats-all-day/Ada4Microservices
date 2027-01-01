@@ -727,4 +727,77 @@ is
       end loop;
    end Match_Hosts_Line;
 
+   function Host_To_Net_16 (V : Positive) return Interfaces.Unsigned_16 is
+      U : constant Interfaces.Unsigned_16 := Interfaces.Unsigned_16 (V);
+   begin
+      return Interfaces.Shift_Left (U and 16#00FF#, 8)
+        or Interfaces.Shift_Right (U and 16#FF00#, 8);
+   end Host_To_Net_16;
+
+   function Pack_IPv4_Network_Order
+     (B : IPv4_Address) return Interfaces.Unsigned_32
+   is
+   begin
+      return Interfaces.Unsigned_32 (B (1))
+        or Interfaces.Shift_Left (Interfaces.Unsigned_32 (B (2)), 8)
+        or Interfaces.Shift_Left (Interfaces.Unsigned_32 (B (3)), 16)
+        or Interfaces.Shift_Left (Interfaces.Unsigned_32 (B (4)), 24);
+   end Pack_IPv4_Network_Order;
+
+   procedure Format_IPv4_Network_Order
+     (Net_Addr : Interfaces.Unsigned_32;
+      Output   : out String;
+      Out_Len  : out Natural)
+   is
+      Pos : Natural := 0;
+
+      procedure Append_Octet (Byte_Val : Interfaces.Unsigned_32)
+        with Pre  => Output'Length >= 15 and then Pos <= 12,
+             Post => Pos in Pos'Old + 1 .. Pos'Old + 3;
+
+      procedure Append_Octet (Byte_Val : Interfaces.Unsigned_32) is
+         B : constant Natural := Natural (Byte_Val and 16#FF#);
+      begin
+         if B >= 100 then
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + B / 100);
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + (B / 10) mod 10);
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + B mod 10);
+         elsif B >= 10 then
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + B / 10);
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + B mod 10);
+         else
+            Pos := Pos + 1;
+            Output (Output'First + (Pos - 1)) :=
+              Character'Val (Character'Pos ('0') + B);
+         end if;
+      end Append_Octet;
+   begin
+      Output  := [others => ' '];
+      Out_Len := 0;
+      if Output'Length < 15 then
+         return;
+      end if;
+      Append_Octet (Net_Addr);
+      Pos := Pos + 1;
+      Output (Output'First + (Pos - 1)) := '.';
+      Append_Octet (Interfaces.Shift_Right (Net_Addr, 8));
+      Pos := Pos + 1;
+      Output (Output'First + (Pos - 1)) := '.';
+      Append_Octet (Interfaces.Shift_Right (Net_Addr, 16));
+      Pos := Pos + 1;
+      Output (Output'First + (Pos - 1)) := '.';
+      Append_Octet (Interfaces.Shift_Right (Net_Addr, 24));
+      Out_Len := Pos;
+   end Format_IPv4_Network_Order;
+
 end HTTP2_Webserver.DNS_Local;

@@ -1,200 +1,393 @@
---  Implementation of HTTP2_Webserver.HTTP_Client_Driver (SPARK_Mode => Off).
+--  Implementation of HTTP2_Webserver.HTTP_Client_Driver (SPARK_Mode => On).
 
 with Interfaces.C;
-with HTTP2.Frames;
-with HTTP2.HPACK;
-with HTTP2.Fields;
-with HTTP2.Settings;
 with PG_Wire.Types;
 with TTL_Cache.Types;
+with HTTP2_Webserver.Server_Logic;
 
 package body HTTP2_Webserver.HTTP_Client_Driver
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
-   use Ada.Real_Time;
    use Interfaces;
    use HTTP_Client.Types;
    use HTTP2_Webserver.Workflow;
+   use HTTP2_Webserver.HTTP_Client_Logic;
    use type DNS_Resolver.Types.Address_Kind;
    use type DNS_Resolver.Types.Query_Type;
-   use type DNS_Resolver.Client.Start_Status;
    use type DNS_Resolver.Client.Resolver_Action;
-   use type DNS_Resolver.Client.Failure_Reason;
    use type HTTP2.Types.Stream_ID;
-   use type HTTP2.Connection.Event_Kind;
    use type TLS_Client.Types.Status_Code;
-   use type TLS_Client.Types.Session_State;
    use type TLS_Client.Types.Negotiated_ALPN;
    use type TTL_Cache.Types.Lookup_Status;
    use type POSIX.FD_Type;
 
-   function To_ALPN (P : Outbound_Protocol_Pref)
-     return TLS_Client.Types.ALPN_Preference;
-   function Same_Host_Port_TLS
-     (H1      : Bounded_Host;
-      P1      : Port_Number;
-      TLS1    : Boolean;
-      CA1     : String;
-      CA1_Len : Natural;
-      H2      : Bounded_Host;
-      P2      : Port_Number;
-      TLS2    : Boolean;
-      CA2     : String;
-      CA2_Len : Natural) return Boolean;
+   function To_Poll_Mask (I : Poll_Interest) return Interfaces.C.short
+     with Global => null;
+
    procedure Invalidate_DNS
-     (Drv  : Driver_Access;
-      Host : Bounded_Host);
-   procedure Close_Idle_Entry (E : in out Idle_Conn_Entry);
+     (Cache : in out DNS_Cache_Table.Cache_Table;
+      Host  : Bounded_Host)
+     with Global => null,
+          Pre    => DNS_Cache_Table.Table_Invariant (Cache),
+          Post   => DNS_Cache_Table.Table_Invariant (Cache);
+
+   procedure Close_Idle_Entry (E : in out Idle_Conn_Entry)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => Idle_Entry_Valid (E),
+          Post   => Idle_Entry_Valid (E) and then not E.Occupied;
+
    procedure Pop_Idle_Conn
-     (Drv      : Driver_Access;
-      Host     : Bounded_Host;
-      Port     : Port_Number;
-      Use_TLS  : Boolean;
-      CA_File  : String;
-      CA_Len   : Natural;
-      FD       : out POSIX.FD_Type;
-      TLS_Sess : out TLS_Client.Session.Client_Session;
-      Found    : out Boolean);
+     (Idle_Pool : in out Idle_Conn_Array;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      Use_TLS   : Boolean;
+      CA_File   : String;
+      CA_Len    : CA_Len_Type;
+      FD        : out POSIX.FD_Type;
+      TLS_Sess  : out TLS_Client.Session.Client_Session;
+      Found     : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => (for all I in Idle_Pool'Range =>
+                       Idle_Entry_Valid (Idle_Pool (I)))
+                    and then CA_Len <= CA_File'Length,
+          Post   => (for all I in Idle_Pool'Range =>
+                       Idle_Entry_Valid (Idle_Pool (I)))
+                    and then TLS_Client.Session.Valid_Session (TLS_Sess)
+                    and then (if Found and then Use_TLS then
+                                TLS_Client.Session.State (TLS_Sess) =
+                                  TLS_Client.Types.State_Established
+                              else
+                                TLS_Client.Session.State (TLS_Sess) =
+                                  TLS_Client.Types.State_Closed);
+
    procedure Park_Idle_Conn
-     (Drv      : Driver_Access;
-      FD       : in out POSIX.FD_Type;
-      Use_TLS  : in out Boolean;
-      TLS_Sess : in out TLS_Client.Session.Client_Session;
-      Host     : Bounded_Host;
-      Port     : Port_Number;
-      CA_File  : String;
-      CA_Len   : Natural);
+     (Idle_Pool : in out Idle_Conn_Array;
+      FD        : in out POSIX.FD_Type;
+      Use_TLS   : in out Boolean;
+      TLS_Sess  : in out TLS_Client.Session.Client_Session;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      CA_File   : String;
+      CA_Len    : CA_Len_Type)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => (for all I in Idle_Pool'Range =>
+                       Idle_Entry_Valid (Idle_Pool (I)))
+                    and then CA_Len <= CA_File'Length
+                    and then TLS_Client.Session.Valid_Session (TLS_Sess)
+                    and then (if Use_TLS then
+                                TLS_Client.Session.State (TLS_Sess) =
+                                  TLS_Client.Types.State_Established),
+          Post   => (for all I in Idle_Pool'Range =>
+                       Idle_Entry_Valid (Idle_Pool (I)))
+                    and then TLS_Client.Session.Valid_Session (TLS_Sess);
+
    Empty_Body_Buf : constant HTTP2.Types.Octet_Array (1 .. 0) :=
      [others => 0];
 
-   procedure Alloc_Body_Buf
-     (Drv : Driver_Access;
-      Idx : out Body_Pool_Index);
-   procedure Free_Body_Buf
-     (Drv : Driver_Access;
-      Idx : in out Body_Pool_Index);
    procedure Close_Slot
-     (Drv : Driver_Access;
-      S   : in out Outbound_Slot);
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_Slot (Drv, Slot_Idx),
+          Post   => State_Valid (Drv)
+                    and then Drv.Slots (Slot_Idx).State = Slot_Unused;
+
    procedure Enqueue_Error_Reply_Direct
-     (Drv         : Driver_Access;
+     (Drv         : in out Driver_State;
       HTTP_Conn   : Positive;
       Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
       Request_Tag : Request_Tag_Type;
       Head_Only   : Boolean;
       Timed_Out   : Boolean;
-      Err         : Client_Status);
-   procedure Release_Slot_DNS
-     (Drv : Driver_Access;
-      S   : in out Outbound_Slot);
-   procedure Ensure_DNS_UDP_Socket
-     (Drv    : Driver_Access;
-      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index;
-      OK     : out Boolean);
-   procedure Start_Slot_DNS_Attempt
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Started  : out Boolean);
-   procedure Begin_Slot_DNS_TCP
-     (Drv       : Driver_Access;
-      Slot_Idx  : Positive;
-      QT        : DNS_Resolver.Types.Query_Type;
-      Frame     : DNS_Resolver.Types.Octet_Array;
-      Frame_Len : Natural);
-   procedure Evaluate_Slot_DNS
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive);
-   procedure Step_DNS_UDP
-     (Drv    : Driver_Access;
-      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index);
-   procedure Step_DNS_TCP
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      QT       : DNS_Resolver.Types.Query_Type;
-      Rev      : Interfaces.C.short);
-   procedure Complete_Slot_Error
-     (Drv       : Driver_Access;
-      Slot_Idx  : Positive;
-      Timed_Out : Boolean;
-      Err       : Client_Status);
-   procedure Complete_Slot_Success
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive);
-   procedure Begin_Protocol_Exchange
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Proto    : Protocol_Version);
-   procedure Drive_TLS_Handshake
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive);
-   procedure Start_Connected_Slot
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive);
-   procedure Try_Connect_Next_Endpoint
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Started  : out Boolean);
-   procedure Try_Flush_Tx
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Failed   : out Boolean);
-   procedure Drive_Exchange_Read
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive);
+      Err         : Client_Status)
+     with Global => null,
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
 
-   --  Persistent multiplexed HTTP/2 connection pool helpers.
-   function H2_Active_Stream_Count (H : H2_Conn_Slot) return Natural;
-   procedure H2_Close_Conn_Transport
-     (Drv : Driver_Access;
-      H   : in out H2_Conn_Slot);
-   procedure H2_Complete_Stream_Error
-     (Drv       : Driver_Access;
-      H_Idx     : Positive;
-      S_Idx     : Positive;
+   procedure Release_Slot_DNS
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Ensure_DNS_UDP_Socket
+     (NS_List : in out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search  : in out HTTP2_Webserver.DNS_Local.Search_Domain_List;
+      UDP_FDs : in out DNS_UDP_FD_Array;
+      NS_Idx  : HTTP2_Webserver.DNS_Local.Nameserver_Index;
+      OK      : out Boolean)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => HTTP2_Webserver.DNS_Local.Search_Domains_Valid (Search),
+          Post   => HTTP2_Webserver.DNS_Local.Search_Domains_Valid (Search)
+                    and then (if OK then UDP_FDs (NS_Idx) >= 0);
+
+   procedure Start_Slot_DNS_Attempt
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Started  : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Begin_Slot_DNS_TCP
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      QT       : DNS_Resolver.Types.Query_Type)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Evaluate_Slot_DNS
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Step_DNS_UDP
+     (Drv    : in out Driver_State;
+      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Step_DNS_TCP
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      QT       : DNS_Resolver.Types.Query_Type;
+      Rev      : Interfaces.C.short)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Complete_Slot_Error
+     (Drv       : in out Driver_State;
+      Slot_Idx  : Slot_Index;
       Timed_Out : Boolean;
-      Err       : Client_Status);
-   procedure H2_Complete_Stream_Success
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      S_Idx : Positive);
-   procedure H2_Drain_Conn_Outbound
-     (H  : in out H2_Conn_Slot;
-      OK : out Boolean);
+      Err       : Client_Status)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_Slot (Drv, Slot_Idx),
+          Post   => State_Valid (Drv);
+
+   procedure Complete_Slot_Success
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_Slot (Drv, Slot_Idx),
+          Post   => State_Valid (Drv);
+
+   procedure Begin_Protocol_Exchange
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Proto    : Protocol_Version)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_Slot (Drv, Slot_Idx)
+                    and then (if Drv.Slots (Slot_Idx).Use_TLS then
+                                TLS_Client.Session.State
+                                  (Drv.Slots (Slot_Idx).TLS_Sess) =
+                                    TLS_Client.Types.State_Established
+                              else
+                                TLS_Client.Session.State
+                                  (Drv.Slots (Slot_Idx).TLS_Sess) =
+                                    TLS_Client.Types.State_Closed),
+          Post   => State_Valid (Drv);
+
+   procedure Drive_TLS_Handshake
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.Slots (Slot_Idx).State = Slot_TLS_Handshaking,
+          Post   => State_Valid (Drv);
+
+   procedure Start_Connected_Slot
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.Slots (Slot_Idx).FD >= 0
+                    and then TLS_Client.Session.State
+                               (Drv.Slots (Slot_Idx).TLS_Sess) =
+                                 TLS_Client.Types.State_Closed,
+          Post   => State_Valid (Drv);
+
+   procedure Try_Connect_Next_Endpoint
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Started  : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then TLS_Client.Session.State
+                               (Drv.Slots (Slot_Idx).TLS_Sess) =
+                                 TLS_Client.Types.State_Closed,
+          Post   => State_Valid (Drv);
+
+   procedure Try_Flush_Tx
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Failed   : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.Slots (Slot_Idx).State = Slot_Exchanging,
+          Post   => State_Valid (Drv);
+
+   procedure Drive_Exchange_Read
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.Slots (Slot_Idx).State = Slot_Exchanging,
+          Post   => State_Valid (Drv);
+
+   --  Persistent multiplexed HTTP/2 connection pool I/O shell helpers.
+   procedure H2_Close_Conn_Transport
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_H2 (Drv, H_Idx),
+          Post   => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).Core.State = H2C_Unused;
+
    procedure H2_Fail_Conn
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      Err   : Client_Status);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index;
+      Err   : Client_Status)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_H2 (Drv, H_Idx),
+          Post   => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).Core.State = H2C_Unused;
+
    procedure H2_Try_Flush_Tx
-     (Drv    : Driver_Access;
-      H_Idx  : Positive;
-      Failed : out Boolean);
-   procedure H2_Queue_Stream_Request
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      S_Idx : Positive;
-      OK    : out Boolean);
+     (Drv    : in out Driver_State;
+      H_Idx  : H2_Pool_Index;
+      Failed : out Boolean)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).Core.State in
+                               H2C_Open | H2C_Draining,
+          Post   => State_Valid (Drv);
+
+   procedure H2_Apply_Actions
+     (Drv     : in out Driver_State;
+      H_Idx   : H2_Pool_Index;
+      Actions : H2_Pool_Machine.H2_Step_Actions;
+      Failed  : out Boolean)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
    procedure H2_Enter_Open
-     (Drv   : Driver_Access;
-      H_Idx : Positive);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_H2 (Drv, H_Idx)
+                    and then (if Drv.H2_Pool (H_Idx).Core.Use_TLS then
+                                TLS_Client.Session.State
+                                  (Drv.H2_Pool (H_Idx).TLS_Sess) =
+                                    TLS_Client.Types.State_Established
+                              else
+                                TLS_Client.Session.State
+                                  (Drv.H2_Pool (H_Idx).TLS_Sess) =
+                                    TLS_Client.Types.State_Closed),
+          Post   => State_Valid (Drv);
+
    procedure H2_Drive_TLS_Handshake
-     (Drv   : Driver_Access;
-      H_Idx : Positive);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).Core.State =
+                               H2C_TLS_Handshaking,
+          Post   => State_Valid (Drv);
+
    procedure H2_Start_Connected
-     (Drv   : Driver_Access;
-      H_Idx : Positive);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).FD >= 0
+                    and then TLS_Client.Session.State
+                               (Drv.H2_Pool (H_Idx).TLS_Sess) =
+                                 TLS_Client.Types.State_Closed,
+          Post   => State_Valid (Drv);
+
    procedure H2_Try_Connect_Next
-     (Drv     : Driver_Access;
-      H_Idx   : Positive;
-      Started : out Boolean);
+     (Drv     : in out Driver_State;
+      H_Idx   : H2_Pool_Index;
+      Started : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then TLS_Client.Session.State
+                               (Drv.H2_Pool (H_Idx).TLS_Sess) =
+                                 TLS_Client.Types.State_Closed,
+          Post   => State_Valid (Drv);
+
    procedure H2_Drive_Read
-     (Drv   : Driver_Access;
-      H_Idx : Positive);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then Drv.H2_Pool (H_Idx).Core.State in
+                               H2C_Open | H2C_Draining,
+          Post   => State_Valid (Drv);
+
    procedure H2_Step_Conn
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      Rev   : Interfaces.C.short);
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index;
+      Rev   : Interfaces.C.short)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
    procedure H2_Submit_To_Pool
-     (Drv          : Driver_Access;
+     (Drv          : in out Driver_State;
       HTTP_Conn    : Positive;
       Stream_ID    : HTTP2.Types.Non_Zero_Stream_ID;
       Request_Tag  : Request_Tag_Type;
@@ -202,71 +395,45 @@ is
       Addrs        : POSIX.DNS_Address_List;
       Req          : Request_Spec;
       Req_Body     : HTTP2.Types.Octet_Array;
-      Req_Body_Len : Natural;
-      Req_Body_Idx : in out Body_Pool_Index;
+      Req_Body_Len : Outbound_Body_Len_Type;
+      Req_Body_Idx : Body_Pool_Index;
       Timeout_Ms   : Positive;
       CA_File      : String;
-      Accepted     : out Boolean);
+      Accepted     : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then CA_File'Length <= Max_CA_Len
+                    and then (Req_Body_Idx > 0
+                              or else Req_Body_Len <= Req_Body'Length),
+          Post   => State_Valid (Drv);
 
-   function To_ALPN (P : Outbound_Protocol_Pref)
-     return TLS_Client.Types.ALPN_Preference
-   is
+   function To_Poll_Mask (I : Poll_Interest) return Interfaces.C.short is
    begin
-      case P is
-         when Prefer_Auto_ALPN => return TLS_Client.Types.ALPN_H2_Or_HTTP1_1;
-         when Force_HTTP_1_1   => return TLS_Client.Types.ALPN_HTTP1_1;
-         when Force_HTTP_2     => return TLS_Client.Types.ALPN_H2;
+      case I is
+         when Poll_None       => return 0;
+         when Poll_Read       => return POSIX.POLLIN;
+         when Poll_Write      => return POSIX.POLLOUT;
+         when Poll_Read_Write => return 5;
       end case;
-   end To_ALPN;
-
-   function Same_Host_Port_TLS
-     (H1      : Bounded_Host;
-      P1      : Port_Number;
-      TLS1    : Boolean;
-      CA1     : String;
-      CA1_Len : Natural;
-      H2      : Bounded_Host;
-      P2      : Port_Number;
-      TLS2    : Boolean;
-      CA2     : String;
-      CA2_Len : Natural) return Boolean
-   is
-   begin
-      if P1 /= P2 or else TLS1 /= TLS2 or else H1.Length /= H2.Length then
-         return False;
-      end if;
-      if H1.Data (1 .. H1.Length) /= H2.Data (1 .. H2.Length) then
-         return False;
-      end if;
-      if TLS1 then
-         if CA1_Len /= CA2_Len then
-            return False;
-         end if;
-         if CA1_Len > 0
-           and then CA1 (CA1'First .. CA1'First + CA1_Len - 1) /=
-                      CA2 (CA2'First .. CA2'First + CA2_Len - 1)
-         then
-            return False;
-         end if;
-      end if;
-      return True;
-   end Same_Host_Port_TLS;
+   end To_Poll_Mask;
 
    procedure Invalidate_DNS
-     (Drv  : Driver_Access;
-      Host : Bounded_Host)
+     (Cache : in out DNS_Cache_Table.Cache_Table;
+      Host  : Bounded_Host)
    is
       DNS_Key : TTL_Cache.Types.Cache_Key;
       Key_OK  : Boolean;
       Removed : Boolean;
    begin
-      if Drv = null or else not Is_Valid_Host (Host) then
+      if not Is_Valid_Host (Host) then
          return;
       end if;
       TTL_Cache.Types.Make_Key_From_String
         (Unbracket_Host (Host), DNS_Key, Key_OK);
       if Key_OK then
-         DNS_Cache_Table.Delete (Drv.DNS_Cache, DNS_Key, Removed);
+         DNS_Cache_Table.Delete (Cache, DNS_Key, Removed);
          pragma Unreferenced (Removed);
       end if;
    end Invalidate_DNS;
@@ -274,8 +441,7 @@ is
    procedure Close_Idle_Entry (E : in out Idle_Conn_Entry) is
       Close_St : TLS_Client.Types.Status_Code;
    begin
-      if E.Use_TLS
-        and then TLS_Client.Session.State (E.TLS_Sess) /=
+      if TLS_Client.Session.State (E.TLS_Sess) /=
           TLS_Client.Types.State_Closed
       then
          TLS_Client.Session.Close (E.TLS_Sess, Close_St);
@@ -288,142 +454,132 @@ is
    end Close_Idle_Entry;
 
    procedure Pop_Idle_Conn
-     (Drv      : Driver_Access;
-      Host     : Bounded_Host;
-      Port     : Port_Number;
-      Use_TLS  : Boolean;
-      CA_File  : String;
-      CA_Len   : Natural;
-      FD       : out POSIX.FD_Type;
-      TLS_Sess : out TLS_Client.Session.Client_Session;
-      Found    : out Boolean)
+     (Idle_Pool : in out Idle_Conn_Array;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      Use_TLS   : Boolean;
+      CA_File   : String;
+      CA_Len    : CA_Len_Type;
+      FD        : out POSIX.FD_Type;
+      TLS_Sess  : out TLS_Client.Session.Client_Session;
+      Found     : out Boolean)
    is
       Now_S : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
    begin
       FD    := POSIX.Invalid_FD;
       TLS_Client.Session.Init_Session (TLS_Sess);
       Found := False;
-      if Drv = null then
-         return;
-      end if;
-      for I in Drv.Idle_Pool'Range loop
-         declare
-            E : Idle_Conn_Entry renames Drv.Idle_Pool (I);
-         begin
-            if E.Occupied then
-               if Now_S - E.Last_Used > Idle_TTL_S then
-                  Close_Idle_Entry (E);
-               elsif not Found
-                 and then Same_Host_Port_TLS
-                            (E.Host, E.Port, E.Use_TLS,
-                             E.CA_File, E.CA_Len,
-                             Host, Port, Use_TLS, CA_File, CA_Len)
-               then
-                  FD         := E.FD;
-                  E.FD       := POSIX.Invalid_FD;
-                  if E.Use_TLS then
-                     TLS_Sess := E.TLS_Sess;
-                     TLS_Client.Session.Init_Session (E.TLS_Sess);
-                  end if;
-                  E.Use_TLS  := False;
-                  E.Occupied := False;
-                  Found      := True;
+      for I in Idle_Pool'Range loop
+         pragma Loop_Invariant
+           (for all K in Idle_Pool'Range => Idle_Entry_Valid (Idle_Pool (K)));
+         pragma Loop_Invariant (TLS_Client.Session.Valid_Session (TLS_Sess));
+         pragma Loop_Invariant
+           (if Found and then Use_TLS then
+              TLS_Client.Session.State (TLS_Sess) =
+                TLS_Client.Types.State_Established
+            else
+              TLS_Client.Session.State (TLS_Sess) =
+                TLS_Client.Types.State_Closed);
+         if Idle_Pool (I).Occupied then
+            if Is_Idle_Expired
+                 (Idle_Pool (I).Occupied, Now_S,
+                  Idle_Pool (I).Last_Used, Idle_TTL_S)
+            then
+               Close_Idle_Entry (Idle_Pool (I));
+            elsif not Found
+              and then Idle_Pool (I).Use_TLS = Use_TLS
+              and then Same_Host_Port_TLS
+                         (Idle_Pool (I).Host, Idle_Pool (I).Port,
+                          Idle_Pool (I).Use_TLS,
+                          Idle_Pool (I).CA_File, Idle_Pool (I).CA_Len,
+                          Host, Port, Use_TLS, CA_File, CA_Len)
+            then
+               FD                := Idle_Pool (I).FD;
+               Idle_Pool (I).FD  := POSIX.Invalid_FD;
+               if Idle_Pool (I).Use_TLS then
+                  TLS_Sess := Idle_Pool (I).TLS_Sess;
+                  TLS_Client.Session.Init_Session (Idle_Pool (I).TLS_Sess);
                end if;
+               Idle_Pool (I).Use_TLS  := False;
+               Idle_Pool (I).Occupied := False;
+               Found                  := True;
             end if;
-         end;
+         end if;
       end loop;
    end Pop_Idle_Conn;
 
    procedure Park_Idle_Conn
-     (Drv      : Driver_Access;
-      FD       : in out POSIX.FD_Type;
-      Use_TLS  : in out Boolean;
-      TLS_Sess : in out TLS_Client.Session.Client_Session;
-      Host     : Bounded_Host;
-      Port     : Port_Number;
-      CA_File  : String;
-      CA_Len   : Natural)
+     (Idle_Pool : in out Idle_Conn_Array;
+      FD        : in out POSIX.FD_Type;
+      Use_TLS   : in out Boolean;
+      TLS_Sess  : in out TLS_Client.Session.Client_Session;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      CA_File   : String;
+      CA_Len    : CA_Len_Type)
    is
       Now_S    : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
-      Slot_Idx : Positive := Drv.Idle_Pool'First;
+      Slot_Idx : Positive := Idle_Pool'First;
       Oldest   : Integer_64 := Integer_64'Last;
       Has_Free : Boolean := False;
    begin
-      if Drv = null or else FD = POSIX.Invalid_FD then
+      if FD < 0 then
          return;
       end if;
-      for I in Drv.Idle_Pool'Range loop
-         if not Drv.Idle_Pool (I).Occupied then
+      for I in Idle_Pool'Range loop
+         pragma Loop_Invariant (Slot_Idx in Idle_Pool'Range);
+         if not Idle_Pool (I).Occupied then
             Slot_Idx := I;
             Has_Free := True;
             exit;
-         elsif Drv.Idle_Pool (I).Last_Used < Oldest then
-            Oldest   := Drv.Idle_Pool (I).Last_Used;
+         elsif Idle_Pool (I).Last_Used < Oldest then
+            Oldest   := Idle_Pool (I).Last_Used;
             Slot_Idx := I;
          end if;
       end loop;
-      if not Has_Free and then Drv.Idle_Pool (Slot_Idx).Occupied then
-         Close_Idle_Entry (Drv.Idle_Pool (Slot_Idx));
+      if not Has_Free and then Idle_Pool (Slot_Idx).Occupied then
+         Close_Idle_Entry (Idle_Pool (Slot_Idx));
       end if;
-      Drv.Idle_Pool (Slot_Idx).Occupied  := True;
-      Drv.Idle_Pool (Slot_Idx).FD        := FD;
-      Drv.Idle_Pool (Slot_Idx).Use_TLS   := Use_TLS;
+      Idle_Pool (Slot_Idx).Occupied  := True;
+      Idle_Pool (Slot_Idx).FD        := FD;
+      Idle_Pool (Slot_Idx).Use_TLS   := Use_TLS;
       if Use_TLS then
-         Drv.Idle_Pool (Slot_Idx).TLS_Sess := TLS_Sess;
+         Idle_Pool (Slot_Idx).TLS_Sess := TLS_Sess;
          TLS_Client.Session.Init_Session (TLS_Sess);
       else
-         TLS_Client.Session.Init_Session (Drv.Idle_Pool (Slot_Idx).TLS_Sess);
+         TLS_Client.Session.Init_Session (Idle_Pool (Slot_Idx).TLS_Sess);
       end if;
-      Drv.Idle_Pool (Slot_Idx).Host      := Host;
-      Drv.Idle_Pool (Slot_Idx).Port      := Port;
-      Drv.Idle_Pool (Slot_Idx).CA_File   := [others => ' '];
-      Drv.Idle_Pool (Slot_Idx).CA_Len    := CA_Len;
+      Idle_Pool (Slot_Idx).Host      := Host;
+      Idle_Pool (Slot_Idx).Port      := Port;
+      Idle_Pool (Slot_Idx).CA_File   := [others => ' '];
+      Idle_Pool (Slot_Idx).CA_Len    := CA_Len;
       if CA_Len > 0 then
-         Drv.Idle_Pool (Slot_Idx).CA_File (1 .. CA_Len) :=
-           CA_File (CA_File'First .. CA_File'First + CA_Len - 1);
+         Idle_Pool (Slot_Idx).CA_File (1 .. CA_Len) :=
+           CA_File (CA_File'First .. CA_File'First + (CA_Len - 1));
       end if;
-      Drv.Idle_Pool (Slot_Idx).Last_Used := Now_S;
+      Idle_Pool (Slot_Idx).Last_Used := Now_S;
       FD      := POSIX.Invalid_FD;
       Use_TLS := False;
    end Park_Idle_Conn;
 
-   procedure Alloc_Body_Buf
-     (Drv : Driver_Access;
-      Idx : out Body_Pool_Index)
-   is
-   begin
-      Idx := 0;
-      if Drv = null then
-         return;
-      end if;
-      for I in Body_Pool_Slot_ID loop
-         if not Drv.Body_Pool (I).In_Use then
-            Drv.Body_Pool (I).In_Use := True;
-            Idx := I;
-            return;
-         end if;
-      end loop;
-   end Alloc_Body_Buf;
+   procedure Reset_Outbound_Slot
+     (S         : in out Outbound_Slot;
+      Body_Pool : in out Body_Pool_Array)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => S.Tx_Sent <= S.Tx_Len
+                    and then TLS_Client.Session.Valid_Session (S.TLS_Sess)
+                    and then HTTP_Client.Session.Exchange_Valid (S.Exch),
+          Post   => Outbound_Slot_Valid (S)
+                    and then S.State = Slot_Unused;
 
-   procedure Free_Body_Buf
-     (Drv : Driver_Access;
-      Idx : in out Body_Pool_Index)
-   is
-   begin
-      if Drv /= null and then Idx > 0 then
-         Drv.Body_Pool (Idx).In_Use := False;
-      end if;
-      Idx := 0;
-   end Free_Body_Buf;
-
-   procedure Close_Slot
-     (Drv : Driver_Access;
-      S   : in out Outbound_Slot)
+   procedure Reset_Outbound_Slot
+     (S         : in out Outbound_Slot;
+      Body_Pool : in out Body_Pool_Array)
    is
       Close_St : TLS_Client.Types.Status_Code;
    begin
-      if S.Use_TLS
-        and then TLS_Client.Session.State (S.TLS_Sess) /=
+      if TLS_Client.Session.State (S.TLS_Sess) /=
           TLS_Client.Types.State_Closed
       then
          TLS_Client.Session.Close (S.TLS_Sess, Close_St);
@@ -431,14 +587,10 @@ is
       end if;
       POSIX.Close_FD (S.FD);
       for QT in DNS_Resolver.Types.Query_Type loop
-         POSIX.Close_FD (S.DNS_Sub (QT).TCP_FD);
-         S.DNS_Sub (QT).State          := Sub_Idle;
-         S.DNS_Sub (QT).TCP_Connecting := False;
-         S.DNS_Sub (QT).TCP_Len        := 0;
-         S.DNS_Sub (QT).TCP_Sent       := 0;
+         POSIX.Close_FD (S.DNS_TCP_FDs (QT));
       end loop;
-      Free_Body_Buf (Drv, S.Req_Body_Idx);
-      Free_Body_Buf (Drv, S.Resp_Body_Idx);
+      H2_Pool_Machine.Free_Body_Buf (Body_Pool, S.Req_Body_Idx);
+      H2_Pool_Machine.Free_Body_Buf (Body_Pool, S.Resp_Body_Idx);
       S.State            := Slot_Unused;
       S.Use_TLS          := False;
       S.TLS_Want_Read    := False;
@@ -450,183 +602,201 @@ is
       S.Actual_Proto     := Proto_HTTP_1_1;
       S.Reused_Idle_Conn := False;
       S.Use_H2_After_DNS := False;
-      S.DNS_Cands        := DNS_Local.Empty_Candidate_List;
-      S.DNS_Cand_Idx     := 1;
-      S.DNS_NS_Idx       := 1;
+      S.DNS_Job.Active   := False;
       S.Addrs            := POSIX.Empty_DNS_List;
       S.Addr_Idx         := 1;
+   end Reset_Outbound_Slot;
+
+   procedure Close_Slot
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+   is
+   begin
+      Reset_Outbound_Slot (Drv.Slots (Slot_Idx), Drv.Body_Pool);
    end Close_Slot;
 
    procedure Release_Slot_DNS
-     (Drv : Driver_Access;
-      S   : in out Outbound_Slot)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
    is
    begin
+      DNS_Coordinator.Release_Sub_Queries
+        (Drv.DNS_State, Drv.Slots (Slot_Idx).DNS_Job);
       for QT in DNS_Resolver.Types.Query_Type loop
-         if Drv /= null and then S.DNS_Sub (QT).State = Sub_In_Flight then
-            DNS_Resolver.Client.Release_Slot
-              (Drv.DNS_State, S.DNS_Sub (QT).Handle);
-         end if;
-         POSIX.Close_FD (S.DNS_Sub (QT).TCP_FD);
-         S.DNS_Sub (QT).State          := Sub_Idle;
-         S.DNS_Sub (QT).TCP_Connecting := False;
-         S.DNS_Sub (QT).TCP_Len        := 0;
-         S.DNS_Sub (QT).TCP_Sent       := 0;
-         S.DNS_Sub (QT).Fail_Reason    := DNS_Resolver.Client.Fail_None;
-         S.DNS_Sub (QT).Fail_RCode     := 0;
+         POSIX.Close_FD (Drv.Slots (Slot_Idx).DNS_TCP_FDs (QT));
       end loop;
+      Drv.Slots (Slot_Idx).DNS_Job.Active := False;
    end Release_Slot_DNS;
 
    procedure Ensure_DNS_UDP_Socket
-     (Drv    : Driver_Access;
-      NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index;
-      OK     : out Boolean)
+     (NS_List : in out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search  : in out HTTP2_Webserver.DNS_Local.Search_Domain_List;
+      UDP_FDs : in out DNS_UDP_FD_Array;
+      NS_Idx  : HTTP2_Webserver.DNS_Local.Nameserver_Index;
+      OK      : out Boolean)
    is
    begin
       OK := False;
-      if Drv = null then
+      if NS_List.Count = 0 then
+         POSIX.Load_Resolv_Conf (NS_List, Search);
+      end if;
+      if NS_Idx > NS_List.Count then
          return;
       end if;
-      if Drv.DNS_NS_List.Count = 0 then
-         POSIX.Load_Resolv_Conf (Drv.DNS_NS_List, Drv.DNS_Search);
-      end if;
-      if NS_Idx > Drv.DNS_NS_List.Count then
-         return;
-      end if;
-      if Drv.DNS_UDP_FDs (NS_Idx) /= POSIX.Invalid_FD then
+      if UDP_FDs (NS_Idx) >= 0 then
          OK := True;
          return;
       end if;
       POSIX.Open_UDP_Endpoint_Non_Blocking
-        (Drv.DNS_NS_List.Items (NS_Idx), Drv.DNS_UDP_FDs (NS_Idx), OK);
+        (NS_List.Items (NS_Idx), UDP_FDs (NS_Idx), OK);
    end Ensure_DNS_UDP_Socket;
 
-   procedure Start_Slot_DNS_Attempt
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Started  : out Boolean)
+   procedure Run_Slot_DNS_Attempt
+     (DNS_Job     : in out HTTP2_Webserver.DNS_Coordinator.DNS_Job_Core;
+      DNS_TCP_FDs : in out DNS_TCP_FD_Array;
+      DNS_State   : in out DNS_Resolver.Client.Resolver_State;
+      DNS_NS_List : in out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      DNS_Search  : in out HTTP2_Webserver.DNS_Local.Search_Domain_List;
+      DNS_UDP_FDs : in out DNS_UDP_FD_Array;
+      DNS_Next_ID : in out Interfaces.Unsigned_16;
+      Started     : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => POSIX.OS_Runtime),
+          Pre    => DNS_Resolver.Client.Slots_Well_Formed (DNS_State)
+                    and then HTTP2_Webserver.DNS_Local.Search_Domains_Valid
+                               (DNS_Search),
+          Post   => DNS_Resolver.Client.Slots_Well_Formed (DNS_State)
+                    and then HTTP2_Webserver.DNS_Local.Search_Domains_Valid
+                               (DNS_Search);
+
+   procedure Run_Slot_DNS_Attempt
+     (DNS_Job     : in out HTTP2_Webserver.DNS_Coordinator.DNS_Job_Core;
+      DNS_TCP_FDs : in out DNS_TCP_FD_Array;
+      DNS_State   : in out DNS_Resolver.Client.Resolver_State;
+      DNS_NS_List : in out HTTP2_Webserver.DNS_Local.Nameserver_List;
+      DNS_Search  : in out HTTP2_Webserver.DNS_Local.Search_Domain_List;
+      DNS_UDP_FDs : in out DNS_UDP_FD_Array;
+      DNS_Next_ID : in out Interfaces.Unsigned_16;
+      Started     : out Boolean)
    is
-      S      : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      Now_Ms : constant DNS_Resolver.Types.Timestamp_Ms :=
+      Now_Ms    : constant DNS_Resolver.Types.Timestamp_Ms :=
         POSIX.Current_Monotonic_Ms;
-      UDP_OK : Boolean;
-      Q_Buf  : DNS_Resolver.Types.Octet_Array
-        (1 .. DNS_Resolver.Types.Max_UDP_Message_Size);
-      Q_Len  : Natural;
-      Q_H    : DNS_Resolver.Client.Slot_Index;
-      Q_Stat : DNS_Resolver.Client.Start_Status;
-      S_OK   : Boolean;
-      Any_OK : Boolean := False;
+      UDP_OK    : Boolean;
+      Packets   : DNS_Coordinator.UDP_Packet_Array;
+      Lens      : DNS_Coordinator.Query_Len_Array;
+      Prepared  : DNS_Coordinator.Query_Bool_Array;
+      Any_Ready : Boolean;
+      S_OK      : Boolean;
+      Any_Sent  : Boolean := False;
    begin
       Started := False;
-      Release_Slot_DNS (Drv, S);
+      for QT in DNS_Resolver.Types.Query_Type loop
+         POSIX.Close_FD (DNS_TCP_FDs (QT));
+      end loop;
 
-      if Drv.DNS_NS_List.Count = 0 then
-         POSIX.Load_Resolv_Conf (Drv.DNS_NS_List, Drv.DNS_Search);
+      if DNS_NS_List.Count = 0 then
+         POSIX.Load_Resolv_Conf (DNS_NS_List, DNS_Search);
       end if;
-      if Drv.DNS_NS_List.Count = 0
-        or else S.DNS_Cand_Idx > S.DNS_Cands.Count
+      if DNS_NS_List.Count = 0
+        or else DNS_Job.Cand_Idx > DNS_Job.Cands.Count
       then
+         DNS_Coordinator.Release_Sub_Queries (DNS_State, DNS_Job);
+         DNS_Job.Active := False;
          return;
       end if;
 
       --  Skip any nameserver whose UDP socket cannot be opened (e.g. IPv6 NS
       --  in an IPv4-only container).
       loop
-         Ensure_DNS_UDP_Socket (Drv, S.DNS_NS_Idx, UDP_OK);
+         pragma Loop_Invariant
+           (DNS_Resolver.Client.Slots_Well_Formed (DNS_State));
+         pragma Loop_Invariant
+           (HTTP2_Webserver.DNS_Local.Search_Domains_Valid (DNS_Search));
+         Ensure_DNS_UDP_Socket
+           (DNS_NS_List, DNS_Search, DNS_UDP_FDs, DNS_Job.NS_Idx, UDP_OK);
          exit when UDP_OK;
-         if S.DNS_NS_Idx >= Drv.DNS_NS_List.Count then
+         if DNS_Job.NS_Idx >= DNS_NS_List.Count then
+            DNS_Coordinator.Release_Sub_Queries (DNS_State, DNS_Job);
+            DNS_Job.Active := False;
             return;
          end if;
-         S.DNS_NS_Idx := S.DNS_NS_Idx + 1;
+         DNS_Job.NS_Idx := DNS_Job.NS_Idx + 1;
       end loop;
 
-      declare
-         Cand_Buf : DNS_Resolver.Types.Hostname_Buffer renames
-           S.DNS_Cands.Items (S.DNS_Cand_Idx);
-         Cand_Str : constant String := Cand_Buf.Data (1 .. Cand_Buf.Length);
-      begin
-         for QT in DNS_Resolver.Types.Query_Type loop
-            Q_Stat := DNS_Resolver.Client.Start_Duplicate_ID;
-            for Try in 1 .. 32 loop
-               Drv.DNS_Next_ID := Drv.DNS_Next_ID + 1;
-               DNS_Resolver.Client.Start_Query
-                 (State      => Drv.DNS_State,
-                  ID         => Drv.DNS_Next_ID,
-                  Hostname   => Cand_Str,
-                  QType      => QT,
-                  Now_Ms     => Now_Ms,
-                  Handle     => Q_H,
-                  Out_Packet => Q_Buf,
-                  Out_Len    => Q_Len,
-                  Status     => Q_Stat);
-               exit when Q_Stat /= DNS_Resolver.Client.Start_Duplicate_ID;
-            end loop;
+      DNS_Coordinator.Prepare_UDP_Attempt
+        (Resolver    => DNS_State,
+         Job         => DNS_Job,
+         Next_ID     => DNS_Next_ID,
+         Now_Ms      => Now_Ms,
+         Packets     => Packets,
+         Packet_Lens => Lens,
+         Prepared    => Prepared,
+         Any_Ready   => Any_Ready);
 
-            if Q_Stat = DNS_Resolver.Client.Start_OK then
-               POSIX.Send_UDP_Non_Blocking
-                 (Drv.DNS_UDP_FDs (S.DNS_NS_Idx), Q_Buf, Q_Len, S_OK);
-               if S_OK then
-                  S.DNS_Sub (QT).State          := Sub_In_Flight;
-                  S.DNS_Sub (QT).Handle         := Q_H;
-                  S.DNS_Sub (QT).TCP_FD         := POSIX.Invalid_FD;
-                  S.DNS_Sub (QT).TCP_Connecting := False;
-                  S.DNS_Sub (QT).TCP_Len        := 0;
-                  S.DNS_Sub (QT).TCP_Sent       := 0;
-                  S.DNS_Sub (QT).Fail_Reason    :=
-                    DNS_Resolver.Client.Fail_None;
-                  S.DNS_Sub (QT).Fail_RCode     := 0;
-                  Any_OK                        := True;
-               else
-                  DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Q_H);
-                  S.DNS_Sub (QT).State       := Sub_Failed;
-                  S.DNS_Sub (QT).Fail_Reason :=
-                    DNS_Resolver.Client.Fail_Timeout;
+      if Any_Ready and then DNS_UDP_FDs (DNS_Job.NS_Idx) >= 0 then
+         declare
+            UDP_FD : constant POSIX.FD_Type := DNS_UDP_FDs (DNS_Job.NS_Idx);
+         begin
+            for QT in DNS_Resolver.Types.Query_Type loop
+               pragma Loop_Invariant
+                 (DNS_Resolver.Client.Slots_Well_Formed (DNS_State));
+               if Prepared (QT) then
+                  POSIX.Send_UDP_Non_Blocking
+                    (UDP_FD, Packets (QT), Lens (QT), S_OK);
+                  if S_OK then
+                     Any_Sent := True;
+                  else
+                     DNS_Coordinator.On_UDP_Send_Failed
+                       (DNS_State, DNS_Job, QT);
+                  end if;
                end if;
-            else
-               S.DNS_Sub (QT).State       := Sub_Failed;
-               S.DNS_Sub (QT).Fail_Reason :=
-                 DNS_Resolver.Client.Fail_Timeout;
-            end if;
-         end loop;
-      end;
+            end loop;
+         end;
+      end if;
 
-      Started := Any_OK;
+      DNS_Job.Active := Any_Sent;
+      Started        := Any_Sent;
+   end Run_Slot_DNS_Attempt;
+
+   procedure Start_Slot_DNS_Attempt
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Started  : out Boolean)
+   is
+   begin
+      Run_Slot_DNS_Attempt
+        (DNS_Job     => Drv.Slots (Slot_Idx).DNS_Job,
+         DNS_TCP_FDs => Drv.Slots (Slot_Idx).DNS_TCP_FDs,
+         DNS_State   => Drv.DNS_State,
+         DNS_NS_List => Drv.DNS_NS_List,
+         DNS_Search  => Drv.DNS_Search,
+         DNS_UDP_FDs => Drv.DNS_UDP_FDs,
+         DNS_Next_ID => Drv.DNS_Next_ID,
+         Started     => Started);
    end Start_Slot_DNS_Attempt;
 
    procedure Begin_Slot_DNS_TCP
-     (Drv       : Driver_Access;
-      Slot_Idx  : Positive;
-      QT        : DNS_Resolver.Types.Query_Type;
-      Frame     : DNS_Resolver.Types.Octet_Array;
-      Frame_Len : Natural)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      QT       : DNS_Resolver.Types.Query_Type)
    is
-      S       : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      Sub     : DNS_Sub_Query renames S.DNS_Sub (QT);
       NS_Ep   : POSIX.Resolved_Endpoint := POSIX.Empty_Endpoint;
       In_Prog : Boolean;
       Conn_OK : Boolean;
    begin
-      POSIX.Close_FD (Sub.TCP_FD);
-      Sub.TCP_Connecting := False;
-      Sub.TCP_Len        := 0;
-      Sub.TCP_Sent       := 0;
+      POSIX.Close_FD (Drv.Slots (Slot_Idx).DNS_TCP_FDs (QT));
 
-      if S.DNS_NS_Idx > Drv.DNS_NS_List.Count
-        or else Frame_Len = 0
-        or else Frame_Len > Sub.TCP_Buf'Length
-      then
-         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, Sub.Handle);
-         DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Sub.Handle);
-         Sub.State       := Sub_Failed;
-         Sub.Fail_Reason := DNS_Resolver.Client.Fail_TCP_Error;
+      if Drv.Slots (Slot_Idx).DNS_Job.NS_Idx > Drv.DNS_NS_List.Count then
+         DNS_Coordinator.On_Sub_TCP_Error
+           (Drv.DNS_State, Drv.Slots (Slot_Idx).DNS_Job, QT);
          Evaluate_Slot_DNS (Drv, Slot_Idx);
          return;
       end if;
 
       declare
-         NS : DNS_Local.Nameserver_Entry renames
-           Drv.DNS_NS_List.Items (S.DNS_NS_Idx);
+         Idx : constant DNS_Local.Nameserver_Index :=
+           Drv.Slots (Slot_Idx).DNS_Job.NS_Idx;
+         NS  : DNS_Local.Nameserver_Entry renames Drv.DNS_NS_List.Items (Idx);
       begin
          if NS.Is_IPv6 then
             NS_Ep.Family := POSIX.Family_IPv6;
@@ -641,242 +811,226 @@ is
          end if;
 
          POSIX.Connect_Endpoint_Non_Blocking
-           (NS_Ep, NS.Port, Sub.TCP_FD, In_Prog, Conn_OK);
+           (NS_Ep, NS.Port, Drv.Slots (Slot_Idx).DNS_TCP_FDs (QT),
+            In_Prog, Conn_OK);
       end;
 
       if not Conn_OK then
-         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, Sub.Handle);
-         DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Sub.Handle);
-         Sub.State       := Sub_Failed;
-         Sub.Fail_Reason := DNS_Resolver.Client.Fail_TCP_Error;
+         DNS_Coordinator.On_Sub_TCP_Error
+           (Drv.DNS_State, Drv.Slots (Slot_Idx).DNS_Job, QT);
          Evaluate_Slot_DNS (Drv, Slot_Idx);
          return;
       end if;
 
-      for I in 1 .. Frame_Len loop
-         Sub.TCP_Buf (I) := Frame (Frame'First + I - 1);
-      end loop;
-      Sub.TCP_Len        := Frame_Len;
-      Sub.TCP_Sent       := 0;
-      Sub.TCP_Connecting := In_Prog;
+      Drv.Slots (Slot_Idx).DNS_Job.Subs (QT).TCP_Connecting := In_Prog;
    end Begin_Slot_DNS_TCP;
 
-   function Is_Failover_Error (Sub : DNS_Sub_Query) return Boolean;
-
-   function Is_Failover_Error (Sub : DNS_Sub_Query) return Boolean is
-   begin
-      if Sub.State /= Sub_Failed then
-         return False;
-      end if;
-      case Sub.Fail_Reason is
-         when DNS_Resolver.Client.Fail_Timeout
-            | DNS_Resolver.Client.Fail_TCP_Error
-            | DNS_Resolver.Client.Fail_Malformed_Response =>
-            return True;
-         when DNS_Resolver.Client.Fail_RCode_Error =>
-            --  SERVFAIL (2), NOTIMP (4), REFUSED (5) warrant NS failover.
-            return Sub.Fail_RCode in 2 | 4 | 5;
-         when others =>
-            return False;
-      end case;
-   end Is_Failover_Error;
-
    procedure Evaluate_Slot_DNS
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
    is
-      S       : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      Merged  : DNS_Local.Merged_Endpoint_List;
-      Addrs   : POSIX.DNS_Address_List := POSIX.Empty_DNS_List;
-      Ep      : POSIX.Resolved_Endpoint;
-      DNS_Key : TTL_Cache.Types.Cache_Key;
-      Key_OK  : Boolean;
-      Now_Sec : Integer_64;
-      TTL_Sec : Integer_64;
-      Started : Boolean;
-      Use_H2  : constant Boolean := S.Use_H2_After_DNS;
+      Outcome     : DNS_Eval_Outcome;
+      Merged      : DNS_Local.Merged_Endpoint_List;
+      TTL_Sec     : Integer_64;
+      Was_Timeout : Boolean;
+      Addrs       : POSIX.DNS_Address_List := POSIX.Empty_DNS_List;
+      Ep          : POSIX.Resolved_Endpoint;
+      DNS_Key     : TTL_Cache.Types.Cache_Key;
+      Key_OK      : Boolean;
+      Now_Sec     : Integer_64;
+      Started     : Boolean;
+      Use_H2      : constant Boolean := Drv.Slots (Slot_Idx).Use_H2_After_DNS;
    begin
-      if S.State /= Slot_Resolving_DNS then
+      if Drv.Slots (Slot_Idx).State /= Slot_Resolving_DNS then
          return;
       end if;
 
-      --  Wait until both parallel A and AAAA sub-queries have settled.
-      for QT in DNS_Resolver.Types.Query_Type loop
-         if S.DNS_Sub (QT).State = Sub_In_Flight then
+      DNS_Coordinator.Evaluate_Job
+        (Resolver        => Drv.DNS_State,
+         Job             => Drv.Slots (Slot_Idx).DNS_Job,
+         NS_Count        => Drv.DNS_NS_List.Count,
+         Default_TTL_S   => Drv.DNS_TTL_S,
+         Outcome         => Outcome,
+         Merged          => Merged,
+         Effective_TTL_S => TTL_Sec,
+         Was_Timeout     => Was_Timeout);
+
+      case Outcome is
+         when DNS_Wait =>
             return;
-         end if;
-      end loop;
 
-      DNS_Local.Merge_Happy_Eyeballs
-        (V6_Resp => S.DNS_Sub (DNS_Resolver.Types.Query_AAAA).Resp,
-         Has_V6  =>
-           (S.DNS_Sub (DNS_Resolver.Types.Query_AAAA).State = Sub_Done),
-         V4_Resp => S.DNS_Sub (DNS_Resolver.Types.Query_A).Resp,
-         Has_V4  =>
-           (S.DNS_Sub (DNS_Resolver.Types.Query_A).State = Sub_Done),
-         Merged  => Merged);
+         when DNS_Resolved =>
+            for QT in DNS_Resolver.Types.Query_Type loop
+               POSIX.Close_FD (Drv.Slots (Slot_Idx).DNS_TCP_FDs (QT));
+            end loop;
+            for I in 1 .. Merged.Count loop
+               exit when Addrs.Count = POSIX.Max_DNS_Endpoints;
+               Ep := POSIX.Empty_Endpoint;
+               if Merged.Items (I).Kind = DNS_Resolver.Types.Addr_IPv6 then
+                  Ep.Family := POSIX.Family_IPv6;
+                  for B in 1 .. 16 loop
+                     Ep.Addr (B) := Merged.Items (I).IPv6 (B);
+                  end loop;
+               else
+                  Ep.Family := POSIX.Family_IPv4;
+                  for B in 1 .. 4 loop
+                     Ep.Addr (B) := Merged.Items (I).IPv4 (B);
+                  end loop;
+               end if;
+               Addrs.Count := Addrs.Count + 1;
+               Addrs.Items (Addrs.Count) := Ep;
+            end loop;
 
-      if Merged.Count > 0 then
-         for I in 1 .. Merged.Count loop
-            exit when Addrs.Count = POSIX.Max_DNS_Endpoints;
-            Ep := POSIX.Empty_Endpoint;
-            if Merged.Items (I).Kind = DNS_Resolver.Types.Addr_IPv6 then
-               Ep.Family := POSIX.Family_IPv6;
-               for B in 1 .. 16 loop
-                  Ep.Addr (B) := Merged.Items (I).IPv6 (B);
-               end loop;
-            else
-               Ep.Family := POSIX.Family_IPv4;
-               for B in 1 .. 4 loop
-                  Ep.Addr (B) := Merged.Items (I).IPv4 (B);
-               end loop;
-            end if;
-            Addrs.Count := Addrs.Count + 1;
-            Addrs.Items (Addrs.Count) := Ep;
-         end loop;
-
-         Release_Slot_DNS (Drv, S);
-
-         --  Cache resolved endpoints under the original requested host.
-         if not Merged.Has_Min_TTL or else Merged.Min_TTL > 0 then
-            declare
-               Host_Str : constant String := Unbracket_Host (S.Req.Host);
-               P_Stat   : TTL_Cache.Types.Put_Status;
-            begin
-               Now_Sec := POSIX.Current_Monotonic_Seconds;
-               TTL_Cache.Types.Make_Key_From_String
-                 (Host_Str, DNS_Key, Key_OK);
-               if Key_OK then
-                  TTL_Sec := Integer_64 (Drv.DNS_TTL_S);
-                  if Merged.Has_Min_TTL
-                    and then Integer_64 (Merged.Min_TTL) < TTL_Sec
-                  then
-                     TTL_Sec := Integer_64 (Merged.Min_TTL);
+            --  Cache resolved endpoints under the original requested host.
+            if (not Merged.Has_Min_TTL or else Merged.Min_TTL > 0)
+              and then Is_Valid_Host (Drv.Slots (Slot_Idx).Req.Host)
+            then
+               declare
+                  Host_Str : constant String :=
+                    Unbracket_Host (Drv.Slots (Slot_Idx).Req.Host);
+                  P_Stat   : TTL_Cache.Types.Put_Status;
+               begin
+                  Now_Sec := POSIX.Current_Monotonic_Seconds;
+                  TTL_Cache.Types.Make_Key_From_String
+                    (Host_Str, DNS_Key, Key_OK);
+                  if Key_OK and then TTL_Sec > 0 then
+                     DNS_Cache_Table.Put
+                       (Drv.DNS_Cache, DNS_Key, Addrs,
+                        Now_Sec, TTL_Sec, P_Stat);
+                     pragma Unreferenced (P_Stat);
                   end if;
-                  DNS_Cache_Table.Put
-                    (Drv.DNS_Cache, DNS_Key, Addrs, Now_Sec, TTL_Sec, P_Stat);
-                  pragma Unreferenced (P_Stat);
+               end;
+            end if;
+
+            if Use_H2 then
+               declare
+                  HTTP_Conn   : constant Positive :=
+                    Drv.Slots (Slot_Idx).HTTP_Conn;
+                  Stream_ID   : constant HTTP2.Types.Non_Zero_Stream_ID :=
+                    Drv.Slots (Slot_Idx).Stream_ID;
+                  Request_Tag : constant Request_Tag_Type :=
+                    Drv.Slots (Slot_Idx).Request_Tag;
+                  Head_Only   : constant Boolean :=
+                    Drv.Slots (Slot_Idx).Head_Only;
+                  Req_Copy    : constant Request_Spec :=
+                    Drv.Slots (Slot_Idx).Req;
+                  Body_Len    : constant Outbound_Body_Len_Type :=
+                    Drv.Slots (Slot_Idx).Req_Body_Len;
+                  Body_Idx    : constant Body_Pool_Index :=
+                    Drv.Slots (Slot_Idx).Req_Body_Idx;
+                  CA_Len      : constant CA_Len_Type :=
+                    Drv.Slots (Slot_Idx).CA_Len;
+                  CA_Copy     : constant String :=
+                    Drv.Slots (Slot_Idx).CA_File (1 .. CA_Len);
+                  Timeout_Ms  : constant Positive :=
+                    Drv.Slots (Slot_Idx).Timeout_Ms;
+                  H2_Acc      : Boolean;
+               begin
+                  Drv.Slots (Slot_Idx).Req_Body_Idx := 0;
+                  Close_Slot (Drv, Slot_Idx);
+                  if Body_Len = 0 or else Body_Idx > 0 then
+                     H2_Submit_To_Pool
+                       (Drv          => Drv,
+                        HTTP_Conn    => HTTP_Conn,
+                        Stream_ID    => Stream_ID,
+                        Request_Tag  => Request_Tag,
+                        Head_Only    => Head_Only,
+                        Addrs        => Addrs,
+                        Req          => Req_Copy,
+                        Req_Body     => Empty_Body_Buf,
+                        Req_Body_Len => Body_Len,
+                        Req_Body_Idx => Body_Idx,
+                        Timeout_Ms   => Timeout_Ms,
+                        CA_File      => CA_Copy,
+                        Accepted     => H2_Acc);
+                  else
+                     H2_Acc := False;
+                  end if;
+                  if not H2_Acc then
+                     if Body_Idx > 0 then
+                        Drv.Body_Pool (Body_Idx).In_Use := False;
+                     end if;
+                     Enqueue_Error_Reply_Direct
+                       (Drv, HTTP_Conn, Stream_ID, Request_Tag, Head_Only,
+                        False, Status_Protocol_Error);
+                  end if;
+               end;
+               return;
+            end if;
+
+            Drv.Slots (Slot_Idx).Addrs    := Addrs;
+            Drv.Slots (Slot_Idx).Addr_Idx := 1;
+            Try_Connect_Next_Endpoint (Drv, Slot_Idx, Started);
+            if not Started then
+               Invalidate_DNS (Drv.DNS_Cache, Drv.Slots (Slot_Idx).Req.Host);
+               Complete_Slot_Error
+                 (Drv, Slot_Idx, False, Status_Protocol_Error);
+            end if;
+            return;
+
+         when DNS_Next_NS =>
+            Start_Slot_DNS_Attempt (Drv, Slot_Idx, Started);
+            if Started then
+               return;
+            end if;
+            if Drv.Slots (Slot_Idx).DNS_Job.Cand_Idx <
+                 Drv.Slots (Slot_Idx).DNS_Job.Cands.Count
+            then
+               Drv.Slots (Slot_Idx).DNS_Job.Cand_Idx :=
+                 Drv.Slots (Slot_Idx).DNS_Job.Cand_Idx + 1;
+               Drv.Slots (Slot_Idx).DNS_Job.NS_Idx   := 1;
+               Drv.Slots (Slot_Idx).DNS_Job.Active   := True;
+               Start_Slot_DNS_Attempt (Drv, Slot_Idx, Started);
+               if Started then
+                  return;
                end if;
-            end;
-         end if;
+            end if;
 
-         if Use_H2 then
-            declare
-               HTTP_Conn   : constant Positive := S.HTTP_Conn;
-               Stream_ID   : constant HTTP2.Types.Non_Zero_Stream_ID :=
-                 S.Stream_ID;
-               Request_Tag : constant Request_Tag_Type := S.Request_Tag;
-               Head_Only   : constant Boolean := S.Head_Only;
-               Req_Copy    : constant Request_Spec := S.Req;
-               Body_Len    : constant Natural := S.Req_Body_Len;
-               Body_Idx    : Body_Pool_Index := S.Req_Body_Idx;
-               CA_Len      : constant Natural := S.CA_Len;
-               CA_Copy     : String (1 .. CA_Len);
-               Timeout_Ms  : constant Positive := S.Timeout_Ms;
-               H2_Acc      : Boolean;
-            begin
-               for I in 1 .. CA_Len loop
-                  CA_Copy (I) := S.CA_File (I);
-               end loop;
-               S.Req_Body_Idx := 0;
-               Close_Slot (Drv, S);
-               H2_Submit_To_Pool
-                 (Drv          => Drv,
-                  HTTP_Conn    => HTTP_Conn,
-                  Stream_ID    => Stream_ID,
-                  Request_Tag  => Request_Tag,
-                  Head_Only    => Head_Only,
-                  Addrs        => Addrs,
-                  Req          => Req_Copy,
-                  Req_Body     => Empty_Body_Buf,
-                  Req_Body_Len => Body_Len,
-                  Req_Body_Idx => Body_Idx,
-                  Timeout_Ms   => Timeout_Ms,
-                  CA_File      => CA_Copy,
-                  Accepted     => H2_Acc);
-               if not H2_Acc then
-                  Free_Body_Buf (Drv, Body_Idx);
-                  Enqueue_Error_Reply_Direct
-                    (Drv, HTTP_Conn, Stream_ID, Request_Tag, Head_Only,
-                     False, Status_Protocol_Error);
-               end if;
-            end;
-            return;
-         end if;
+         when DNS_Next_Candidate =>
+            Start_Slot_DNS_Attempt (Drv, Slot_Idx, Started);
+            if Started then
+               return;
+            end if;
 
-         S.Addrs    := Addrs;
-         S.Addr_Idx := 1;
-         Try_Connect_Next_Endpoint (Drv, Slot_Idx, Started);
-         if not Started then
-            Invalidate_DNS (Drv, S.Req.Host);
-            Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
-         end if;
-         return;
-      end if;
+         when DNS_Exhausted =>
+            null;
+      end case;
 
-      --  Zero addresses: check multi-nameserver failover first.
-      if S.DNS_NS_Idx < Drv.DNS_NS_List.Count
-        and then (Is_Failover_Error (S.DNS_Sub (DNS_Resolver.Types.Query_A))
-                  or else Is_Failover_Error
-                            (S.DNS_Sub (DNS_Resolver.Types.Query_AAAA)))
-      then
-         S.DNS_NS_Idx := S.DNS_NS_Idx + 1;
-         Start_Slot_DNS_Attempt (Drv, Slot_Idx, Started);
-         if Started then
-            return;
-         end if;
-      end if;
-
-      --  Next, advance through /etc/resolv.conf search-domain candidates.
-      if S.DNS_Cand_Idx < S.DNS_Cands.Count then
-         S.DNS_Cand_Idx := S.DNS_Cand_Idx + 1;
-         S.DNS_NS_Idx   := 1;
-         Start_Slot_DNS_Attempt (Drv, Slot_Idx, Started);
-         if Started then
-            return;
-         end if;
-      end if;
-
-      declare
-         Was_Timeout : constant Boolean :=
-           (S.DNS_Sub (DNS_Resolver.Types.Query_A).Fail_Reason =
-              DNS_Resolver.Client.Fail_Timeout
-            and then S.DNS_Sub (DNS_Resolver.Types.Query_AAAA).Fail_Reason =
-              DNS_Resolver.Client.Fail_Timeout);
-      begin
-         Release_Slot_DNS (Drv, S);
-         Complete_Slot_Error
-           (Drv, Slot_Idx, Was_Timeout, Status_Protocol_Error);
-      end;
+      Release_Slot_DNS (Drv, Slot_Idx);
+      Complete_Slot_Error
+        (Drv, Slot_Idx, Was_Timeout, Status_Protocol_Error);
    end Evaluate_Slot_DNS;
 
    procedure Step_DNS_UDP
-     (Drv    : Driver_Access;
+     (Drv    : in out Driver_State;
       NS_Idx : HTTP2_Webserver.DNS_Local.Nameserver_Index)
    is
-      Dgram      : DNS_Resolver.Types.Octet_Array
+      Dgram         : DNS_Resolver.Types.Octet_Array
         (1 .. DNS_Resolver.Types.Max_UDP_Message_Size);
-      Got        : Natural;
-      WBlock     : Boolean;
-      IO_OK      : Boolean;
-      Now_Ms     : DNS_Resolver.Types.Timestamp_Ms;
-      Matched    : Boolean;
-      M_Handle   : DNS_Resolver.Client.Slot_Index;
-      Act        : DNS_Resolver.Client.Resolver_Action;
-      TCP_Frame  : DNS_Resolver.Types.Octet_Array
+      Got           : Natural;
+      WBlock        : Boolean;
+      IO_OK         : Boolean;
+      Now_Ms        : DNS_Resolver.Types.Timestamp_Ms;
+      Matched       : Boolean;
+      M_Handle      : DNS_Resolver.Client.Slot_Index;
+      Act           : DNS_Resolver.Client.Resolver_Action;
+      TCP_Frame     : DNS_Resolver.Types.Octet_Array
         (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size);
-      TCP_Len    : Natural;
-      Target_Idx : Natural;
-      Target_QT  : DNS_Resolver.Types.Query_Type :=
+      TCP_Len       : Natural;
+      Target_Idx    : Natural;
+      Target_QT     : DNS_Resolver.Types.Query_Type :=
         DNS_Resolver.Types.Query_A;
+      Found_Sub     : Boolean;
+      Need_Open_TCP : Boolean;
+      Need_Eval     : Boolean;
    begin
-      if Drv = null
-        or else Drv.DNS_UDP_FDs (NS_Idx) = POSIX.Invalid_FD
-      then
+      if Drv.DNS_UDP_FDs (NS_Idx) < 0 then
          return;
       end if;
 
       for Round in 1 .. 32 loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         exit when Drv.DNS_UDP_FDs (NS_Idx) < 0;
          POSIX.Recv_UDP_Non_Blocking
            (Drv.DNS_UDP_FDs (NS_Idx), Dgram, Got, WBlock, IO_OK);
          exit when not IO_OK or else WBlock or else Got = 0;
@@ -894,93 +1048,78 @@ is
 
          if Matched then
             Target_Idx := 0;
-            Outer_Find :
             for I in Drv.Slots'Range loop
+               pragma Loop_Invariant (Target_Idx = 0);
                if Drv.Slots (I).State = Slot_Resolving_DNS then
-                  for QT in DNS_Resolver.Types.Query_Type loop
-                     if Drv.Slots (I).DNS_Sub (QT).State = Sub_In_Flight
-                       and then Drv.Slots (I).DNS_Sub (QT).Handle = M_Handle
-                     then
-                        Target_Idx := I;
-                        Target_QT  := QT;
-                        exit Outer_Find;
-                     end if;
-                  end loop;
+                  DNS_Coordinator.Find_Matching_Sub
+                    (Drv.Slots (I).DNS_Job, M_Handle, Found_Sub, Target_QT);
+                  if Found_Sub then
+                     Target_Idx := I;
+                     exit;
+                  end if;
                end if;
-            end loop Outer_Find;
+            end loop;
 
             if Target_Idx = 0 then
                DNS_Resolver.Client.Release_Slot (Drv.DNS_State, M_Handle);
             else
-               declare
-                  Sub : DNS_Sub_Query renames
-                    Drv.Slots (Target_Idx).DNS_Sub (Target_QT);
-               begin
-                  case Act is
-                     when DNS_Resolver.Client.Action_Query_Complete =>
-                        DNS_Resolver.Client.Get_Result
-                          (Drv.DNS_State, M_Handle, Sub.Resp);
-                        DNS_Resolver.Client.Release_Slot
-                          (Drv.DNS_State, M_Handle);
-                        Sub.State := Sub_Done;
-                        Evaluate_Slot_DNS (Drv, Target_Idx);
-                     when DNS_Resolver.Client.Action_Start_TCP =>
-                        Begin_Slot_DNS_TCP
-                          (Drv, Target_Idx, Target_QT, TCP_Frame, TCP_Len);
-                     when DNS_Resolver.Client.Action_Query_Failed =>
-                        DNS_Resolver.Client.Get_Failure
-                          (Drv.DNS_State, M_Handle,
-                           Sub.Fail_Reason, Sub.Fail_RCode);
-                        DNS_Resolver.Client.Release_Slot
-                          (Drv.DNS_State, M_Handle);
-                        Sub.State := Sub_Failed;
-                        Evaluate_Slot_DNS (Drv, Target_Idx);
-                     when others =>
-                        null;
-                  end case;
-               end;
+               DNS_Coordinator.On_Sub_UDP_Action
+                 (Resolver      => Drv.DNS_State,
+                  Job           => Drv.Slots (Target_Idx).DNS_Job,
+                  QT            => Target_QT,
+                  Act           => Act,
+                  TCP_Frame     => TCP_Frame,
+                  TCP_Len       => TCP_Len,
+                  Need_Open_TCP => Need_Open_TCP,
+                  Need_Eval     => Need_Eval);
+               if Need_Open_TCP then
+                  Begin_Slot_DNS_TCP (Drv, Target_Idx, Target_QT);
+               elsif Need_Eval then
+                  Evaluate_Slot_DNS (Drv, Target_Idx);
+               end if;
             end if;
          end if;
       end loop;
    end Step_DNS_UDP;
 
-   procedure Step_DNS_TCP
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      QT       : DNS_Resolver.Types.Query_Type;
-      Rev      : Interfaces.C.short)
-   is
-      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      Sub      : DNS_Sub_Query renames S.DNS_Sub (QT);
-      Conn_OK  : Boolean;
-      Sent     : Natural;
-      Got      : Natural;
-      EOF_F    : Boolean;
-      WBlock   : Boolean;
-      IO_OK    : Boolean;
-      Rx_Buf   : DNS_Resolver.Types.Octet_Array
-        (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size);
-      Consumed : Natural;
-      Act      : DNS_Resolver.Client.Resolver_Action;
+   procedure Step_Slot_DNS_TCP_IO
+     (S         : in out Outbound_Slot;
+      Resolver  : in out DNS_Resolver.Client.Resolver_State;
+      QT        : DNS_Resolver.Types.Query_Type;
+      Rev       : Interfaces.C.short;
+      Need_Fail : out Boolean;
+      Need_Eval : out Boolean)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => Outbound_Slot_Valid (S)
+                    and then DNS_Resolver.Client.Slots_Well_Formed (Resolver),
+          Post   => Outbound_Slot_Valid (S)
+                    and then DNS_Resolver.Client.Slots_Well_Formed (Resolver);
 
-      procedure Fail_Sub_TCP;
-      procedure Fail_Sub_TCP is
-      begin
-         DNS_Resolver.Client.On_TCP_Error (Drv.DNS_State, Sub.Handle);
-         DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Sub.Handle);
-         POSIX.Close_FD (Sub.TCP_FD);
-         Sub.State          := Sub_Failed;
-         Sub.TCP_Connecting := False;
-         Sub.TCP_Len        := 0;
-         Sub.TCP_Sent       := 0;
-         Sub.Fail_Reason    := DNS_Resolver.Client.Fail_TCP_Error;
-         Sub.Fail_RCode     := 0;
-         Evaluate_Slot_DNS (Drv, Slot_Idx);
-      end Fail_Sub_TCP;
+   procedure Step_Slot_DNS_TCP_IO
+     (S         : in out Outbound_Slot;
+      Resolver  : in out DNS_Resolver.Client.Resolver_State;
+      QT        : DNS_Resolver.Types.Query_Type;
+      Rev       : Interfaces.C.short;
+      Need_Fail : out Boolean;
+      Need_Eval : out Boolean)
+   is
+      use type DNS_Coordinator.DNS_Sub_State;
+      Conn_OK        : Boolean;
+      Sent           : Natural;
+      Got            : Natural;
+      EOF_F          : Boolean;
+      WBlock         : Boolean;
+      IO_OK          : Boolean;
+      Rx_Buf         : DNS_Resolver.Types.Octet_Array
+        (1 .. DNS_Resolver.Types.Max_TCP_Frame_Size);
+      Need_Close_TCP : Boolean;
    begin
+      Need_Fail := False;
+      Need_Eval := False;
+
       if S.State /= Slot_Resolving_DNS
-        or else Sub.State /= Sub_In_Flight
-        or else Sub.TCP_FD = POSIX.Invalid_FD
+        or else S.DNS_Job.Subs (QT).State /= DNS_Coordinator.Sub_In_Flight
+        or else S.DNS_TCP_FDs (QT) < 0
       then
          return;
       end if;
@@ -988,92 +1127,96 @@ is
       if POSIX.Event_Set (Rev, POSIX.POLLNVAL)
         or else POSIX.Event_Set (Rev, POSIX.POLLERR)
       then
-         Fail_Sub_TCP;
+         Need_Fail := True;
          return;
       end if;
 
-      if Sub.TCP_Connecting then
-         POSIX.Check_Connect_Complete (Sub.TCP_FD, Conn_OK);
+      if S.DNS_Job.Subs (QT).TCP_Connecting then
+         POSIX.Check_Connect_Complete (S.DNS_TCP_FDs (QT), Conn_OK);
          if not Conn_OK then
-            Fail_Sub_TCP;
+            Need_Fail := True;
             return;
          end if;
-         Sub.TCP_Connecting := False;
+         S.DNS_Job.Subs (QT).TCP_Connecting := False;
       end if;
 
-      if Sub.TCP_Sent < Sub.TCP_Len then
+      if S.DNS_Job.Subs (QT).TCP_Len <= S.DNS_Job.Subs (QT).TCP_Buf'Length
+        and then S.DNS_Job.Subs (QT).TCP_Sent < S.DNS_Job.Subs (QT).TCP_Len
+      then
          POSIX.Write_DNS_Non_Blocking
-           (Sub.TCP_FD,
-            Sub.TCP_Buf (Sub.TCP_Sent + 1 .. Sub.TCP_Len),
-            Sub.TCP_Len - Sub.TCP_Sent,
+           (S.DNS_TCP_FDs (QT),
+            S.DNS_Job.Subs (QT).TCP_Buf
+              (S.DNS_Job.Subs (QT).TCP_Sent + 1 ..
+                 S.DNS_Job.Subs (QT).TCP_Len),
+            S.DNS_Job.Subs (QT).TCP_Len - S.DNS_Job.Subs (QT).TCP_Sent,
             Sent, WBlock, IO_OK);
          if not IO_OK then
-            Fail_Sub_TCP;
+            Need_Fail := True;
             return;
          end if;
-         Sub.TCP_Sent := Sub.TCP_Sent + Sent;
-         if Sub.TCP_Sent < Sub.TCP_Len then
+         if not WBlock and then Sent > 0 then
+            S.DNS_Job.Subs (QT).TCP_Sent :=
+              S.DNS_Job.Subs (QT).TCP_Sent + Sent;
+         end if;
+         if S.DNS_Job.Subs (QT).TCP_Sent < S.DNS_Job.Subs (QT).TCP_Len then
             return;
          end if;
       end if;
 
-      if POSIX.Event_Set (Rev, POSIX.POLLIN)
-        or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
+      if (POSIX.Event_Set (Rev, POSIX.POLLIN)
+          or else POSIX.Event_Set (Rev, POSIX.POLLHUP))
+        and then S.DNS_TCP_FDs (QT) >= 0
       then
          POSIX.Read_DNS_Non_Blocking
-           (Sub.TCP_FD, Rx_Buf, Got, EOF_F, WBlock, IO_OK);
+           (S.DNS_TCP_FDs (QT), Rx_Buf, Got, EOF_F, WBlock, IO_OK);
          if not IO_OK or else (EOF_F and then Got = 0) then
-            Fail_Sub_TCP;
+            Need_Fail := True;
             return;
          end if;
 
-         if Got > 0 then
-            DNS_Resolver.Client.On_TCP_Data
-              (Drv.DNS_State, Sub.Handle, Rx_Buf (1 .. Got), Consumed, Act);
-            pragma Unreferenced (Consumed);
-            case Act is
-               when DNS_Resolver.Client.Action_Query_Complete =>
-                  DNS_Resolver.Client.Get_Result
-                    (Drv.DNS_State, Sub.Handle, Sub.Resp);
-                  DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Sub.Handle);
-                  POSIX.Close_FD (Sub.TCP_FD);
-                  Sub.State := Sub_Done;
-                  Evaluate_Slot_DNS (Drv, Slot_Idx);
-               when DNS_Resolver.Client.Action_Query_Failed =>
-                  DNS_Resolver.Client.Get_Failure
-                    (Drv.DNS_State, Sub.Handle,
-                     Sub.Fail_Reason, Sub.Fail_RCode);
-                  DNS_Resolver.Client.Release_Slot (Drv.DNS_State, Sub.Handle);
-                  POSIX.Close_FD (Sub.TCP_FD);
-                  Sub.State := Sub_Failed;
-                  Evaluate_Slot_DNS (Drv, Slot_Idx);
-               when others =>
-                  null;
-            end case;
+         if not WBlock and then Got > 0 then
+            DNS_Coordinator.On_Sub_TCP_Data
+              (Resolver       => Resolver,
+               Job            => S.DNS_Job,
+               QT             => QT,
+               Input          => Rx_Buf (1 .. Got),
+               Need_Close_TCP => Need_Close_TCP,
+               Need_Eval      => Need_Eval);
+            if Need_Close_TCP then
+               POSIX.Close_FD (S.DNS_TCP_FDs (QT));
+            end if;
          end if;
+      end if;
+   end Step_Slot_DNS_TCP_IO;
+
+   procedure Step_DNS_TCP
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      QT       : DNS_Resolver.Types.Query_Type;
+      Rev      : Interfaces.C.short)
+   is
+      Need_Fail : Boolean;
+      Need_Eval : Boolean;
+   begin
+      Step_Slot_DNS_TCP_IO
+        (S         => Drv.Slots (Slot_Idx),
+         Resolver  => Drv.DNS_State,
+         QT        => QT,
+         Rev       => Rev,
+         Need_Fail => Need_Fail,
+         Need_Eval => Need_Eval);
+      if Need_Fail then
+         POSIX.Close_FD (Drv.Slots (Slot_Idx).DNS_TCP_FDs (QT));
+         DNS_Coordinator.On_Sub_TCP_Error
+           (Drv.DNS_State, Drv.Slots (Slot_Idx).DNS_Job, QT);
+         Evaluate_Slot_DNS (Drv, Slot_Idx);
+      elsif Need_Eval then
+         Evaluate_Slot_DNS (Drv, Slot_Idx);
       end if;
    end Step_DNS_TCP;
 
-   procedure Copy_Field_List_Compact
-     (Src : HTTP2.HPACK.Field_List;
-      Dst : out HTTP2.HPACK.Field_List);
-   procedure Copy_Field_List_Compact
-     (Src : HTTP2.HPACK.Field_List;
-      Dst : out HTTP2.HPACK.Field_List)
-   is
-   begin
-      Dst.Count     := Src.Count;
-      Dst.Arena_Len := Src.Arena_Len;
-      for I in 1 .. Src.Count loop
-         Dst.Spans (I) := Src.Spans (I);
-      end loop;
-      for I in 1 .. Src.Arena_Len loop
-         Dst.Arena (I) := Src.Arena (I);
-      end loop;
-   end Copy_Field_List_Compact;
-
    procedure Enqueue_Error_Reply_Direct
-     (Drv         : Driver_Access;
+     (Drv         : in out Driver_State;
       HTTP_Conn   : Positive;
       Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
       Request_Tag : Request_Tag_Type;
@@ -1081,332 +1224,309 @@ is
       Timed_Out   : Boolean;
       Err         : Client_Status)
    is
-      Tail : Positive;
    begin
-      if Drv.Reply_Count >= Max_Reply_Cap then
-         return;
-      end if;
-      Tail := ((Drv.Reply_Head - 1 + Drv.Reply_Count) mod Max_Reply_Cap) + 1;
-      declare
-         R : Completed_HTTP_Reply_Meta renames Drv.Replies (Tail).Meta;
-      begin
-         Drv.Replies (Tail).Resp_Body_Idx  := 0;
-         R.HTTP_Conn                       := HTTP_Conn;
-         R.Stream_ID                       := Stream_ID;
-         R.Request_Tag                     := Request_Tag;
-         R.Head_Only                       := Head_Only;
-         R.Outcome.Succeeded               := False;
-         R.Outcome.Timed_Out               := Timed_Out;
-         R.Outcome.Client_Err              := Err;
-         R.Outcome.Resp_Head.Status_Code   := 200;
-         R.Outcome.Resp_Head.Headers.Count := 0;
-         R.Outcome.Resp_Head.Headers.Arena_Len := 0;
-         R.Outcome.Resp_Head.Has_Content_Length := False;
-         R.Outcome.Resp_Head.Content_Length     := 0;
-         R.Outcome.Resp_Head.Is_Chunked         := False;
-         R.Outcome.Resp_Head.Connection_Close   := False;
-         R.Resp_Body_Len                   := 0;
-      end;
-      Drv.Reply_Count := Drv.Reply_Count + 1;
+      H2_Pool_Machine.Enqueue_Error_Reply
+        (Drv.Reply_Q, HTTP_Conn, Stream_ID, Request_Tag,
+         Head_Only, Timed_Out, Err);
    end Enqueue_Error_Reply_Direct;
 
-   procedure Enqueue_Success_Reply_Direct
-     (Drv           : Driver_Access;
-      HTTP_Conn     : Positive;
-      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID;
-      Request_Tag   : Request_Tag_Type;
-      Head_Only     : Boolean;
-      Resp_Head     : Response_Head;
-      Resp_Body_Idx : in out Body_Pool_Index;
-      Body_Len      : Natural);
-
-   procedure Enqueue_Success_Reply_Direct
-     (Drv           : Driver_Access;
-      HTTP_Conn     : Positive;
-      Stream_ID     : HTTP2.Types.Non_Zero_Stream_ID;
-      Request_Tag   : Request_Tag_Type;
-      Head_Only     : Boolean;
-      Resp_Head     : Response_Head;
-      Resp_Body_Idx : in out Body_Pool_Index;
-      Body_Len      : Natural)
-   is
-      Tail : Positive;
-   begin
-      if Drv.Reply_Count >= Max_Reply_Cap then
-         Free_Body_Buf (Drv, Resp_Body_Idx);
-         return;
-      end if;
-      Tail := ((Drv.Reply_Head - 1 + Drv.Reply_Count) mod Max_Reply_Cap) + 1;
-      declare
-         R : Completed_HTTP_Reply_Meta renames Drv.Replies (Tail).Meta;
-      begin
-         R.HTTP_Conn                            := HTTP_Conn;
-         R.Stream_ID                            := Stream_ID;
-         R.Request_Tag                          := Request_Tag;
-         R.Head_Only                            := Head_Only;
-         R.Outcome.Succeeded                    := True;
-         R.Outcome.Timed_Out                    := False;
-         R.Outcome.Client_Err                   := Status_OK;
-         R.Outcome.Resp_Head.Status_Code        := Resp_Head.Status_Code;
-         Copy_Field_List_Compact
-           (Resp_Head.Headers, R.Outcome.Resp_Head.Headers);
-         R.Outcome.Resp_Head.Has_Content_Length :=
-           Resp_Head.Has_Content_Length;
-         R.Outcome.Resp_Head.Content_Length     := Resp_Head.Content_Length;
-         R.Outcome.Resp_Head.Is_Chunked         := Resp_Head.Is_Chunked;
-         R.Outcome.Resp_Head.Connection_Close   := Resp_Head.Connection_Close;
-         R.Resp_Body_Len                        := Body_Len;
-         if Body_Len > 0 and then Resp_Body_Idx > 0 then
-            Drv.Replies (Tail).Resp_Body_Idx := Resp_Body_Idx;
-            Resp_Body_Idx                    := 0;
-         else
-            Drv.Replies (Tail).Resp_Body_Idx := 0;
-            Free_Body_Buf (Drv, Resp_Body_Idx);
-         end if;
-      end;
-      Drv.Reply_Count := Drv.Reply_Count + 1;
-   end Enqueue_Success_Reply_Direct;
-
    procedure Complete_Slot_Error
-     (Drv       : Driver_Access;
-      Slot_Idx  : Positive;
+     (Drv       : in out Driver_State;
+      Slot_Idx  : Slot_Index;
       Timed_Out : Boolean;
       Err       : Client_Status)
    is
-      S           : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      H_Conn      : constant Positive := S.HTTP_Conn;
-      SID         : constant HTTP2.Types.Non_Zero_Stream_ID := S.Stream_ID;
-      R_Tag       : constant Request_Tag_Type := S.Request_Tag;
-      H_Only      : constant Boolean := S.Head_Only;
+      H_Conn : constant Positive := Drv.Slots (Slot_Idx).HTTP_Conn;
+      SID    : constant HTTP2.Types.Non_Zero_Stream_ID :=
+        Drv.Slots (Slot_Idx).Stream_ID;
+      R_Tag  : constant Request_Tag_Type := Drv.Slots (Slot_Idx).Request_Tag;
+      H_Only : constant Boolean := Drv.Slots (Slot_Idx).Head_Only;
    begin
-      Close_Slot (Drv, S);
+      Close_Slot (Drv, Slot_Idx);
       Enqueue_Error_Reply_Direct
         (Drv, H_Conn, SID, R_Tag, H_Only, Timed_Out, Err);
    end Complete_Slot_Error;
 
    procedure Complete_Slot_Success
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
    is
-      S         : Outbound_Slot renames Drv.Slots (Slot_Idx);
       Resp_Head : constant Response_Head :=
-        HTTP_Client.Session.Get_Response_Head (S.Exch);
+        HTTP_Client.Session.Get_Response_Head (Drv.Slots (Slot_Idx).Exch);
    begin
-      Enqueue_Success_Reply_Direct
-        (Drv, S.HTTP_Conn, S.Stream_ID, S.Request_Tag, S.Head_Only,
-         Resp_Head, S.Resp_Body_Idx, S.Resp_Body_Len);
-      if S.Actual_Proto = Proto_HTTP_1_1
+      H2_Pool_Machine.Enqueue_Success_Reply
+        (Drv.Reply_Q, Drv.Body_Pool,
+         Drv.Slots (Slot_Idx).HTTP_Conn,
+         Drv.Slots (Slot_Idx).Stream_ID,
+         Drv.Slots (Slot_Idx).Request_Tag,
+         Drv.Slots (Slot_Idx).Head_Only,
+         Resp_Head,
+         Drv.Slots (Slot_Idx).Resp_Body_Idx,
+         Drv.Slots (Slot_Idx).Resp_Body_Len);
+      if Drv.Slots (Slot_Idx).Actual_Proto = Proto_HTTP_1_1
         and then not Resp_Head.Connection_Close
-        and then S.FD /= POSIX.Invalid_FD
+        and then Drv.Slots (Slot_Idx).FD >= 0
+        and then (not Drv.Slots (Slot_Idx).Use_TLS
+                  or else TLS_Client.Session.State
+                            (Drv.Slots (Slot_Idx).TLS_Sess) =
+                              TLS_Client.Types.State_Established)
       then
          Park_Idle_Conn
-           (Drv, S.FD, S.Use_TLS, S.TLS_Sess,
-            S.Req.Host, S.Req.Port, S.CA_File, S.CA_Len);
+           (Drv.Idle_Pool,
+            Drv.Slots (Slot_Idx).FD,
+            Drv.Slots (Slot_Idx).Use_TLS,
+            Drv.Slots (Slot_Idx).TLS_Sess,
+            Drv.Slots (Slot_Idx).Req.Host,
+            Drv.Slots (Slot_Idx).Req.Port,
+            Drv.Slots (Slot_Idx).CA_File,
+            Drv.Slots (Slot_Idx).CA_Len);
       end if;
-      Close_Slot (Drv, S);
+      Close_Slot (Drv, Slot_Idx);
    end Complete_Slot_Success;
 
    procedure Begin_Protocol_Exchange
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
       Proto    : Protocol_Version)
    is
-      S      : Outbound_Slot renames Drv.Slots (Slot_Idx);
       St     : Client_Status;
       Failed : Boolean;
+      Out_L  : Natural;
    begin
-      S.Actual_Proto := Proto;
-      HTTP_Client.Session.Initialize (S.Exch, Proto, St);
+      Drv.Slots (Slot_Idx).Actual_Proto := Proto;
+      HTTP_Client.Session.Initialize (Drv.Slots (Slot_Idx).Exch, Proto, St);
       if St /= Status_OK then
          Complete_Slot_Error (Drv, Slot_Idx, False, St);
          return;
       end if;
 
-      if S.Req_Body_Len > 0 and then S.Req_Body_Idx > 0 then
+      if Drv.Slots (Slot_Idx).Req_Body_Len > 0
+        and then Drv.Slots (Slot_Idx).Req_Body_Idx > 0
+      then
          HTTP_Client.Session.Begin_Request
-           (Exch     => S.Exch,
-            Req      => S.Req,
-            Req_Body => Drv.Body_Pool (S.Req_Body_Idx).Data
-                          (1 .. S.Req_Body_Len),
-            Out_Buf  => S.Tx_Buf,
-            Out_Len  => S.Tx_Len,
+           (Exch     => Drv.Slots (Slot_Idx).Exch,
+            Req      => Drv.Slots (Slot_Idx).Req,
+            Req_Body => Drv.Body_Pool (Drv.Slots (Slot_Idx).Req_Body_Idx).Data
+                          (1 .. Drv.Slots (Slot_Idx).Req_Body_Len),
+            Out_Buf  => Drv.Slots (Slot_Idx).Tx_Buf,
+            Out_Len  => Out_L,
+            Status   => St);
+      elsif Drv.Slots (Slot_Idx).Req_Body_Len = 0 then
+         HTTP_Client.Session.Begin_Request
+           (Exch     => Drv.Slots (Slot_Idx).Exch,
+            Req      => Drv.Slots (Slot_Idx).Req,
+            Req_Body => Empty_Body_Buf (1 .. 0),
+            Out_Buf  => Drv.Slots (Slot_Idx).Tx_Buf,
+            Out_Len  => Out_L,
             Status   => St);
       else
-         HTTP_Client.Session.Begin_Request
-           (Exch     => S.Exch,
-            Req      => S.Req,
-            Req_Body => Empty_Body_Buf (1 .. 0),
-            Out_Buf  => S.Tx_Buf,
-            Out_Len  => S.Tx_Len,
-            Status   => St);
+         St    := Status_Invalid_Request;
+         Out_L := 0;
       end if;
-      if St /= Status_OK then
+      if St /= Status_OK or else Out_L > Tx_Len_Type'Last then
          Complete_Slot_Error (Drv, Slot_Idx, False, St);
          return;
       end if;
 
-      S.Tx_Sent       := 0;
-      S.Resp_Body_Len := 0;
-      S.State         := Slot_Exchanging;
+      Drv.Slots (Slot_Idx).Tx_Len        := Out_L;
+      Drv.Slots (Slot_Idx).Tx_Sent       := 0;
+      Drv.Slots (Slot_Idx).Resp_Body_Len := 0;
+      Drv.Slots (Slot_Idx).State         := Slot_Exchanging;
       Try_Flush_Tx (Drv, Slot_Idx, Failed);
       pragma Unreferenced (Failed);
    end Begin_Protocol_Exchange;
 
    procedure Drive_TLS_Handshake
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
    is
-      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
       TLS_Stat : TLS_Client.Types.Status_Code;
       Neg_ALPN : TLS_Client.Types.Negotiated_ALPN;
       Proto    : Protocol_Version;
    begin
-      TLS_Client.Session.Handshake (S.TLS_Sess, TLS_Stat);
-      if TLS_Stat = TLS_Client.Types.Status_OK then
-         S.TLS_Want_Read  := False;
-         S.TLS_Want_Write := False;
-         TLS_Client.Session.Get_Negotiated_ALPN
-           (S.TLS_Sess, Neg_ALPN, TLS_Stat);
-         if TLS_Stat = TLS_Client.Types.Status_OK
-           and then Neg_ALPN = TLS_Client.Types.Negotiated_H2
-         then
-            Proto := Proto_HTTP_2;
-         elsif S.Proto_Pref = Force_HTTP_2 then
-            Proto := Proto_HTTP_2;
-         else
-            Proto := Proto_HTTP_1_1;
-         end if;
-         Begin_Protocol_Exchange (Drv, Slot_Idx, Proto);
-      elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-         S.TLS_Want_Read  := True;
-         S.TLS_Want_Write := False;
-      elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-         S.TLS_Want_Read  := False;
-         S.TLS_Want_Write := True;
-      else
-         Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
-      end if;
+      TLS_Client.Session.Handshake (Drv.Slots (Slot_Idx).TLS_Sess, TLS_Stat);
+      case Classify_TLS_Status (TLS_Stat) is
+         when TLS_Done =>
+            Drv.Slots (Slot_Idx).TLS_Want_Read  := False;
+            Drv.Slots (Slot_Idx).TLS_Want_Write := False;
+            TLS_Client.Session.Get_Negotiated_ALPN
+              (Drv.Slots (Slot_Idx).TLS_Sess, Neg_ALPN, TLS_Stat);
+            if TLS_Stat = TLS_Client.Types.Status_OK
+              and then Neg_ALPN = TLS_Client.Types.Negotiated_H2
+            then
+               Proto := Proto_HTTP_2;
+            elsif Drv.Slots (Slot_Idx).Proto_Pref = Force_HTTP_2 then
+               Proto := Proto_HTTP_2;
+            else
+               Proto := Proto_HTTP_1_1;
+            end if;
+            Begin_Protocol_Exchange (Drv, Slot_Idx, Proto);
+         when TLS_Want_Read =>
+            Drv.Slots (Slot_Idx).TLS_Want_Read  := True;
+            Drv.Slots (Slot_Idx).TLS_Want_Write := False;
+         when TLS_Want_Write =>
+            Drv.Slots (Slot_Idx).TLS_Want_Read  := False;
+            Drv.Slots (Slot_Idx).TLS_Want_Write := True;
+         when TLS_Failed =>
+            Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+      end case;
    end Drive_TLS_Handshake;
 
    procedure Start_Connected_Slot
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive)
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
    is
-      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
       TLS_Stat : TLS_Client.Types.Status_Code;
    begin
-      if S.Use_TLS then
+      if Drv.Slots (Slot_Idx).Use_TLS then
+         if not Is_Valid_Host (Drv.Slots (Slot_Idx).Req.Host) then
+            Complete_Slot_Error
+              (Drv, Slot_Idx, False, Status_Invalid_Request);
+            return;
+         end if;
          declare
-            Host_Str : constant String := Unbracket_Host (S.Req.Host);
+            Host_Str : constant String :=
+              Unbracket_Host (Drv.Slots (Slot_Idx).Req.Host);
+            CA_Str   : constant String :=
+              Drv.Slots (Slot_Idx).CA_File (1 .. Drv.Slots (Slot_Idx).CA_Len);
          begin
-            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str) then
+            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str)
+              or else not TLS_Client.Types.Is_Valid_CA_Path (CA_Str)
+            then
                Complete_Slot_Error
                  (Drv, Slot_Idx, False, Status_Invalid_Request);
                return;
             end if;
             TLS_Client.Session.Open
-              (S           => S.TLS_Sess,
-               FD          => TLS_Client.Types.Valid_Socket_FD (S.FD),
+              (S           => Drv.Slots (Slot_Idx).TLS_Sess,
+               FD          => TLS_Client.Types.Valid_Socket_FD
+                                (Drv.Slots (Slot_Idx).FD),
                Server_Name => Host_Str,
-               CA_File     => S.CA_File (1 .. S.CA_Len),
+               CA_File     => CA_Str,
                Status      => TLS_Stat,
-               ALPN        => To_ALPN (S.Proto_Pref));
+               ALPN        => To_ALPN (Drv.Slots (Slot_Idx).Proto_Pref));
             if TLS_Stat /= TLS_Client.Types.Status_OK then
                Complete_Slot_Error
                  (Drv, Slot_Idx, False, Status_Protocol_Error);
                return;
             end if;
-            S.State := Slot_TLS_Handshaking;
+            Drv.Slots (Slot_Idx).State := Slot_TLS_Handshaking;
             Drive_TLS_Handshake (Drv, Slot_Idx);
          end;
       else
          Begin_Protocol_Exchange
            (Drv, Slot_Idx,
-            (if S.Proto_Pref = Force_HTTP_2 then Proto_HTTP_2
+            (if Drv.Slots (Slot_Idx).Proto_Pref = Force_HTTP_2
+             then Proto_HTTP_2
              else Proto_HTTP_1_1));
       end if;
    end Start_Connected_Slot;
 
    procedure Try_Connect_Next_Endpoint
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
       Started  : out Boolean)
    is
-      S       : Outbound_Slot renames Drv.Slots (Slot_Idx);
       FD      : POSIX.FD_Type;
       In_Prog : Boolean;
       Conn_OK : Boolean;
    begin
       Started := False;
-      while S.Addr_Idx <= S.Addrs.Count loop
+      while Drv.Slots (Slot_Idx).Addr_Idx <= Drv.Slots (Slot_Idx).Addrs.Count
+      loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         pragma Loop_Invariant
+           (TLS_Client.Session.State (Drv.Slots (Slot_Idx).TLS_Sess) =
+              TLS_Client.Types.State_Closed);
          POSIX.Connect_Endpoint_Non_Blocking
-           (S.Addrs.Items (S.Addr_Idx), S.Req.Port, FD, In_Prog, Conn_OK);
+           (Drv.Slots (Slot_Idx).Addrs.Items (Drv.Slots (Slot_Idx).Addr_Idx),
+            Drv.Slots (Slot_Idx).Req.Port, FD, In_Prog, Conn_OK);
          if Conn_OK then
-            S.FD := FD;
+            Drv.Slots (Slot_Idx).FD := FD;
             if In_Prog then
-               S.State := Slot_Connecting;
+               Drv.Slots (Slot_Idx).State := Slot_Connecting;
             else
                Start_Connected_Slot (Drv, Slot_Idx);
             end if;
             Started := True;
             return;
          end if;
-         S.Addr_Idx := S.Addr_Idx + 1;
+         Drv.Slots (Slot_Idx).Addr_Idx := Drv.Slots (Slot_Idx).Addr_Idx + 1;
       end loop;
    end Try_Connect_Next_Endpoint;
 
    procedure Retry_Stale_Idle_Slot
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Retried  : out Boolean);
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Retried  : out Boolean)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid_Except_Slot (Drv, Slot_Idx),
+          Post   => State_Valid_Except_Slot (Drv, Slot_Idx)
+                    and then (if Retried then State_Valid (Drv));
 
    procedure Retry_Stale_Idle_Slot
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
       Retried  : out Boolean)
    is
-      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
       Close_St : TLS_Client.Types.Status_Code;
    begin
       Retried := False;
-      if not S.Reused_Idle_Conn or else S.Resp_Body_Len > 0 then
+      if not Drv.Slots (Slot_Idx).Reused_Idle_Conn
+        or else Drv.Slots (Slot_Idx).Resp_Body_Len > 0
+      then
          return;
       end if;
-      if S.Use_TLS
-        and then TLS_Client.Session.State (S.TLS_Sess) /=
+      if TLS_Client.Session.State (Drv.Slots (Slot_Idx).TLS_Sess) /=
           TLS_Client.Types.State_Closed
       then
-         TLS_Client.Session.Close (S.TLS_Sess, Close_St);
+         TLS_Client.Session.Close (Drv.Slots (Slot_Idx).TLS_Sess, Close_St);
          pragma Unreferenced (Close_St);
       end if;
-      TLS_Client.Session.Init_Session (S.TLS_Sess);
-      POSIX.Close_FD (S.FD);
-      S.Reused_Idle_Conn := False;
-      S.Tx_Len           := 0;
-      S.Tx_Sent          := 0;
+      POSIX.Close_FD (Drv.Slots (Slot_Idx).FD);
+      Drv.Slots (Slot_Idx).State            := Slot_Connecting;
+      Drv.Slots (Slot_Idx).Reused_Idle_Conn := False;
+      Drv.Slots (Slot_Idx).Tx_Len           := 0;
+      Drv.Slots (Slot_Idx).Tx_Sent          := 0;
       Try_Connect_Next_Endpoint (Drv, Slot_Idx, Retried);
       if not Retried then
-         Invalidate_DNS (Drv, S.Req.Host);
+         Invalidate_DNS (Drv.DNS_Cache, Drv.Slots (Slot_Idx).Req.Host);
       end if;
    end Retry_Stale_Idle_Slot;
 
-   procedure Try_Flush_Tx
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive;
-      Failed   : out Boolean)
+   type Flush_Step_Result is
+     (Flush_Continue, Flush_Done, Flush_Retry_Or_Fail, Flush_Hard_Fail);
+
+   procedure Flush_Slot_Tx_Loop
+     (S      : in out Outbound_Slot;
+      Result : out Flush_Step_Result)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => Outbound_Slot_Valid (S)
+                    and then S.State = Slot_Exchanging,
+          Post   => S.Tx_Sent <= S.Tx_Len
+                    and then TLS_Client.Session.Valid_Session (S.TLS_Sess)
+                    and then HTTP_Client.Session.Exchange_Valid (S.Exch)
+                    and then (if Result in Flush_Continue | Flush_Done then
+                                Outbound_Slot_Valid (S));
+
+   procedure Flush_Slot_Tx_Loop
+     (S      : in out Outbound_Slot;
+      Result : out Flush_Step_Result)
    is
-      S         : Outbound_Slot renames Drv.Slots (Slot_Idx);
       TLS_Tx    : TLS_Client.Types.Octet_Array
-        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size) := [others => 0];
       TLS_Stat  : TLS_Client.Types.Status_Code;
       Sent      : Natural;
       WBlock    : Boolean;
       IO_OK     : Boolean;
       Rem_Bytes : Natural;
-      Retried   : Boolean;
    begin
-      Failed := False;
       while S.Tx_Sent < S.Tx_Len loop
+         pragma Loop_Invariant (Outbound_Slot_Valid (S));
+         pragma Loop_Invariant (S.State = Slot_Exchanging);
          Rem_Bytes := S.Tx_Len - S.Tx_Sent;
          if S.Use_TLS then
             for I in 1 .. Rem_Bytes loop
@@ -1414,42 +1534,38 @@ is
             end loop;
             TLS_Client.Session.Write
               (S.TLS_Sess, TLS_Tx (1 .. Rem_Bytes), Sent, TLS_Stat);
-            if TLS_Stat = TLS_Client.Types.Status_OK then
-               S.Tx_Sent        := S.Tx_Sent + Sent;
-               S.TLS_Want_Read  := False;
-               S.TLS_Want_Write := False;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-               S.TLS_Want_Read  := True;
-               S.TLS_Want_Write := False;
-               return;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-               S.TLS_Want_Read  := False;
-               S.TLS_Want_Write := True;
-               return;
-            else
-               Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
-               if Retried then
+            case Classify_TLS_Status (TLS_Stat) is
+               when TLS_Done =>
+                  S.Tx_Sent        := S.Tx_Sent + Sent;
+                  S.TLS_Want_Read  := False;
+                  S.TLS_Want_Write := False;
+               when TLS_Want_Read =>
+                  S.TLS_Want_Read  := True;
+                  S.TLS_Want_Write := False;
+                  Result           := Flush_Done;
                   return;
-               end if;
-               Failed := True;
-               Complete_Slot_Error
-                 (Drv, Slot_Idx, False, Status_Protocol_Error);
+               when TLS_Want_Write =>
+                  S.TLS_Want_Read  := False;
+                  S.TLS_Want_Write := True;
+                  Result           := Flush_Done;
+                  return;
+               when TLS_Failed =>
+                  Result := Flush_Retry_Or_Fail;
+                  return;
+            end case;
+         else
+            if S.FD < 0 then
+               Result := Flush_Hard_Fail;
                return;
             end if;
-         else
             POSIX.Write_Non_Blocking
               (S.FD, S.Tx_Buf (S.Tx_Sent + 1 .. S.Tx_Len),
                Rem_Bytes, Sent, WBlock, IO_OK);
             if not IO_OK then
-               Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
-               if Retried then
-                  return;
-               end if;
-               Failed := True;
-               Complete_Slot_Error
-                 (Drv, Slot_Idx, False, Status_Protocol_Error);
+               Result := Flush_Retry_Or_Fail;
                return;
             elsif WBlock or else Sent = 0 then
+               Result := Flush_Done;
                return;
             else
                S.Tx_Sent := S.Tx_Sent + Sent;
@@ -1459,323 +1575,400 @@ is
 
       S.Tx_Len  := 0;
       S.Tx_Sent := 0;
+      Result    := Flush_Done;
+   end Flush_Slot_Tx_Loop;
+
+   procedure Try_Flush_Tx
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index;
+      Failed   : out Boolean)
+   is
+      Res     : Flush_Step_Result;
+      Retried : Boolean;
+   begin
+      Failed := False;
+      Flush_Slot_Tx_Loop (Drv.Slots (Slot_Idx), Res);
+      case Res is
+         when Flush_Continue | Flush_Done =>
+            null;
+         when Flush_Retry_Or_Fail =>
+            Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
+            if not Retried then
+               Failed := True;
+               Complete_Slot_Error
+                 (Drv, Slot_Idx, False, Status_Protocol_Error);
+            end if;
+         when Flush_Hard_Fail =>
+            Failed := True;
+            Complete_Slot_Error (Drv, Slot_Idx, False, Status_Protocol_Error);
+      end case;
    end Try_Flush_Tx;
 
-   procedure Drive_Exchange_Read
-     (Drv      : Driver_Access;
-      Slot_Idx : Positive)
-   is
-      S        : Outbound_Slot renames Drv.Slots (Slot_Idx);
-      Rx_Buf   : HTTP2.Types.Octet_Array (1 .. 16_384);
-      TLS_Rx   : TLS_Client.Types.Octet_Array (1 .. 16_384);
-      Ctrl_Buf : HTTP2.Types.Octet_Array
-        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+   procedure Append_Slot_Tx_Ctrl
+     (S        : in out Outbound_Slot;
+      Ctrl_Buf : HTTP2.Types.Octet_Array;
       Ctrl_Len : Natural;
+      Appended : out Boolean)
+     with Global => null,
+          Pre    => Outbound_Slot_Valid (S)
+                    and then Ctrl_Len <= Ctrl_Buf'Length,
+          Post   => Outbound_Slot_Valid (S)
+                    and then S.State = S.State'Old;
+
+   procedure Append_Slot_Tx_Ctrl
+     (S        : in out Outbound_Slot;
+      Ctrl_Buf : HTTP2.Types.Octet_Array;
+      Ctrl_Len : Natural;
+      Appended : out Boolean)
+   is
+      Rem_Tx : constant Natural := S.Tx_Len - S.Tx_Sent;
+   begin
+      Appended := False;
+      if Ctrl_Len > 0 and then Ctrl_Len <= S.Tx_Buf'Length - Rem_Tx then
+         if S.Tx_Sent > 0 then
+            for I in 1 .. Rem_Tx loop
+               S.Tx_Buf (I) := S.Tx_Buf (S.Tx_Sent + I);
+            end loop;
+            S.Tx_Len  := Rem_Tx;
+            S.Tx_Sent := 0;
+         end if;
+         for I in 1 .. Ctrl_Len loop
+            S.Tx_Buf (S.Tx_Len + I) := Ctrl_Buf (Ctrl_Buf'First + (I - 1));
+         end loop;
+         S.Tx_Len := S.Tx_Len + Ctrl_Len;
+         Appended := True;
+      end if;
+   end Append_Slot_Tx_Ctrl;
+
+   procedure Feed_Slot_Response_Chunk
+     (S         : in out Outbound_Slot;
+      Body_Pool : in out Body_Pool_Array;
+      Input     : HTTP2.Types.Octet_Array;
+      Ctrl_Buf  : out HTTP2.Types.Octet_Array;
+      Ctrl_Len  : out Natural;
+      Status    : out Client_Status;
+      No_Buf    : out Boolean)
+     with Global => null,
+          Pre    => Outbound_Slot_Valid (S)
+                    and then Input'Length <= 16_384
+                    and then Ctrl_Buf'Length >=
+                               HTTP_Client.Session.Min_Out_Buffer_Size,
+          Post   => Outbound_Slot_Valid (S)
+                    and then S.State = S.State'Old
+                    and then Ctrl_Len <= Ctrl_Buf'Length;
+
+   procedure Feed_Slot_Response_Chunk
+     (S         : in out Outbound_Slot;
+      Body_Pool : in out Body_Pool_Array;
+      Input     : HTTP2.Types.Octet_Array;
+      Ctrl_Buf  : out HTTP2.Types.Octet_Array;
+      Ctrl_Len  : out Natural;
+      Status    : out Client_Status;
+      No_Buf    : out Boolean)
+   is
+      B_Len : Natural;
+   begin
+      Ctrl_Buf := [others => 0];
+      Ctrl_Len := 0;
+      Status   := Status_Need_More_Data;
+      No_Buf   := False;
+      if S.Resp_Body_Idx = 0 then
+         H2_Pool_Machine.Alloc_Body_Buf (Body_Pool, S.Resp_Body_Idx);
+         if S.Resp_Body_Idx = 0 then
+            No_Buf := True;
+            return;
+         end if;
+      end if;
+      B_Len := S.Resp_Body_Len;
+      HTTP_Client.Session.Feed_Response
+        (Exch     => S.Exch,
+         Input    => Input,
+         Body_Buf => Body_Pool (S.Resp_Body_Idx).Data,
+         Body_Len => B_Len,
+         Out_Buf  => Ctrl_Buf,
+         Out_Len  => Ctrl_Len,
+         Status   => Status);
+      if B_Len <= Outbound_Body_Len_Type'Last then
+         S.Resp_Body_Len := B_Len;
+      end if;
+   end Feed_Slot_Response_Chunk;
+
+   type Read_Chunk_Status is
+     (Read_Data, Read_EOF, Read_Would_Block, Read_Retry_Or_Fail,
+      Read_Hard_Fail);
+
+   procedure Read_Slot_Transport_Chunk
+     (S      : in out Outbound_Slot;
+      Rx_Buf : out HTTP2.Types.Octet_Array;
+      N_Read : out Natural;
+      Status : out Read_Chunk_Status)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => Outbound_Slot_Valid (S)
+                    and then S.State = Slot_Exchanging
+                    and then Rx_Buf'First = 1
+                    and then Rx_Buf'Length = 16_384,
+          Post   => S.Tx_Sent <= S.Tx_Len
+                    and then TLS_Client.Session.Valid_Session (S.TLS_Sess)
+                    and then HTTP_Client.Session.Exchange_Valid (S.Exch)
+                    and then S.State = Slot_Exchanging
+                    and then N_Read <= Rx_Buf'Length
+                    and then (if Status in Read_Data
+                                         | Read_EOF
+                                         | Read_Would_Block
+                              then Outbound_Slot_Valid (S));
+
+   procedure Read_Slot_Transport_Chunk
+     (S      : in out Outbound_Slot;
+      Rx_Buf : out HTTP2.Types.Octet_Array;
+      N_Read : out Natural;
+      Status : out Read_Chunk_Status)
+   is
+      TLS_Rx   : TLS_Client.Types.Octet_Array (1 .. 16_384);
       TLS_Stat : TLS_Client.Types.Status_Code;
-      N_Read   : Natural;
       EOF_Flag : Boolean;
       WBlock   : Boolean;
       IO_OK    : Boolean;
+   begin
+      Rx_Buf := [others => 0];
+      N_Read := 0;
+      if S.Use_TLS then
+         TLS_Client.Session.Read (S.TLS_Sess, TLS_Rx, N_Read, TLS_Stat);
+         if TLS_Stat = TLS_Client.Types.Status_OK then
+            for I in 1 .. N_Read loop
+               Rx_Buf (I) := TLS_Rx (I);
+            end loop;
+            S.TLS_Want_Read  := False;
+            S.TLS_Want_Write := False;
+            Status           := Read_Data;
+         elsif TLS_Stat = TLS_Client.Types.Status_EOF then
+            N_Read := 0;
+            Status := Read_EOF;
+         elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
+            S.TLS_Want_Read  := True;
+            S.TLS_Want_Write := False;
+            Status           := Read_Would_Block;
+         elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
+            S.TLS_Want_Read  := False;
+            S.TLS_Want_Write := True;
+            Status           := Read_Would_Block;
+         else
+            N_Read := 0;
+            Status := Read_Retry_Or_Fail;
+         end if;
+      else
+         if S.FD < 0 then
+            Status := Read_Hard_Fail;
+            return;
+         end if;
+         POSIX.Read_Non_Blocking
+           (S.FD, Rx_Buf, N_Read, EOF_Flag, WBlock, IO_OK);
+         if not IO_OK then
+            N_Read := 0;
+            Status := Read_Hard_Fail;
+         elsif WBlock then
+            N_Read := 0;
+            Status := Read_Would_Block;
+         elsif EOF_Flag then
+            N_Read := 0;
+            Status := Read_EOF;
+         else
+            Status := Read_Data;
+         end if;
+      end if;
+   end Read_Slot_Transport_Chunk;
+
+   procedure Drive_Exchange_Read
+     (Drv      : in out Driver_State;
+      Slot_Idx : Slot_Index)
+   is
+      Rx_Buf   : HTTP2.Types.Octet_Array (1 .. 16_384);
+      Ctrl_Buf : HTTP2.Types.Octet_Array
+        (1 .. HTTP_Client.Session.Min_Out_Buffer_Size);
+      Ctrl_Len : Natural;
+      N_Read   : Natural;
+      R_Stat   : Read_Chunk_Status;
       St       : Client_Status;
       Failed   : Boolean;
       Retried  : Boolean;
    begin
       loop
-         exit when S.State /= Slot_Exchanging;
+         pragma Loop_Invariant (State_Valid (Drv));
+         exit when Drv.Slots (Slot_Idx).State /= Slot_Exchanging;
 
-         if S.Use_TLS then
-            TLS_Client.Session.Read (S.TLS_Sess, TLS_Rx, N_Read, TLS_Stat);
-            if TLS_Stat = TLS_Client.Types.Status_OK then
-               for I in 1 .. N_Read loop
-                  Rx_Buf (I) := TLS_Rx (I);
-               end loop;
-               EOF_Flag         := False;
-               WBlock           := False;
-               S.TLS_Want_Read  := False;
-               S.TLS_Want_Write := False;
-            elsif TLS_Stat = TLS_Client.Types.Status_EOF then
-               N_Read   := 0;
-               EOF_Flag := True;
-               WBlock   := False;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-               S.TLS_Want_Read  := True;
-               S.TLS_Want_Write := False;
+         Read_Slot_Transport_Chunk
+           (Drv.Slots (Slot_Idx), Rx_Buf, N_Read, R_Stat);
+         case R_Stat is
+            when Read_Would_Block =>
                return;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-               S.TLS_Want_Read  := False;
-               S.TLS_Want_Write := True;
+            when Read_Retry_Or_Fail =>
+               Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
+               if not Retried then
+                  Complete_Slot_Error
+                    (Drv, Slot_Idx, False, Status_Protocol_Error);
+               end if;
                return;
-            else
+            when Read_Hard_Fail =>
+               Complete_Slot_Error
+                 (Drv, Slot_Idx, False, Status_Protocol_Error);
+               return;
+            when Read_EOF =>
                Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
                if Retried then
                   return;
                end if;
-               Complete_Slot_Error
-                 (Drv, Slot_Idx, False, Status_Protocol_Error);
-               return;
-            end if;
-         else
-            POSIX.Read_Non_Blocking
-              (S.FD, Rx_Buf, N_Read, EOF_Flag, WBlock, IO_OK);
-            if not IO_OK then
-               Complete_Slot_Error
-                 (Drv, Slot_Idx, False, Status_Protocol_Error);
-               return;
-            end if;
-         end if;
-
-         exit when WBlock;
-
-         if EOF_Flag then
-            Retry_Stale_Idle_Slot (Drv, Slot_Idx, Retried);
-            if Retried then
-               return;
-            end if;
-            HTTP_Client.Session.Feed_EOF (S.Exch, St);
-            if St = Status_OK then
-               Complete_Slot_Success (Drv, Slot_Idx);
-            else
-               Complete_Slot_Error (Drv, Slot_Idx, False, St);
-            end if;
-            return;
-         elsif N_Read > 0 then
-            if S.Resp_Body_Idx = 0 then
-               Alloc_Body_Buf (Drv, S.Resp_Body_Idx);
-               if S.Resp_Body_Idx = 0 then
-                  Complete_Slot_Error
-                    (Drv, Slot_Idx, False, Status_Buffer_Too_Small);
-                  return;
+               HTTP_Client.Session.Feed_EOF (Drv.Slots (Slot_Idx).Exch, St);
+               if St = Status_OK then
+                  Complete_Slot_Success (Drv, Slot_Idx);
+               else
+                  Complete_Slot_Error (Drv, Slot_Idx, False, St);
                end if;
-            end if;
-            HTTP_Client.Session.Feed_Response
-              (Exch     => S.Exch,
-               Input    => Rx_Buf (1 .. N_Read),
-               Body_Buf => Drv.Body_Pool (S.Resp_Body_Idx).Data,
-               Body_Len => S.Resp_Body_Len,
-               Out_Buf  => Ctrl_Buf,
-               Out_Len  => Ctrl_Len,
-               Status   => St);
+               return;
+            when Read_Data =>
+               if N_Read = 0 then
+                  exit;
+               end if;
+         end case;
 
-            if Ctrl_Len > 0 then
-               if S.Tx_Len - S.Tx_Sent + Ctrl_Len <= S.Tx_Buf'Length then
-                  declare
-                     Rem_Tx : constant Natural := S.Tx_Len - S.Tx_Sent;
-                  begin
-                     if S.Tx_Sent > 0 then
-                        for I in 1 .. Rem_Tx loop
-                           S.Tx_Buf (I) := S.Tx_Buf (S.Tx_Sent + I);
-                        end loop;
-                        S.Tx_Len  := Rem_Tx;
-                        S.Tx_Sent := 0;
-                     end if;
-                     for I in 1 .. Ctrl_Len loop
-                        S.Tx_Buf (S.Tx_Len + I) := Ctrl_Buf (I);
-                     end loop;
-                     S.Tx_Len := S.Tx_Len + Ctrl_Len;
-                  end;
+         declare
+            No_Buf : Boolean;
+         begin
+            Feed_Slot_Response_Chunk
+              (S         => Drv.Slots (Slot_Idx),
+               Body_Pool => Drv.Body_Pool,
+               Input     => Rx_Buf (1 .. N_Read),
+               Ctrl_Buf  => Ctrl_Buf,
+               Ctrl_Len  => Ctrl_Len,
+               Status    => St,
+               No_Buf    => No_Buf);
+            if No_Buf then
+               Complete_Slot_Error
+                 (Drv, Slot_Idx, False, Status_Buffer_Too_Small);
+               return;
+            end if;
+         end;
+
+         if Ctrl_Len > 0 then
+            declare
+               Appended : Boolean;
+            begin
+               Append_Slot_Tx_Ctrl
+                 (Drv.Slots (Slot_Idx), Ctrl_Buf, Ctrl_Len, Appended);
+               if Appended then
                   Try_Flush_Tx (Drv, Slot_Idx, Failed);
                   if Failed then
                      return;
                   end if;
                end if;
-            end if;
+            end;
+         end if;
 
-            if St = Status_OK then
-               Complete_Slot_Success (Drv, Slot_Idx);
-               return;
-            elsif St /= Status_Need_More_Data then
-               Complete_Slot_Error (Drv, Slot_Idx, False, St);
-               return;
-            end if;
-         else
-            exit;
+         if St = Status_OK then
+            Complete_Slot_Success (Drv, Slot_Idx);
+            return;
+         elsif St /= Status_Need_More_Data then
+            Complete_Slot_Error (Drv, Slot_Idx, False, St);
+            return;
          end if;
       end loop;
    end Drive_Exchange_Read;
 
    --  ========================================================================
-   --  Persistent Multiplexed HTTP/2 (h2c & TLS) Connection Pool
+   --  Persistent Multiplexed HTTP/2 (h2c & TLS) Connection Pool (Thin Shell)
    --  ========================================================================
 
-   function To_Lower_Byte (B : HTTP2.Types.Octet) return HTTP2.Types.Octet is
-     (if B in 65 .. 90 then B + 32 else B);
+   procedure Reset_H2_Conn_Entry
+     (H         : in out H2_Conn_Slot;
+      Body_Pool : in out Body_Pool_Array)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => H2_Pool_Machine.Core_Well_Formed (H.Core)
+                    and then TLS_Client.Session.Valid_Session (H.TLS_Sess),
+          Post   => H2_Slot_Valid (H)
+                    and then H.Core.State = H2C_Unused;
 
-   function Format_Authority_Str (Req : Request_Spec) return String;
-
-   function Format_Authority_Str (Req : Request_Spec) return String is
-      Host_S : constant String := Req.Host.Data (1 .. Req.Host.Length);
-   begin
-      if Req.Port = Default_Port (Req.Scheme) then
-         return Host_S;
-      else
-         declare
-            P_Img : constant String := Port_Number'Image (Req.Port);
-         begin
-            return Host_S & ":" & P_Img (P_Img'First + 1 .. P_Img'Last);
-         end;
-      end if;
-   end Format_Authority_Str;
-
-   function H2_Active_Stream_Count (H : H2_Conn_Slot) return Natural is
-      Cnt : Natural := 0;
-   begin
-      for I in H.Streams'Range loop
-         if H.Streams (I).Active then
-            Cnt := Cnt + 1;
-         end if;
-      end loop;
-      return Cnt;
-   end H2_Active_Stream_Count;
-
-   procedure H2_Close_Conn_Transport
-     (Drv : Driver_Access;
-      H   : in out H2_Conn_Slot)
+   procedure Reset_H2_Conn_Entry
+     (H         : in out H2_Conn_Slot;
+      Body_Pool : in out Body_Pool_Array)
    is
       Close_St : TLS_Client.Types.Status_Code;
    begin
-      if H.Use_TLS
-        and then TLS_Client.Session.State (H.TLS_Sess) /=
+      if TLS_Client.Session.State (H.TLS_Sess) /=
           TLS_Client.Types.State_Closed
       then
          TLS_Client.Session.Close (H.TLS_Sess, Close_St);
          pragma Unreferenced (Close_St);
       end if;
-      TLS_Client.Session.Init_Session (H.TLS_Sess);
       POSIX.Close_FD (H.FD);
-      H.State          := H2C_Unused;
-      H.Use_TLS        := False;
       H.TLS_Want_Read  := False;
       H.TLS_Want_Write := False;
-      H.Rx_Len         := 0;
-      H.Tx_Len         := 0;
-      H.Tx_Sent        := 0;
-      H.Next_Stream_ID := 1;
-      H.CA_Len         := 0;
       H.Addrs          := POSIX.Empty_DNS_List;
       H.Addr_Idx       := 1;
-      for I in H.Streams'Range loop
-         Free_Body_Buf (Drv, H.Streams (I).Req_Body_Idx);
-         Free_Body_Buf (Drv, H.Streams (I).Resp_Body_Idx);
-         H.Streams (I).Active := False;
-         H.Streams (I).Queued := False;
-      end loop;
+      H2_Pool_Machine.Reset_Conn_Core (H.Core, Body_Pool);
+   end Reset_H2_Conn_Entry;
+
+   procedure H2_Close_Conn_Transport
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
+   is
+   begin
+      Reset_H2_Conn_Entry (Drv.H2_Pool (H_Idx), Drv.Body_Pool);
    end H2_Close_Conn_Transport;
 
-   procedure H2_Complete_Stream_Error
-     (Drv       : Driver_Access;
-      H_Idx     : Positive;
-      S_Idx     : Positive;
-      Timed_Out : Boolean;
+   procedure Fail_And_Reset_H2_Conn_Entry
+     (H         : in out H2_Conn_Slot;
+      Body_Pool : in out Body_Pool_Array;
+      Reply_Q   : in out HTTP2_Webserver.H2_Pool_Machine.Reply_Queue_State;
+      Err       : Client_Status)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => H2_Pool_Machine.Core_Well_Formed (H.Core)
+                    and then TLS_Client.Session.Valid_Session (H.TLS_Sess)
+                    and then H2_Pool_Machine.Reply_Queue_Valid (Reply_Q),
+          Post   => H2_Slot_Valid (H)
+                    and then H.Core.State = H2C_Unused
+                    and then H2_Pool_Machine.Reply_Queue_Valid (Reply_Q);
+
+   procedure Fail_And_Reset_H2_Conn_Entry
+     (H         : in out H2_Conn_Slot;
+      Body_Pool : in out Body_Pool_Array;
+      Reply_Q   : in out HTTP2_Webserver.H2_Pool_Machine.Reply_Queue_State;
       Err       : Client_Status)
    is
-      H      : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      St     : H2_Stream_Entry renames H.Streams (S_Idx);
-      H_Conn : constant Positive := St.HTTP_Conn;
-      SID    : constant HTTP2.Types.Non_Zero_Stream_ID := St.Req_Stream_ID;
-      R_Tag  : constant Request_Tag_Type := St.Request_Tag;
-      H_Only : constant Boolean := St.Head_Only;
    begin
-      Free_Body_Buf (Drv, St.Req_Body_Idx);
-      Free_Body_Buf (Drv, St.Resp_Body_Idx);
-      St.Active   := False;
-      St.Queued   := False;
-      H.Last_Used := POSIX.Current_Monotonic_Seconds;
-      Enqueue_Error_Reply_Direct
-        (Drv, H_Conn, SID, R_Tag, H_Only, Timed_Out, Err);
-      if H.State = H2C_Draining and then H2_Active_Stream_Count (H) = 0 then
-         H2_Close_Conn_Transport (Drv, H);
-      end if;
-   end H2_Complete_Stream_Error;
-
-   procedure H2_Complete_Stream_Success
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      S_Idx : Positive)
-   is
-      H  : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      St : H2_Stream_Entry renames H.Streams (S_Idx);
-   begin
-      Enqueue_Success_Reply_Direct
-        (Drv, St.HTTP_Conn, St.Req_Stream_ID, St.Request_Tag, St.Head_Only,
-         St.Resp_Head, St.Resp_Body_Idx, St.Resp_Body_Len);
-      Free_Body_Buf (Drv, St.Req_Body_Idx);
-      Free_Body_Buf (Drv, St.Resp_Body_Idx);
-      St.Active   := False;
-      St.Queued   := False;
-      H.Last_Used := POSIX.Current_Monotonic_Seconds;
-      if H.State = H2C_Draining and then H2_Active_Stream_Count (H) = 0 then
-         H2_Close_Conn_Transport (Drv, H);
-      end if;
-   end H2_Complete_Stream_Success;
-
-   procedure H2_Drain_Conn_Outbound
-     (H  : in out H2_Conn_Slot;
-      OK : out Boolean)
-   is
-      Tmp    : HTTP2.Types.Octet_Array
-        (1 .. HTTP2.Connection.Max_Outbound_Buffer_Size);
-      Tmp_L  : Natural;
-      Rem_Tx : Natural;
-   begin
-      HTTP2.Connection.Drain_Outbound (H.Conn, Tmp, Tmp_L);
-      if Tmp_L = 0 then
-         OK := True;
-         return;
-      end if;
-      Rem_Tx := H.Tx_Len - H.Tx_Sent;
-      if H.Tx_Sent > 0 then
-         for I in 1 .. Rem_Tx loop
-            H.Tx_Buf (I) := H.Tx_Buf (H.Tx_Sent + I);
-         end loop;
-         H.Tx_Len  := Rem_Tx;
-         H.Tx_Sent := 0;
-      end if;
-      if Tmp_L > H.Tx_Buf'Length - H.Tx_Len then
-         OK := False;
-         return;
-      end if;
-      for I in 1 .. Tmp_L loop
-         H.Tx_Buf (H.Tx_Len + I) := Tmp (I);
-      end loop;
-      H.Tx_Len := H.Tx_Len + Tmp_L;
-      OK       := True;
-   end H2_Drain_Conn_Outbound;
+      H2_Pool_Machine.Fail_All_Streams_And_Reset
+        (H.Core, Body_Pool, Reply_Q, Err);
+      Reset_H2_Conn_Entry (H, Body_Pool);
+   end Fail_And_Reset_H2_Conn_Entry;
 
    procedure H2_Fail_Conn
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index;
       Err   : Client_Status)
    is
-      H : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
+      Host : constant Bounded_Host := Drv.H2_Pool (H_Idx).Core.Host;
    begin
-      for I in H.Streams'Range loop
-         if H.Streams (I).Active then
-            declare
-               St     : H2_Stream_Entry renames H.Streams (I);
-               H_Conn : constant Positive := St.HTTP_Conn;
-               SID    : constant HTTP2.Types.Non_Zero_Stream_ID :=
-                 St.Req_Stream_ID;
-               R_Tag  : constant Request_Tag_Type := St.Request_Tag;
-               H_Only : constant Boolean := St.Head_Only;
-            begin
-               St.Active := False;
-               St.Queued := False;
-               Enqueue_Error_Reply_Direct
-                 (Drv, H_Conn, SID, R_Tag, H_Only, False, Err);
-            end;
-         end if;
-      end loop;
-      Invalidate_DNS (Drv, H.Host);
-      H2_Close_Conn_Transport (Drv, H);
+      Fail_And_Reset_H2_Conn_Entry
+        (Drv.H2_Pool (H_Idx), Drv.Body_Pool, Drv.Reply_Q, Err);
+      Invalidate_DNS (Drv.DNS_Cache, Host);
    end H2_Fail_Conn;
 
-   procedure H2_Try_Flush_Tx
-     (Drv    : Driver_Access;
-      H_Idx  : Positive;
+   procedure Flush_H2_Conn_Tx_Loop
+     (H      : in out H2_Conn_Slot;
+      Failed : out Boolean)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => H2_Slot_Valid (H)
+                    and then H.Core.State in H2C_Open | H2C_Draining,
+          Post   => H2_Pool_Machine.Core_Well_Formed (H.Core)
+                    and then TLS_Client.Session.Valid_Session (H.TLS_Sess)
+                    and then (if not Failed then H2_Slot_Valid (H));
+
+   procedure Flush_H2_Conn_Tx_Loop
+     (H      : in out H2_Conn_Slot;
       Failed : out Boolean)
    is
-      H         : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      TLS_Tx    : TLS_Client.Types.Octet_Array (1 .. 65_536);
+      TLS_Tx    : TLS_Client.Types.Octet_Array (1 .. 65_536) := [others => 0];
       TLS_Stat  : TLS_Client.Types.Status_Code;
       Sent      : Natural;
       WBlock    : Boolean;
@@ -1783,256 +1976,177 @@ is
       Rem_Bytes : Natural;
    begin
       Failed := False;
-      while H.Tx_Sent < H.Tx_Len loop
-         Rem_Bytes := H.Tx_Len - H.Tx_Sent;
-         if H.Use_TLS then
+      while H.Core.Tx_Sent < H.Core.Tx_Len loop
+         pragma Loop_Invariant (H2_Slot_Valid (H));
+         pragma Loop_Invariant (H.Core.State in H2C_Open | H2C_Draining);
+         Rem_Bytes := H.Core.Tx_Len - H.Core.Tx_Sent;
+         if H.Core.Use_TLS then
             for I in 1 .. Rem_Bytes loop
-               TLS_Tx (I) := H.Tx_Buf (H.Tx_Sent + I);
+               TLS_Tx (I) := H.Core.Tx_Buf (H.Core.Tx_Sent + I);
             end loop;
             TLS_Client.Session.Write
               (H.TLS_Sess, TLS_Tx (1 .. Rem_Bytes), Sent, TLS_Stat);
-            if TLS_Stat = TLS_Client.Types.Status_OK then
-               H.Tx_Sent        := H.Tx_Sent + Sent;
-               H.TLS_Want_Read  := False;
-               H.TLS_Want_Write := False;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-               H.TLS_Want_Read  := True;
-               H.TLS_Want_Write := False;
-               return;
-            elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-               H.TLS_Want_Read  := False;
-               H.TLS_Want_Write := True;
-               return;
-            else
+            case Classify_TLS_Status (TLS_Stat) is
+               when TLS_Done =>
+                  H2_Pool_Machine.Advance_Tx_Sent (H.Core, Sent);
+                  H.TLS_Want_Read  := False;
+                  H.TLS_Want_Write := False;
+               when TLS_Want_Read =>
+                  H.TLS_Want_Read  := True;
+                  H.TLS_Want_Write := False;
+                  return;
+               when TLS_Want_Write =>
+                  H.TLS_Want_Read  := False;
+                  H.TLS_Want_Write := True;
+                  return;
+               when TLS_Failed =>
+                  Failed := True;
+                  return;
+            end case;
+         else
+            if H.FD < 0 then
                Failed := True;
-               H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                return;
             end if;
-         else
             POSIX.Write_Non_Blocking
-              (H.FD, H.Tx_Buf (H.Tx_Sent + 1 .. H.Tx_Len),
+              (H.FD, H.Core.Tx_Buf (H.Core.Tx_Sent + 1 .. H.Core.Tx_Len),
                Rem_Bytes, Sent, WBlock, IO_OK);
             if not IO_OK then
                Failed := True;
-               H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                return;
             elsif WBlock or else Sent = 0 then
                return;
             else
-               H.Tx_Sent := H.Tx_Sent + Sent;
+               H2_Pool_Machine.Advance_Tx_Sent (H.Core, Sent);
             end if;
          end if;
       end loop;
-      H.Tx_Len  := 0;
-      H.Tx_Sent := 0;
+   end Flush_H2_Conn_Tx_Loop;
+
+   procedure H2_Try_Flush_Tx
+     (Drv    : in out Driver_State;
+      H_Idx  : H2_Pool_Index;
+      Failed : out Boolean)
+   is
+   begin
+      Flush_H2_Conn_Tx_Loop (Drv.H2_Pool (H_Idx), Failed);
+      if Failed then
+         H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
+      end if;
    end H2_Try_Flush_Tx;
 
-   procedure H2_Queue_Stream_Request
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
-      S_Idx : Positive;
-      OK    : out Boolean)
+   procedure H2_Apply_Actions
+     (Drv     : in out Driver_State;
+      H_Idx   : H2_Pool_Index;
+      Actions : H2_Pool_Machine.H2_Step_Actions;
+      Failed  : out Boolean)
    is
-      H         : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      St        : H2_Stream_Entry renames H.Streams (S_Idx);
-      H2_Fields : HTTP2.HPACK.Field_List := HTTP2.HPACK.Empty_Field_List;
-      Auth_Str  : constant String := Format_Authority_Str (St.Req);
-      H2_Stat   : HTTP2.Types.Protocol_Status;
-      End_Hdr   : constant Boolean := (St.Req_Body_Len = 0);
-      Drain_OK  : Boolean;
-      Failed    : Boolean;
    begin
-      OK := False;
-      if H.Next_Stream_ID > HTTP2.Types.Stream_ID'Last - 2 then
-         H.State := H2C_Draining;
+      Failed := False;
+      if Actions.Need_Invalidate_DNS then
+         Invalidate_DNS (Drv.DNS_Cache, Drv.H2_Pool (H_Idx).Core.Host);
+      end if;
+      if Actions.Need_Fail_Conn then
+         Failed := True;
+         H2_Fail_Conn (Drv, H_Idx, Actions.Fail_Err);
          return;
       end if;
-
-      HTTP2.HPACK.Append_Field_String
-        (H2_Fields, ":method", Method_String (St.Req.Method));
-      HTTP2.HPACK.Append_Field_String
-        (H2_Fields, ":scheme", Scheme_String (St.Req.Scheme));
-      HTTP2.HPACK.Append_Field_String
-        (H2_Fields, ":authority", Auth_Str);
-      HTTP2.HPACK.Append_Field_String
-        (H2_Fields, ":path",
-         St.Req.Target.Data (1 .. St.Req.Target.Length));
-
-      for I in 1 .. St.Req.Headers.Count loop
-         declare
-            Src    : constant HTTP2.HPACK.Field_Line :=
-              HTTP2.HPACK.Get_Field_Line (St.Req.Headers, I);
-            Dst    : HTTP2.HPACK.Field_Line := HTTP2.HPACK.Empty_Field;
-            Add_OK : Boolean;
-         begin
-            if Src.Name_Len > 0 then
-               for K in 1 .. Src.Name_Len loop
-                  Dst.Name (K) := To_Lower_Byte (Src.Name (K));
-               end loop;
-               Dst.Name_Len := Src.Name_Len;
-               for K in 1 .. Src.Value_Len loop
-                  Dst.Value (K) := Src.Value (K);
-               end loop;
-               Dst.Value_Len := Src.Value_Len;
-
-               if not Equal_Ignore_Case
-                        (Dst.Name (1 .. Dst.Name_Len), "host")
-                 and then not HTTP2.Fields.Is_Forbidden_Connection_Header
-                                (Dst.Name (1 .. Dst.Name_Len),
-                                 Dst.Value (1 .. Dst.Value_Len))
-               then
-                  HTTP2.HPACK.Try_Append_Field_Line (H2_Fields, Dst, Add_OK);
-                  if not Add_OK then
-                     H2_Complete_Stream_Error
-                       (Drv, H_Idx, S_Idx, False, Status_Header_Too_Large);
-                     return;
-                  end if;
-               end if;
-            end if;
-         end;
-      end loop;
-
-      St.H2_Stream := H.Next_Stream_ID;
-      H.Next_Stream_ID := H.Next_Stream_ID + 2;
-
-      HTTP2.Connection.Queue_Request_Headers
-        (Conn        => H.Conn,
-         Stream      => St.H2_Stream,
-         Fields      => H2_Fields,
-         End_Stream  => End_Hdr,
-         Use_Huffman => True,
-         Status      => H2_Stat);
-      if not HTTP2.Types.Is_OK (H2_Stat) then
-         H2_Complete_Stream_Error
-           (Drv, H_Idx, S_Idx, False, Status_Protocol_Error);
+      if Actions.Need_Close_Conn then
+         H2_Close_Conn_Transport (Drv, H_Idx);
          return;
       end if;
-
-      if St.Req_Body_Len > 0 and then St.Req_Body_Idx > 0 then
-         HTTP2.Connection.Queue_Data
-           (Conn       => H.Conn,
-            Stream     => St.H2_Stream,
-            Data       => Drv.Body_Pool (St.Req_Body_Idx).Data
-                            (1 .. St.Req_Body_Len),
-            End_Stream => True,
-            Status     => H2_Stat);
-         Free_Body_Buf (Drv, St.Req_Body_Idx);
-         if not HTTP2.Types.Is_OK (H2_Stat) then
-            H2_Complete_Stream_Error
-              (Drv, H_Idx, S_Idx, False, Status_Protocol_Error);
-            return;
-         end if;
+      if Actions.Need_Flush_Tx
+        and then Drv.H2_Pool (H_Idx).Core.State in H2C_Open | H2C_Draining
+        and then Drv.H2_Pool (H_Idx).Core.Tx_Sent <
+                   Drv.H2_Pool (H_Idx).Core.Tx_Len
+      then
+         H2_Try_Flush_Tx (Drv, H_Idx, Failed);
       end if;
-
-      St.Queued   := False;
-      H.Last_Used := POSIX.Current_Monotonic_Seconds;
-      H2_Drain_Conn_Outbound (H, Drain_OK);
-      if not Drain_OK then
-         H2_Fail_Conn (Drv, H_Idx, Status_Buffer_Too_Small);
-         return;
-      end if;
-      H2_Try_Flush_Tx (Drv, H_Idx, Failed);
-      OK := not Failed;
-   end H2_Queue_Stream_Request;
+   end H2_Apply_Actions;
 
    procedure H2_Enter_Open
-     (Drv   : Driver_Access;
-      H_Idx : Positive)
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
    is
-      H        : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      Entries  : constant HTTP2.Settings.Setting_Entry_Array (1 .. 1) :=
-        [1 => (ID => HTTP2.Types.Settings_Enable_Push, Value => 0)];
-      H2_Stat  : HTTP2.Types.Protocol_Status;
-      Drain_OK : Boolean;
-      Queue_OK : Boolean;
-      Failed   : Boolean;
+      Now_S   : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
+      Actions : H2_Pool_Machine.H2_Step_Actions;
+      Failed  : Boolean;
    begin
-      HTTP2.Connection.Initialize_With_Settings
-        (H.Conn, HTTP2.Types.Client, Entries, H2_Stat);
-      if not HTTP2.Types.Is_OK (H2_Stat) then
-         H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
+      H2_Pool_Machine.Enter_Open
+        (H       => Drv.H2_Pool (H_Idx).Core,
+         Pool    => Drv.Body_Pool,
+         Q       => Drv.Reply_Q,
+         Now_S   => Now_S,
+         Actions => Actions);
+      if Actions.Need_Fail_Conn then
+         H2_Fail_Conn (Drv, H_Idx, Actions.Fail_Err);
          return;
       end if;
-
-      H.State          := H2C_Open;
-      H.Next_Stream_ID := 1;
-      H.Rx_Len         := 0;
-      H.Tx_Len         := 0;
-      H.Tx_Sent        := 0;
-      H.Last_Used      := POSIX.Current_Monotonic_Seconds;
-
-      H2_Drain_Conn_Outbound (H, Drain_OK);
-      if not Drain_OK then
-         H2_Fail_Conn (Drv, H_Idx, Status_Buffer_Too_Small);
-         return;
-      end if;
-
-      for I in H.Streams'Range loop
-         exit when H.State /= H2C_Open;
-         if H.Streams (I).Active and then H.Streams (I).Queued then
-            H2_Queue_Stream_Request (Drv, H_Idx, I, Queue_OK);
-            exit when not Queue_OK;
-         end if;
-      end loop;
-
-      if H.State = H2C_Open and then H.Tx_Sent < H.Tx_Len then
-         H2_Try_Flush_Tx (Drv, H_Idx, Failed);
-         if Failed then
-            return;
-         end if;
-      end if;
+      H2_Apply_Actions (Drv, H_Idx, Actions, Failed);
+      pragma Unreferenced (Failed);
    end H2_Enter_Open;
 
    procedure H2_Drive_TLS_Handshake
-     (Drv   : Driver_Access;
-      H_Idx : Positive)
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
    is
-      H        : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
       TLS_Stat : TLS_Client.Types.Status_Code;
    begin
-      TLS_Client.Session.Handshake (H.TLS_Sess, TLS_Stat);
-      if TLS_Stat = TLS_Client.Types.Status_OK then
-         H.TLS_Want_Read  := False;
-         H.TLS_Want_Write := False;
-         H2_Enter_Open (Drv, H_Idx);
-      elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-         H.TLS_Want_Read  := True;
-         H.TLS_Want_Write := False;
-      elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-         H.TLS_Want_Read  := False;
-         H.TLS_Want_Write := True;
-      else
-         H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
-      end if;
+      TLS_Client.Session.Handshake (Drv.H2_Pool (H_Idx).TLS_Sess, TLS_Stat);
+      case Classify_TLS_Status (TLS_Stat) is
+         when TLS_Done =>
+            Drv.H2_Pool (H_Idx).TLS_Want_Read  := False;
+            Drv.H2_Pool (H_Idx).TLS_Want_Write := False;
+            H2_Enter_Open (Drv, H_Idx);
+         when TLS_Want_Read =>
+            Drv.H2_Pool (H_Idx).TLS_Want_Read  := True;
+            Drv.H2_Pool (H_Idx).TLS_Want_Write := False;
+         when TLS_Want_Write =>
+            Drv.H2_Pool (H_Idx).TLS_Want_Read  := False;
+            Drv.H2_Pool (H_Idx).TLS_Want_Write := True;
+         when TLS_Failed =>
+            H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
+      end case;
    end H2_Drive_TLS_Handshake;
 
    procedure H2_Start_Connected
-     (Drv   : Driver_Access;
-      H_Idx : Positive)
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
    is
-      H        : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
       TLS_Stat : TLS_Client.Types.Status_Code;
    begin
-      if H.Use_TLS then
+      if Drv.H2_Pool (H_Idx).Core.Use_TLS then
+         if not Is_Valid_Host (Drv.H2_Pool (H_Idx).Core.Host) then
+            H2_Fail_Conn (Drv, H_Idx, Status_Invalid_Request);
+            return;
+         end if;
          declare
-            Host_Str : constant String := Unbracket_Host (H.Host);
+            Host_Str : constant String :=
+              Unbracket_Host (Drv.H2_Pool (H_Idx).Core.Host);
+            CA_Str   : constant String :=
+              Drv.H2_Pool (H_Idx).Core.CA_File
+                (1 .. Drv.H2_Pool (H_Idx).Core.CA_Len);
          begin
-            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str) then
+            if not TLS_Client.Types.Is_Valid_Server_Name (Host_Str)
+              or else not TLS_Client.Types.Is_Valid_CA_Path (CA_Str)
+            then
                H2_Fail_Conn (Drv, H_Idx, Status_Invalid_Request);
                return;
             end if;
             TLS_Client.Session.Open
-              (S           => H.TLS_Sess,
-               FD          => TLS_Client.Types.Valid_Socket_FD (H.FD),
+              (S           => Drv.H2_Pool (H_Idx).TLS_Sess,
+               FD          => TLS_Client.Types.Valid_Socket_FD
+                                (Drv.H2_Pool (H_Idx).FD),
                Server_Name => Host_Str,
-               CA_File     => H.CA_File (1 .. H.CA_Len),
+               CA_File     => CA_Str,
                Status      => TLS_Stat,
                ALPN        => TLS_Client.Types.ALPN_H2);
             if TLS_Stat /= TLS_Client.Types.Status_OK then
                H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                return;
             end if;
-            H.State := H2C_TLS_Handshaking;
+            H2_Pool_Machine.Set_Pre_Open_State
+              (Drv.H2_Pool (H_Idx).Core, H2C_TLS_Handshaking);
             H2_Drive_TLS_Handshake (Drv, H_Idx);
          end;
       else
@@ -2041,334 +2155,94 @@ is
    end H2_Start_Connected;
 
    procedure H2_Try_Connect_Next
-     (Drv     : Driver_Access;
-      H_Idx   : Positive;
+     (Drv     : in out Driver_State;
+      H_Idx   : H2_Pool_Index;
       Started : out Boolean)
    is
-      H       : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
       FD      : POSIX.FD_Type;
       In_Prog : Boolean;
       Conn_OK : Boolean;
    begin
       Started := False;
-      while H.Addr_Idx <= H.Addrs.Count loop
+      while Drv.H2_Pool (H_Idx).Addr_Idx <= Drv.H2_Pool (H_Idx).Addrs.Count
+      loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         pragma Loop_Invariant
+           (TLS_Client.Session.State (Drv.H2_Pool (H_Idx).TLS_Sess) =
+              TLS_Client.Types.State_Closed);
          POSIX.Connect_Endpoint_Non_Blocking
-           (H.Addrs.Items (H.Addr_Idx), H.Port, FD, In_Prog, Conn_OK);
+           (Drv.H2_Pool (H_Idx).Addrs.Items (Drv.H2_Pool (H_Idx).Addr_Idx),
+            Drv.H2_Pool (H_Idx).Core.Port, FD, In_Prog, Conn_OK);
          if Conn_OK then
-            H.FD := FD;
+            Drv.H2_Pool (H_Idx).FD := FD;
             if In_Prog then
-               H.State := H2C_Connecting;
+               H2_Pool_Machine.Set_Pre_Open_State
+                 (Drv.H2_Pool (H_Idx).Core, H2C_Connecting);
             else
                H2_Start_Connected (Drv, H_Idx);
             end if;
             Started := True;
             return;
          end if;
-         H.Addr_Idx := H.Addr_Idx + 1;
+         Drv.H2_Pool (H_Idx).Addr_Idx := Drv.H2_Pool (H_Idx).Addr_Idx + 1;
       end loop;
    end H2_Try_Connect_Next;
 
-   procedure H2_Find_Stream
-     (H     : H2_Conn_Slot;
-      SID   : HTTP2.Types.Stream_ID;
-      Found : out Boolean;
-      S_Idx : out Positive);
-
-   procedure H2_Find_Stream
-     (H     : H2_Conn_Slot;
-      SID   : HTTP2.Types.Stream_ID;
-      Found : out Boolean;
-      S_Idx : out Positive)
-   is
-   begin
-      for I in H.Streams'Range loop
-         if H.Streams (I).Active
-           and then not H.Streams (I).Queued
-           and then H.Streams (I).H2_Stream = SID
-         then
-            Found := True;
-            S_Idx := I;
-            return;
-         end if;
-      end loop;
-      Found := False;
-      S_Idx := 1;
-   end H2_Find_Stream;
-
-   procedure H2_Process_Frames
-     (Drv   : Driver_Access;
-      H_Idx : Positive);
-
-   procedure H2_Process_Frames
-     (Drv   : Driver_Access;
-      H_Idx : Positive)
-   is
-      H        : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      Pos      : Natural := 0;
-      Hdr      : HTTP2.Frames.Frame_Header;
-      Evt      : HTTP2.Connection.Inbound_Event;
-      Pay_Len  : Natural;
-      S_Found  : Boolean;
-      S_Idx    : Positive;
-      WU_Stat  : HTTP2.Types.Protocol_Status;
-      Drain_OK : Boolean;
-      Failed   : Boolean;
-   begin
-      while H.State in H2C_Open | H2C_Draining
-        and then H.Rx_Len - Pos >= HTTP2.Types.Frame_Header_Size
-      loop
-         Hdr := HTTP2.Frames.Decode_Header
-           (H.Rx_Buf (Pos + 1 .. Pos + HTTP2.Types.Frame_Header_Size));
-         Pay_Len := Natural (Hdr.Length);
-         exit when H.Rx_Len - Pos < HTTP2.Types.Frame_Header_Size + Pay_Len;
-
-         declare
-            P_First : constant Positive :=
-              Pos + HTTP2.Types.Frame_Header_Size + 1;
-            P_Last  : constant Natural := P_First + Pay_Len - 1;
-         begin
-            HTTP2.Connection.Process_Frame
-              (H.Conn, Hdr, H.Rx_Buf (P_First .. P_Last), Evt);
-            Pos := Pos + HTTP2.Types.Frame_Header_Size + Pay_Len;
-
-            case Evt.Kind is
-               when HTTP2.Connection.Event_None
-                  | HTTP2.Connection.Event_Settings_Received
-                  | HTTP2.Connection.Event_Settings_Ack
-                  | HTTP2.Connection.Event_Ping_Received
-                  | HTTP2.Connection.Event_Ping_Ack
-                  | HTTP2.Connection.Event_Window_Update_Received =>
-                  null;
-
-               when HTTP2.Connection.Event_Headers_Received =>
-                  H2_Find_Stream (H, Evt.Stream, S_Found, S_Idx);
-                  if S_Found then
-                     declare
-                        St   : H2_Stream_Entry renames H.Streams (S_Idx);
-                        Info : HTTP2.Fields.Validated_Response_Info;
-                        V_St : HTTP2.Types.Protocol_Status;
-                     begin
-                        if not St.Got_Headers then
-                           HTTP2.Fields.Validate_Response_Headers
-                             (Evt.Fields, Evt.End_Stream,
-                              St.H2_Stream, Info, V_St);
-                           if not HTTP2.Types.Is_OK (V_St) then
-                              H2_Complete_Stream_Error
-                                (Drv, H_Idx, S_Idx, False,
-                                 Status_Invalid_Response);
-                           elsif Info.Is_Informational then
-                              St.Interim_Count := St.Interim_Count + 1;
-                              if St.Interim_Count > 8 then
-                                 H2_Complete_Stream_Error
-                                   (Drv, H_Idx, S_Idx, False,
-                                    Status_Too_Many_Interim);
-                              end if;
-                           else
-                              St.Got_Headers := True;
-                              St.Resp_Head   := Empty_Response_Head;
-                              St.Resp_Head.Status_Code := Info.Status_Code;
-                              St.Resp_Head.Has_Content_Length :=
-                                Info.Has_Content_Length;
-                              St.Resp_Head.Content_Length :=
-                                Info.Content_Length;
-                              for I in 1 .. Evt.Fields.Count loop
-                                 declare
-                                    Nm : constant HTTP2.Types.Octet_Array :=
-                                      HTTP2.HPACK.Field_Name (Evt.Fields, I);
-                                    Vl : constant HTTP2.Types.Octet_Array :=
-                                      HTTP2.HPACK.Field_Value (Evt.Fields, I);
-                                    Add_OK : Boolean;
-                                 begin
-                                    if Nm'Length > 0
-                                      and then Nm (Nm'First) /=
-                                                 Character'Pos (':')
-                                    then
-                                       HTTP2.HPACK.Try_Append_Field
-                                         (St.Resp_Head.Headers, Nm, Vl,
-                                          Add_OK);
-                                       pragma Unreferenced (Add_OK);
-                                    end if;
-                                 end;
-                              end loop;
-                              if Evt.End_Stream then
-                                 H2_Complete_Stream_Success
-                                   (Drv, H_Idx, S_Idx);
-                              end if;
-                           end if;
-                        elsif Evt.End_Stream then
-                           H2_Complete_Stream_Success (Drv, H_Idx, S_Idx);
-                        end if;
-                     end;
-                  end if;
-
-               when HTTP2.Connection.Event_Data_Received =>
-                  if Pay_Len > 0 then
-                     HTTP2.Connection.Queue_Window_Update
-                       (H.Conn, HTTP2.Types.Connection_Stream_ID,
-                        HTTP2.Types.Window_Increment (Pay_Len), WU_Stat);
-                     if not HTTP2.Types.Is_OK (WU_Stat) then
-                        null;
-                     end if;
-                  end if;
-                  H2_Find_Stream (H, Evt.Stream, S_Found, S_Idx);
-                  if S_Found then
-                     declare
-                        St    : H2_Stream_Entry renames H.Streams (S_Idx);
-                        D_Len : constant Natural := Natural (Evt.Data_Length);
-                        D_Off : constant Natural := Natural (Evt.Data_Offset);
-                     begin
-                        if D_Len > 0 then
-                           if St.Resp_Body_Idx = 0 then
-                              Alloc_Body_Buf (Drv, St.Resp_Body_Idx);
-                           end if;
-                           if St.Resp_Body_Idx = 0 then
-                              H2_Complete_Stream_Error
-                                (Drv, H_Idx, S_Idx, False,
-                                 Status_Buffer_Too_Small);
-                           elsif D_Len >
-                             HTTP2_Webserver.Config
-                               .Max_Outbound_HTTP_Body_Bytes
-                               - St.Resp_Body_Len
-                           then
-                              H2_Complete_Stream_Error
-                                (Drv, H_Idx, S_Idx, False,
-                                 Status_Body_Too_Large);
-                           else
-                              for I in 0 .. D_Len - 1 loop
-                                 Drv.Body_Pool (St.Resp_Body_Idx).Data
-                                   (St.Resp_Body_Len + 1 + I) :=
-                                   H.Rx_Buf (P_First + D_Off + I);
-                              end loop;
-                              St.Resp_Body_Len := St.Resp_Body_Len + D_Len;
-                           end if;
-                        end if;
-                        if St.Active then
-                           if not Evt.End_Stream and then Pay_Len > 0 then
-                              HTTP2.Connection.Queue_Window_Update
-                                (H.Conn, St.H2_Stream,
-                                 HTTP2.Types.Window_Increment (Pay_Len),
-                                 WU_Stat);
-                              if not HTTP2.Types.Is_OK (WU_Stat) then
-                                 null;
-                              end if;
-                           end if;
-                           if Evt.End_Stream then
-                              H2_Complete_Stream_Success (Drv, H_Idx, S_Idx);
-                           end if;
-                        end if;
-                     end;
-                  end if;
-
-               when HTTP2.Connection.Event_RST_Stream_Received =>
-                  H2_Find_Stream (H, Evt.Stream, S_Found, S_Idx);
-                  if S_Found then
-                     H2_Complete_Stream_Error
-                       (Drv, H_Idx, S_Idx, False, Status_Stream_Reset);
-                  end if;
-
-               when HTTP2.Connection.Event_Stream_Error =>
-                  H2_Find_Stream (H, Evt.Stream, S_Found, S_Idx);
-                  if S_Found then
-                     H2_Complete_Stream_Error
-                       (Drv, H_Idx, S_Idx, False, Status_Protocol_Error);
-                  end if;
-
-               when HTTP2.Connection.Event_GoAway_Received =>
-                  H.State := H2C_Draining;
-                  for I in H.Streams'Range loop
-                     if H.Streams (I).Active
-                       and then (H.Streams (I).Queued
-                                 or else H.Streams (I).H2_Stream >
-                                           Evt.Last_Stream)
-                     then
-                        H2_Complete_Stream_Error
-                          (Drv, H_Idx, I, False, Status_GoAway);
-                     end if;
-                  end loop;
-                  if H2_Active_Stream_Count (H) = 0 then
-                     Invalidate_DNS (Drv, H.Host);
-                     H2_Close_Conn_Transport (Drv, H);
-                     return;
-                  end if;
-
-               when HTTP2.Connection.Event_Connection_Error
-                  | HTTP2.Connection.Event_Push_Promise_Received =>
-                  H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
-                  return;
-            end case;
-         end;
-      end loop;
-
-      if H.State in H2C_Open | H2C_Draining then
-         if Pos > 0 then
-            declare
-               Rem_Rx : constant Natural := H.Rx_Len - Pos;
-            begin
-               for I in 1 .. Rem_Rx loop
-                  H.Rx_Buf (I) := H.Rx_Buf (Pos + I);
-               end loop;
-               H.Rx_Len := Rem_Rx;
-            end;
-         end if;
-
-         H2_Drain_Conn_Outbound (H, Drain_OK);
-         if not Drain_OK then
-            H2_Fail_Conn (Drv, H_Idx, Status_Buffer_Too_Small);
-            return;
-         end if;
-         if H.Tx_Sent < H.Tx_Len then
-            H2_Try_Flush_Tx (Drv, H_Idx, Failed);
-            if Failed then
-               return;
-            end if;
-         end if;
-      end if;
-   end H2_Process_Frames;
-
    procedure H2_Drive_Read
-     (Drv   : Driver_Access;
-      H_Idx : Positive)
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index)
    is
-      H        : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-      Rx_Tmp   : HTTP2.Types.Octet_Array (1 .. 16_384);
+      Rx_Tmp   : HTTP2.Types.Octet_Array (1 .. 16_384) := [others => 0];
       TLS_Rx   : TLS_Client.Types.Octet_Array (1 .. 16_384);
       TLS_Stat : TLS_Client.Types.Status_Code;
       N_Read   : Natural;
       EOF_Flag : Boolean;
       WBlock   : Boolean;
       IO_OK    : Boolean;
+      Overflow : Boolean;
+      Now_S    : Integer_64;
+      Actions  : H2_Pool_Machine.H2_Step_Actions;
+      Failed   : Boolean;
    begin
       loop
-         exit when H.State not in H2C_Open | H2C_Draining;
-         if H.Use_TLS then
-            TLS_Client.Session.Read (H.TLS_Sess, TLS_Rx, N_Read, TLS_Stat);
+         pragma Loop_Invariant (State_Valid (Drv));
+         exit when Drv.H2_Pool (H_Idx).Core.State not in
+                     H2C_Open | H2C_Draining;
+         if Drv.H2_Pool (H_Idx).Core.Use_TLS then
+            TLS_Client.Session.Read
+              (Drv.H2_Pool (H_Idx).TLS_Sess, TLS_Rx, N_Read, TLS_Stat);
             if TLS_Stat = TLS_Client.Types.Status_OK then
                for I in 1 .. N_Read loop
                   Rx_Tmp (I) := TLS_Rx (I);
                end loop;
-               EOF_Flag         := False;
-               WBlock           := False;
-               H.TLS_Want_Read  := False;
-               H.TLS_Want_Write := False;
+               EOF_Flag                           := False;
+               WBlock                             := False;
+               Drv.H2_Pool (H_Idx).TLS_Want_Read  := False;
+               Drv.H2_Pool (H_Idx).TLS_Want_Write := False;
             elsif TLS_Stat = TLS_Client.Types.Status_EOF then
                N_Read   := 0;
                EOF_Flag := True;
                WBlock   := False;
             elsif TLS_Stat = TLS_Client.Types.Status_Want_Read then
-               H.TLS_Want_Read  := True;
-               H.TLS_Want_Write := False;
+               Drv.H2_Pool (H_Idx).TLS_Want_Read  := True;
+               Drv.H2_Pool (H_Idx).TLS_Want_Write := False;
                return;
             elsif TLS_Stat = TLS_Client.Types.Status_Want_Write then
-               H.TLS_Want_Read  := False;
-               H.TLS_Want_Write := True;
+               Drv.H2_Pool (H_Idx).TLS_Want_Read  := False;
+               Drv.H2_Pool (H_Idx).TLS_Want_Write := True;
                return;
             else
                H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                return;
             end if;
          else
+            if Drv.H2_Pool (H_Idx).FD < 0 then
+               H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
+               return;
+            end if;
             POSIX.Read_Non_Blocking
-              (H.FD, Rx_Tmp, N_Read, EOF_Flag, WBlock, IO_OK);
+              (Drv.H2_Pool (H_Idx).FD, Rx_Tmp, N_Read, EOF_Flag, WBlock,
+               IO_OK);
             if not IO_OK then
                H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                return;
@@ -2378,23 +2252,33 @@ is
          exit when WBlock;
 
          if EOF_Flag then
-            Invalidate_DNS (Drv, H.Host);
-            if H2_Active_Stream_Count (H) = 0 then
-               H2_Close_Conn_Transport (Drv, H);
+            Invalidate_DNS (Drv.DNS_Cache, Drv.H2_Pool (H_Idx).Core.Host);
+            if H2_Pool_Machine.Active_Stream_Count
+                 (Drv.H2_Pool (H_Idx).Core) = 0
+            then
+               H2_Close_Conn_Transport (Drv, H_Idx);
             else
                H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
             end if;
             return;
          elsif N_Read > 0 then
-            if N_Read > H.Rx_Buf'Length - H.Rx_Len then
+            H2_Pool_Machine.Append_Rx_Bytes
+              (Drv.H2_Pool (H_Idx).Core, Rx_Tmp, N_Read, Overflow);
+            if Overflow then
                H2_Fail_Conn (Drv, H_Idx, Status_Buffer_Too_Small);
                return;
             end if;
-            for I in 1 .. N_Read loop
-               H.Rx_Buf (H.Rx_Len + I) := Rx_Tmp (I);
-            end loop;
-            H.Rx_Len := H.Rx_Len + N_Read;
-            H2_Process_Frames (Drv, H_Idx);
+            Now_S := POSIX.Current_Monotonic_Seconds;
+            H2_Pool_Machine.Process_Frames
+              (H       => Drv.H2_Pool (H_Idx).Core,
+               Pool    => Drv.Body_Pool,
+               Q       => Drv.Reply_Q,
+               Now_S   => Now_S,
+               Actions => Actions);
+            H2_Apply_Actions (Drv, H_Idx, Actions, Failed);
+            if Failed then
+               return;
+            end if;
          else
             exit;
          end if;
@@ -2402,16 +2286,15 @@ is
    end H2_Drive_Read;
 
    procedure H2_Step_Conn
-     (Drv   : Driver_Access;
-      H_Idx : Positive;
+     (Drv   : in out Driver_State;
+      H_Idx : H2_Pool_Index;
       Rev   : Interfaces.C.short)
    is
-      H       : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
       Conn_OK : Boolean;
       Started : Boolean;
       Failed  : Boolean;
    begin
-      if H.State = H2C_Unused then
+      if Drv.H2_Pool (H_Idx).Core.State = H2C_Unused then
          return;
       end if;
 
@@ -2420,17 +2303,25 @@ is
          return;
       end if;
 
-      case H.State is
+      case Drv.H2_Pool (H_Idx).Core.State is
          when H2C_Connecting =>
-            POSIX.Check_Connect_Complete (H.FD, Conn_OK);
+            if Drv.H2_Pool (H_Idx).FD < 0 then
+               H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
+               return;
+            end if;
+            POSIX.Check_Connect_Complete (Drv.H2_Pool (H_Idx).FD, Conn_OK);
             if Conn_OK then
                H2_Start_Connected (Drv, H_Idx);
             else
-               POSIX.Close_FD (H.FD);
-               H.Addr_Idx := H.Addr_Idx + 1;
+               POSIX.Close_FD (Drv.H2_Pool (H_Idx).FD);
+               if Drv.H2_Pool (H_Idx).Addr_Idx <= POSIX.Max_DNS_Endpoints then
+                  Drv.H2_Pool (H_Idx).Addr_Idx :=
+                    Drv.H2_Pool (H_Idx).Addr_Idx + 1;
+               end if;
                H2_Try_Connect_Next (Drv, H_Idx, Started);
                if not Started then
-                  Invalidate_DNS (Drv, H.Host);
+                  Invalidate_DNS
+                    (Drv.DNS_Cache, Drv.H2_Pool (H_Idx).Core.Host);
                   H2_Fail_Conn (Drv, H_Idx, Status_Protocol_Error);
                end if;
             end if;
@@ -2439,9 +2330,10 @@ is
             H2_Drive_TLS_Handshake (Drv, H_Idx);
 
          when H2C_Open | H2C_Draining =>
-            if H.Tx_Sent < H.Tx_Len
+            if Drv.H2_Pool (H_Idx).Core.Tx_Sent <
+                 Drv.H2_Pool (H_Idx).Core.Tx_Len
               and then (POSIX.Event_Set (Rev, POSIX.POLLOUT)
-                        or else H.TLS_Want_Read)
+                        or else Drv.H2_Pool (H_Idx).TLS_Want_Read)
             then
                H2_Try_Flush_Tx (Drv, H_Idx, Failed);
             else
@@ -2449,11 +2341,12 @@ is
             end if;
 
             if not Failed
-              and then H.State in H2C_Open | H2C_Draining
+              and then Drv.H2_Pool (H_Idx).Core.State in
+                         H2C_Open | H2C_Draining
               and then (POSIX.Event_Set (Rev, POSIX.POLLIN)
                         or else POSIX.Event_Set (Rev, POSIX.POLLHUP)
                         or else POSIX.Event_Set (Rev, POSIX.POLLERR)
-                        or else H.TLS_Want_Write)
+                        or else Drv.H2_Pool (H_Idx).TLS_Want_Write)
             then
                H2_Drive_Read (Drv, H_Idx);
             end if;
@@ -2463,8 +2356,147 @@ is
       end case;
    end H2_Step_Conn;
 
+   procedure Init_H2_Conn_Entry
+     (H       : in out H2_Conn_Slot;
+      Host    : Bounded_Host;
+      Port    : Port_Number;
+      Use_TLS : Boolean;
+      CA_File : String;
+      Now_S   : Integer_64;
+      Addrs   : POSIX.DNS_Address_List)
+     with Global => null,
+          Pre    => H2_Slot_Valid (H)
+                    and then CA_File'Length <= Max_CA_Len,
+          Post   => H2_Slot_Valid (H)
+                    and then TLS_Client.Session.State (H.TLS_Sess) =
+                               TLS_Client.Types.State_Closed;
+
+   procedure Init_H2_Conn_Entry
+     (H       : in out H2_Conn_Slot;
+      Host    : Bounded_Host;
+      Port    : Port_Number;
+      Use_TLS : Boolean;
+      CA_File : String;
+      Now_S   : Integer_64;
+      Addrs   : POSIX.DNS_Address_List)
+   is
+   begin
+      H2_Pool_Machine.Init_New_Conn_Core
+        (H       => H.Core,
+         Host    => Host,
+         Port    => Port,
+         Use_TLS => Use_TLS,
+         CA_File => CA_File,
+         Now_S   => Now_S);
+      H.Addrs          := Addrs;
+      H.Addr_Idx       := 1;
+      H.FD             := POSIX.Invalid_FD;
+      H.TLS_Want_Read  := False;
+      H.TLS_Want_Write := False;
+      TLS_Client.Session.Init_Session (H.TLS_Sess);
+   end Init_H2_Conn_Entry;
+
+   procedure H2_Select_Pool_Slot
+     (H2_Pool   : in out H2_Conn_Array;
+      Body_Pool : in out Body_Pool_Array;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      Use_TLS   : Boolean;
+      CA_File   : String;
+      Found     : out Boolean;
+      H_Idx     : out H2_Pool_Index;
+      S_Idx     : out H2_Pool_Machine.H2_Stream_Index;
+      Reused    : out Boolean)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => (for all I in H2_Pool'Range =>
+                       H2_Slot_Valid (H2_Pool (I)))
+                    and then CA_File'Length <= Max_CA_Len,
+          Post   => (for all I in H2_Pool'Range =>
+                       H2_Slot_Valid (H2_Pool (I)));
+
+   procedure H2_Select_Pool_Slot
+     (H2_Pool   : in out H2_Conn_Array;
+      Body_Pool : in out Body_Pool_Array;
+      Host      : Bounded_Host;
+      Port      : Port_Number;
+      Use_TLS   : Boolean;
+      CA_File   : String;
+      Found     : out Boolean;
+      H_Idx     : out H2_Pool_Index;
+      S_Idx     : out H2_Pool_Machine.H2_Stream_Index;
+      Reused    : out Boolean)
+   is
+      Pick_H  : Natural := 0;
+      Pick_S  : Natural := 1;
+      Free_H  : Natural := 0;
+      Evict_H : Natural := 0;
+      Oldest  : Integer_64 := Integer_64'Last;
+   begin
+      Found  := False;
+      H_Idx  := 1;
+      S_Idx  := 1;
+      Reused := False;
+
+      for I in H2_Pool'Range loop
+         pragma Loop_Invariant (Pick_H = 0);
+         pragma Loop_Invariant (Free_H = 0 or else Free_H in H2_Pool_Index);
+         pragma Loop_Invariant (Evict_H = 0 or else Evict_H in H2_Pool_Index);
+         if H2_Pool (I).Core.State = H2C_Unused then
+            if Free_H = 0 then
+               Free_H := I;
+            end if;
+         elsif H2_Pool (I).Core.State in H2C_Connecting
+                                       | H2C_TLS_Handshaking
+                                       | H2C_Open
+           and then Same_Host_Port_TLS
+                      (H2_Pool (I).Core.Host, H2_Pool (I).Core.Port,
+                       H2_Pool (I).Core.Use_TLS,
+                       H2_Pool (I).Core.CA_File,
+                       H2_Pool (I).Core.CA_Len,
+                       Host, Port, Use_TLS, CA_File, CA_File'Length)
+           and then H2_Pool (I).Core.Next_Stream_ID <
+                      HTTP2.Types.Stream_ID'Last - 4
+         then
+            for J in H2_Pool (I).Core.Streams'Range loop
+               pragma Loop_Invariant (Pick_H = 0);
+               if not H2_Pool (I).Core.Streams (J).Active then
+                  Pick_H := I;
+                  Pick_S := J;
+                  Reused := True;
+                  exit;
+               end if;
+            end loop;
+            exit when Pick_H /= 0;
+         elsif H2_Pool (I).Core.State = H2C_Open
+           and then H2_Pool_Machine.Active_Stream_Count
+                      (H2_Pool (I).Core) = 0
+           and then H2_Pool (I).Core.Last_Used < Oldest
+         then
+            Oldest  := H2_Pool (I).Core.Last_Used;
+            Evict_H := I;
+         end if;
+      end loop;
+
+      if Pick_H = 0 then
+         if Free_H /= 0 then
+            Pick_H := Free_H;
+         elsif Evict_H /= 0 then
+            Reset_H2_Conn_Entry (H2_Pool (Evict_H), Body_Pool);
+            Pick_H := Evict_H;
+         else
+            return;
+         end if;
+         Pick_S := 1;
+      end if;
+
+      H_Idx := Pick_H;
+      S_Idx := H2_Pool_Machine.H2_Stream_Index (Pick_S);
+      Found := True;
+   end H2_Select_Pool_Slot;
+
    procedure H2_Submit_To_Pool
-     (Drv          : Driver_Access;
+     (Drv          : in out Driver_State;
       HTTP_Conn    : Positive;
       Stream_ID    : HTTP2.Types.Non_Zero_Stream_ID;
       Request_Tag  : Request_Tag_Type;
@@ -2472,151 +2504,112 @@ is
       Addrs        : POSIX.DNS_Address_List;
       Req          : Request_Spec;
       Req_Body     : HTTP2.Types.Octet_Array;
-      Req_Body_Len : Natural;
-      Req_Body_Idx : in out Body_Pool_Index;
+      Req_Body_Len : Outbound_Body_Len_Type;
+      Req_Body_Idx : Body_Pool_Index;
       Timeout_Ms   : Positive;
       CA_File      : String;
       Accepted     : out Boolean)
    is
-      Use_TLS   : constant Boolean := (Req.Scheme = Scheme_HTTPS);
-      H_Idx     : Natural := 0;
-      S_Idx     : Natural := 0;
-      Reused    : Boolean := False;
-      Free_H    : Natural := 0;
-      Evict_H   : Natural := 0;
-      Oldest    : Integer_64 := Integer_64'Last;
-      Started   : Boolean;
-      Queue_OK  : Boolean;
-      Own_Idx   : Body_Pool_Index := 0;
+      Use_TLS : constant Boolean := (Req.Scheme = Scheme_HTTPS);
+      Found   : Boolean;
+      H_Idx   : H2_Pool_Index;
+      S_Idx   : H2_Pool_Machine.H2_Stream_Index;
+      Reused  : Boolean;
+      Started : Boolean;
+      Actions : H2_Pool_Machine.H2_Step_Actions;
+      Failed  : Boolean;
+      Own_Idx : Body_Pool_Index := 0;
+      Now_Ms  : Unsigned_64;
+      Now_S   : Integer_64;
    begin
       Accepted := False;
 
-      --  1. Try to reuse/multiplex on an existing H2 connection to same peer.
-      for I in Drv.H2_Pool'Range loop
-         declare
-            H : H2_Conn_Slot renames Drv.H2_Pool (I);
-         begin
-            if H.State = H2C_Unused then
-               if Free_H = 0 then
-                  Free_H := I;
-               end if;
-            elsif H.State in H2C_Connecting | H2C_TLS_Handshaking | H2C_Open
-              and then Same_Host_Port_TLS
-                         (H.Host, H.Port, H.Use_TLS, H.CA_File, H.CA_Len,
-                          Req.Host, Req.Port, Use_TLS, CA_File, CA_File'Length)
-              and then H.Next_Stream_ID < HTTP2.Types.Stream_ID'Last - 4
-            then
-               for J in H.Streams'Range loop
-                  if not H.Streams (J).Active then
-                     H_Idx  := I;
-                     S_Idx  := J;
-                     Reused := True;
-                     exit;
-                  end if;
-               end loop;
-               exit when H_Idx /= 0;
-            elsif H.State = H2C_Open
-              and then H2_Active_Stream_Count (H) = 0
-              and then H.Last_Used < Oldest
-            then
-               Oldest  := H.Last_Used;
-               Evict_H := I;
-            end if;
-         end;
-      end loop;
-
-      if H_Idx = 0 then
-         if Free_H /= 0 then
-            H_Idx := Free_H;
-         elsif Evict_H /= 0 then
-            H2_Close_Conn_Transport (Drv, Drv.H2_Pool (Evict_H));
-            H_Idx := Evict_H;
-         else
-            return;
-         end if;
-         S_Idx := 1;
+      H2_Select_Pool_Slot
+        (H2_Pool   => Drv.H2_Pool,
+         Body_Pool => Drv.Body_Pool,
+         Host      => Req.Host,
+         Port      => Req.Port,
+         Use_TLS   => Use_TLS,
+         CA_File   => CA_File,
+         Found     => Found,
+         H_Idx     => H_Idx,
+         S_Idx     => S_Idx,
+         Reused    => Reused);
+      if not Found then
+         return;
       end if;
 
       if Req_Body_Len > 0 then
          if Req_Body_Idx > 0 then
-            Own_Idx      := Req_Body_Idx;
-            Req_Body_Idx := 0;
+            Own_Idx := Req_Body_Idx;
          else
-            Alloc_Body_Buf (Drv, Own_Idx);
+            H2_Pool_Machine.Alloc_Body_Buf (Drv.Body_Pool, Own_Idx);
             if Own_Idx = 0 then
                return;
             end if;
             for I in 1 .. Req_Body_Len loop
                Drv.Body_Pool (Own_Idx).Data (I) :=
-                 Req_Body (Req_Body'First + I - 1);
+                 Req_Body (Req_Body'First + (I - 1));
             end loop;
          end if;
       end if;
 
-      declare
-         H  : H2_Conn_Slot renames Drv.H2_Pool (H_Idx);
-         St : H2_Stream_Entry renames H.Streams (S_Idx);
-      begin
-         St.Active        := True;
-         St.Queued        := True;
-         St.H2_Stream     := 1;
-         St.HTTP_Conn     := HTTP_Conn;
-         St.Req_Stream_ID := Stream_ID;
-         St.Request_Tag   := Request_Tag;
-         St.Head_Only     := Head_Only;
-         St.Reused_Conn   := Reused;
-         St.Got_Headers   := False;
-         St.Interim_Count := 0;
-         St.Req           := Req;
-         St.Req_Body_Idx  := Own_Idx;
-         St.Req_Body_Len  := Req_Body_Len;
-         St.Resp_Head     := Empty_Response_Head;
-         St.Resp_Body_Idx := 0;
-         St.Resp_Body_Len := 0;
-         St.Deadline      := Clock + Milliseconds (Timeout_Ms);
+      Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+      H2_Pool_Machine.Init_Stream_Slot
+        (H             => Drv.H2_Pool (H_Idx).Core,
+         S_Idx         => S_Idx,
+         HTTP_Conn     => HTTP_Conn,
+         Req_Stream_ID => Stream_ID,
+         Request_Tag   => Request_Tag,
+         Head_Only     => Head_Only,
+         Reused_Conn   => Reused,
+         Req           => Req,
+         Req_Body_Idx  => Own_Idx,
+         Req_Body_Len  => Req_Body_Len,
+         Deadline_Ms   => Server_Logic.Compute_Deadline_Ms
+                            (Now_Ms, Timeout_Ms));
+      pragma Assert
+        (for all I in Drv.H2_Pool'Range => H2_Slot_Valid (Drv.H2_Pool (I)));
 
-         if Reused then
+      if Reused then
+         if Drv.H2_Reuse_Cnt < Natural'Last then
             Drv.H2_Reuse_Cnt := Drv.H2_Reuse_Cnt + 1;
-            if H.State = H2C_Open then
-               H2_Queue_Stream_Request (Drv, H_Idx, S_Idx, Queue_OK);
-               if not Queue_OK then
-                  --  Connection may have gone stale; reply already enqueued
-                  --  or fall through as accepted so caller receives outcome.
-                  Accepted := True;
-                  return;
-               end if;
+         end if;
+         if Drv.H2_Pool (H_Idx).Core.State = H2C_Open then
+            Now_S := POSIX.Current_Monotonic_Seconds;
+            H2_Pool_Machine.Queue_Stream_Request
+              (H       => Drv.H2_Pool (H_Idx).Core,
+               S_Idx   => S_Idx,
+               Pool    => Drv.Body_Pool,
+               Q       => Drv.Reply_Q,
+               Now_S   => Now_S,
+               Actions => Actions);
+            H2_Apply_Actions (Drv, H_Idx, Actions, Failed);
+            if Failed then
+               Accepted := True;
+               return;
             end if;
-            Accepted := True;
-            return;
          end if;
+         Accepted := True;
+         return;
+      end if;
 
-         H.Host           := Req.Host;
-         H.Port           := Req.Port;
-         H.Use_TLS        := Use_TLS;
-         H.CA_File        := [others => ' '];
-         H.CA_Len         := CA_File'Length;
-         if CA_File'Length > 0 then
-            H.CA_File (1 .. CA_File'Length) := CA_File;
-         end if;
-         H.Addrs          := Addrs;
-         H.Addr_Idx       := 1;
-         H.FD             := POSIX.Invalid_FD;
-         H.TLS_Want_Read  := False;
-         H.TLS_Want_Write := False;
-         H.Rx_Len         := 0;
-         H.Tx_Len         := 0;
-         H.Tx_Sent        := 0;
-         H.Next_Stream_ID := 1;
-         H.Last_Used      := POSIX.Current_Monotonic_Seconds;
-         TLS_Client.Session.Init_Session (H.TLS_Sess);
+      Now_S := POSIX.Current_Monotonic_Seconds;
+      Init_H2_Conn_Entry
+        (H       => Drv.H2_Pool (H_Idx),
+         Host    => Req.Host,
+         Port    => Req.Port,
+         Use_TLS => Use_TLS,
+         CA_File => CA_File,
+         Now_S   => Now_S,
+         Addrs   => Addrs);
 
-         H2_Try_Connect_Next (Drv, H_Idx, Started);
-         if not Started then
-            Invalidate_DNS (Drv, H.Host);
-            H2_Close_Conn_Transport (Drv, H);
-            return;
-         end if;
-      end;
+      H2_Try_Connect_Next (Drv, H_Idx, Started);
+      if not Started then
+         Invalidate_DNS (Drv.DNS_Cache, Drv.H2_Pool (H_Idx).Core.Host);
+         Reset_H2_Conn_Entry (Drv.H2_Pool (H_Idx), Drv.Body_Pool);
+         return;
+      end if;
 
       Accepted := True;
    end H2_Submit_To_Pool;
@@ -2625,20 +2618,24 @@ is
    --  Public Driver Lifecycle
    --  ========================================================================
 
-   procedure Initialize
-     (Drv             : out Driver_Access;
-      DNS_TTL_Seconds : Positive :=
-        HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S)
+   procedure Initialize_State
+     (Drv             : in out Driver_State;
+      DNS_TTL_Seconds : Positive)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Post   => State_Valid (Drv);
+
+   procedure Initialize_State
+     (Drv             : in out Driver_State;
+      DNS_TTL_Seconds : Positive)
    is
       DNS_Cfg  : constant DNS_Resolver.Client.Resolver_Config :=
         (UDP_Timeout_Ms    => 750,
          TCP_Timeout_Ms    => 3_000,
          Max_UDP_Retries   => 1,
          Recursion_Desired => True);
-      Seed_Buf : PG_Wire.Types.Octet_Array (1 .. 2) := [others => 0];
+      Seed_Buf : PG_Wire.Types.Octet_Array (1 .. 2);
       Rand_OK  : Boolean;
    begin
-      Drv := new Driver_State;
       Drv.DNS_TTL_S := DNS_TTL_Seconds;
       DNS_Cache_Table.Initialize (Drv.DNS_Cache);
       DNS_Resolver.Client.Initialize (Drv.DNS_State, DNS_Cfg);
@@ -2656,34 +2653,58 @@ is
          Drv.Body_Pool (I).In_Use := False;
       end loop;
       for I in Drv.Slots'Range loop
+         pragma Loop_Invariant
+           (for all K in Drv.Slots'First .. I - 1 =>
+              Outbound_Slot_Valid (Drv.Slots (K)));
          TLS_Client.Session.Init_Session (Drv.Slots (I).TLS_Sess);
+         declare
+            Init_St : Client_Status;
+         begin
+            HTTP_Client.Session.Initialize
+              (Drv.Slots (I).Exch, Proto_HTTP_1_1, Init_St);
+            pragma Unreferenced (Init_St);
+         end;
          Drv.Slots (I).State         := Slot_Unused;
+         Drv.Slots (I).Use_TLS       := False;
+         Drv.Slots (I).Tx_Len        := 0;
+         Drv.Slots (I).Tx_Sent       := 0;
          Drv.Slots (I).FD            := POSIX.Invalid_FD;
          Drv.Slots (I).Req_Body_Idx  := 0;
          Drv.Slots (I).Resp_Body_Idx := 0;
          for QT in DNS_Resolver.Types.Query_Type loop
-            Drv.Slots (I).DNS_Sub (QT).State  := Sub_Idle;
-            Drv.Slots (I).DNS_Sub (QT).TCP_FD := POSIX.Invalid_FD;
+            Drv.Slots (I).DNS_TCP_FDs (QT) := POSIX.Invalid_FD;
          end loop;
       end loop;
       for I in Drv.Idle_Pool'Range loop
+         pragma Loop_Invariant
+           (for all K in Drv.Idle_Pool'First .. I - 1 =>
+              Idle_Entry_Valid (Drv.Idle_Pool (K)));
          TLS_Client.Session.Init_Session (Drv.Idle_Pool (I).TLS_Sess);
          Drv.Idle_Pool (I).Occupied := False;
          Drv.Idle_Pool (I).Use_TLS  := False;
          Drv.Idle_Pool (I).FD       := POSIX.Invalid_FD;
       end loop;
       for I in Drv.H2_Pool'Range loop
+         pragma Loop_Invariant
+           (for all K in Drv.H2_Pool'First .. I - 1 =>
+              H2_Slot_Valid (Drv.H2_Pool (K)));
          TLS_Client.Session.Init_Session (Drv.H2_Pool (I).TLS_Sess);
-         Drv.H2_Pool (I).State := H2C_Unused;
-         Drv.H2_Pool (I).FD    := POSIX.Invalid_FD;
-         for J in Drv.H2_Pool (I).Streams'Range loop
-            Drv.H2_Pool (I).Streams (J).Req_Body_Idx  := 0;
-            Drv.H2_Pool (I).Streams (J).Resp_Body_Idx := 0;
-         end loop;
+         Drv.H2_Pool (I).FD := POSIX.Invalid_FD;
+         H2_Pool_Machine.Reset_Conn_Core (Drv.H2_Pool (I).Core, Drv.Body_Pool);
       end loop;
-      Drv.H2_Reuse_Cnt := 0;
-      Drv.Reply_Head   := 1;
-      Drv.Reply_Count  := 0;
+      Drv.H2_Reuse_Cnt  := 0;
+      Drv.Reply_Q.Head  := 1;
+      Drv.Reply_Q.Count := 0;
+   end Initialize_State;
+
+   procedure Initialize
+     (Drv             : out Driver_Access;
+      DNS_TTL_Seconds : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_DNS_TTL_S)
+   is
+   begin
+      Drv := new Driver_State;
+      Initialize_State (Drv.all, DNS_TTL_Seconds);
    end Initialize;
 
    procedure Set_DNS_Server
@@ -2704,6 +2725,28 @@ is
       Set_DNS_Config (Drv, NS_List, DNS_Local.Empty_Search_Domain_List);
    end Set_DNS_Server;
 
+   procedure Set_DNS_Config_State
+     (Drv            : in out Driver_State;
+      Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List)
+     with Global => (In_Out => POSIX.OS_Runtime),
+          Pre    => DNS_Local.Search_Domains_Valid (Search_Domains)
+                    and then State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Set_DNS_Config_State
+     (Drv            : in out Driver_State;
+      Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
+      Search_Domains : HTTP2_Webserver.DNS_Local.Search_Domain_List)
+   is
+   begin
+      for N in DNS_Local.Nameserver_Index loop
+         POSIX.Close_FD (Drv.DNS_UDP_FDs (N));
+      end loop;
+      Drv.DNS_NS_List := Nameservers;
+      Drv.DNS_Search  := Search_Domains;
+   end Set_DNS_Config_State;
+
    procedure Set_DNS_Config
      (Drv            : Driver_Access;
       Nameservers    : HTTP2_Webserver.DNS_Local.Nameserver_List;
@@ -2713,33 +2756,37 @@ is
       if Drv = null then
          return;
       end if;
-      for N in DNS_Local.Nameserver_Index loop
-         POSIX.Close_FD (Drv.DNS_UDP_FDs (N));
-      end loop;
-      Drv.DNS_NS_List := Nameservers;
-      Drv.DNS_Search  := Search_Domains;
+      Set_DNS_Config_State (Drv.all, Nameservers, Search_Domains);
    end Set_DNS_Config;
 
-   function In_Flight_Count (Drv : Driver_Access) return Natural is
+   function In_Flight_Count
+     (Drv : access constant Driver_State) return Natural
+   is
       Count : Natural := 0;
    begin
       if Drv = null then
          return 0;
       end if;
       for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (Count <= I - 1);
          if Drv.Slots (I).State /= Slot_Unused then
             Count := Count + 1;
          end if;
       end loop;
       for I in Drv.H2_Pool'Range loop
-         if Drv.H2_Pool (I).State /= H2C_Unused then
-            Count := Count + H2_Active_Stream_Count (Drv.H2_Pool (I));
+         pragma Loop_Invariant
+           (Count <= Max_Slots + (I - 1) * H2_Pool_Machine.Max_H2_Streams);
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused then
+            Count := Count +
+              H2_Pool_Machine.Active_Stream_Count (Drv.H2_Pool (I).Core);
          end if;
       end loop;
       return Count;
    end In_Flight_Count;
 
-   function DNS_Cache_Count (Drv : Driver_Access) return Natural is
+   function DNS_Cache_Count
+     (Drv : access constant Driver_State) return Natural
+   is
    begin
       if Drv = null then
          return 0;
@@ -2747,21 +2794,26 @@ is
       return DNS_Cache_Table.Active_Count (Drv.DNS_Cache);
    end DNS_Cache_Count;
 
-   function H2_Pool_Active_Count (Drv : Driver_Access) return Natural is
+   function H2_Pool_Active_Count
+     (Drv : access constant Driver_State) return Natural
+   is
       Cnt : Natural := 0;
    begin
       if Drv = null then
          return 0;
       end if;
       for I in Drv.H2_Pool'Range loop
-         if Drv.H2_Pool (I).State /= H2C_Unused then
+         pragma Loop_Invariant (Cnt <= I - 1);
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused then
             Cnt := Cnt + 1;
          end if;
       end loop;
       return Cnt;
    end H2_Pool_Active_Count;
 
-   function H2_Pool_Reuse_Count (Drv : Driver_Access) return Natural is
+   function H2_Pool_Reuse_Count
+     (Drv : access constant Driver_State) return Natural
+   is
    begin
       if Drv = null then
          return 0;
@@ -2769,13 +2821,16 @@ is
       return Drv.H2_Reuse_Cnt;
    end H2_Pool_Reuse_Count;
 
-   function Idle_Pool_Count (Drv : Driver_Access) return Natural is
+   function Idle_Pool_Count
+     (Drv : access constant Driver_State) return Natural
+   is
       Cnt : Natural := 0;
    begin
       if Drv = null then
          return 0;
       end if;
       for I in Drv.Idle_Pool'Range loop
+         pragma Loop_Invariant (Cnt <= I - 1);
          if Drv.Idle_Pool (I).Occupied then
             Cnt := Cnt + 1;
          end if;
@@ -2783,28 +2838,212 @@ is
       return Cnt;
    end Idle_Pool_Count;
 
-   procedure Submit_Request
-     (Drv          : Driver_Access;
-      HTTP_Conn    : Positive;
-      Stream_ID    : HTTP2.Types.Non_Zero_Stream_ID;
-      Request_Tag  : Request_Tag_Type;
-      Head_Only    : Boolean;
-      Req          : HTTP_Client.Types.Request_Spec;
-      Req_Body     : HTTP2.Types.Octet_Array;
-      Req_Body_Len : Natural;
-      Proto_Pref   : Outbound_Protocol_Pref := Prefer_Auto_ALPN;
-      Timeout_Ms   : Positive :=
-        HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
-      CA_File      : String := "";
-      Parent_Trace : HTTP2_Webserver.Traceparent.Trace_Context :=
-        HTTP2_Webserver.Traceparent.Empty_Trace_Context;
-      Accepted     : out Boolean)
+   procedure Init_Slot_For_DNS
+     (S           : in out Outbound_Slot;
+      HTTP_Conn   : Positive;
+      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag : Request_Tag_Type;
+      Head_Only   : Boolean;
+      Out_Req     : Request_Spec;
+      Body_Idx    : Body_Pool_Index;
+      Body_Len    : Outbound_Body_Len_Type;
+      Proto_Pref  : Outbound_Protocol_Pref;
+      CA_File     : String;
+      Deadline_Ms : Unsigned_64;
+      Timeout_Ms  : Positive;
+      Use_H2      : Boolean;
+      Cands       : DNS_Local.Candidate_Name_List)
+     with Global => null,
+          Pre    => Outbound_Slot_Valid (S)
+                    and then CA_File'Length <= Max_CA_Len,
+          Post   => Outbound_Slot_Valid (S);
+
+   procedure Init_Slot_For_DNS
+     (S           : in out Outbound_Slot;
+      HTTP_Conn   : Positive;
+      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag : Request_Tag_Type;
+      Head_Only   : Boolean;
+      Out_Req     : Request_Spec;
+      Body_Idx    : Body_Pool_Index;
+      Body_Len    : Outbound_Body_Len_Type;
+      Proto_Pref  : Outbound_Protocol_Pref;
+      CA_File     : String;
+      Deadline_Ms : Unsigned_64;
+      Timeout_Ms  : Positive;
+      Use_H2      : Boolean;
+      Cands       : DNS_Local.Candidate_Name_List)
+   is
+   begin
+      TLS_Client.Session.Init_Session (S.TLS_Sess);
+      S.State            := Slot_Resolving_DNS;
+      S.HTTP_Conn        := HTTP_Conn;
+      S.Stream_ID        := Stream_ID;
+      S.Request_Tag      := Request_Tag;
+      S.Head_Only        := Head_Only;
+      S.Addrs            := POSIX.Empty_DNS_List;
+      S.Addr_Idx         := 1;
+      S.FD               := POSIX.Invalid_FD;
+      S.Use_TLS          := (Out_Req.Scheme = Scheme_HTTPS);
+      S.TLS_Want_Read    := False;
+      S.TLS_Want_Write   := False;
+      S.Req              := Out_Req;
+      S.Req_Body_Idx     := Body_Idx;
+      S.Req_Body_Len     := Body_Len;
+      S.Resp_Body_Idx    := 0;
+      S.Resp_Body_Len    := 0;
+      S.Proto_Pref       := Proto_Pref;
+      S.CA_File          := [others => ' '];
+      S.CA_Len           := CA_File'Length;
+      if CA_File'Length > 0 then
+         S.CA_File (1 .. CA_File'Length) := CA_File;
+      end if;
+      S.Deadline_Ms      := Deadline_Ms;
+      S.Timeout_Ms       := Timeout_Ms;
+      S.Reused_Idle_Conn := False;
+      S.Use_H2_After_DNS := Use_H2;
+      DNS_Coordinator.Init_Job (S.DNS_Job, Cands);
+   end Init_Slot_For_DNS;
+
+   procedure Init_Slot_For_Connect
+     (S           : in out Outbound_Slot;
+      HTTP_Conn   : Positive;
+      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag : Request_Tag_Type;
+      Head_Only   : Boolean;
+      Addrs       : POSIX.DNS_Address_List;
+      Out_Req     : Request_Spec;
+      Body_Idx    : Body_Pool_Index;
+      Body_Len    : Outbound_Body_Len_Type;
+      Proto_Pref  : Outbound_Protocol_Pref;
+      CA_File     : String;
+      Deadline_Ms : Unsigned_64)
+     with Global => null,
+          Pre    => Outbound_Slot_Valid (S)
+                    and then S.State = Slot_Unused
+                    and then CA_File'Length <= Max_CA_Len,
+          Post   => Outbound_Slot_Valid (S)
+                    and then S.State = Slot_Unused
+                    and then TLS_Client.Session.State (S.TLS_Sess) =
+                               TLS_Client.Types.State_Closed;
+
+   procedure Init_Slot_For_Connect
+     (S           : in out Outbound_Slot;
+      HTTP_Conn   : Positive;
+      Stream_ID   : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag : Request_Tag_Type;
+      Head_Only   : Boolean;
+      Addrs       : POSIX.DNS_Address_List;
+      Out_Req     : Request_Spec;
+      Body_Idx    : Body_Pool_Index;
+      Body_Len    : Outbound_Body_Len_Type;
+      Proto_Pref  : Outbound_Protocol_Pref;
+      CA_File     : String;
+      Deadline_Ms : Unsigned_64)
+   is
+   begin
+      TLS_Client.Session.Init_Session (S.TLS_Sess);
+      S.HTTP_Conn        := HTTP_Conn;
+      S.Stream_ID        := Stream_ID;
+      S.Request_Tag      := Request_Tag;
+      S.Head_Only        := Head_Only;
+      S.Addrs            := Addrs;
+      S.Addr_Idx         := 1;
+      S.FD               := POSIX.Invalid_FD;
+      S.Use_TLS          := (Out_Req.Scheme = Scheme_HTTPS);
+      S.TLS_Want_Read    := False;
+      S.TLS_Want_Write   := False;
+      S.Req              := Out_Req;
+      S.Req_Body_Idx     := Body_Idx;
+      S.Req_Body_Len     := Body_Len;
+      S.Resp_Body_Idx    := 0;
+      S.Resp_Body_Len    := 0;
+      S.Proto_Pref       := Proto_Pref;
+      S.CA_File          := [others => ' '];
+      S.CA_Len           := CA_File'Length;
+      if CA_File'Length > 0 then
+         S.CA_File (1 .. CA_File'Length) := CA_File;
+      end if;
+      S.Deadline_Ms      := Deadline_Ms;
+      S.Reused_Idle_Conn := False;
+   end Init_Slot_For_Connect;
+
+   procedure Submit_Request_State
+     (Drv               : in out Driver_State;
+      HTTP_Conn         : Positive;
+      Stream_ID         : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag       : Request_Tag_Type;
+      Head_Only         : Boolean;
+      Req               : HTTP_Client.Types.Request_Spec;
+      Req_Body          : HTTP2.Types.Octet_Array;
+      Req_Body_Len      : Natural;
+      Proto_Pref        : Outbound_Protocol_Pref;
+      Timeout_Ms        : Positive;
+      CA_File           : String;
+      Parent_Trace      : HTTP2_Webserver.Traceparent.Trace_Context;
+      Accepted          : out Boolean;
+      Parent_Tracestate : HTTP2_Webserver.Traceparent.Bounded_Tracestate)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv) and then Req_Body_Len <= Req_Body'Length,
+          Post   => State_Valid (Drv);
+
+   procedure Attach_Idle_Conn_To_Slot
+     (S        : in out Outbound_Slot;
+      Idle_FD  : POSIX.FD_Type;
+      Idle_TLS : TLS_Client.Session.Client_Session)
+     with Global => null,
+          Pre    => Outbound_Slot_Valid (S)
+                    and then TLS_Client.Session.Valid_Session (Idle_TLS)
+                    and then (if S.Use_TLS then
+                                TLS_Client.Session.State (Idle_TLS) =
+                                  TLS_Client.Types.State_Established),
+          Post   => S.Tx_Sent <= S.Tx_Len
+                    and then TLS_Client.Session.Valid_Session (S.TLS_Sess)
+                    and then HTTP_Client.Session.Exchange_Valid (S.Exch)
+                    and then (if S.Use_TLS then
+                                TLS_Client.Session.State (S.TLS_Sess) =
+                                  TLS_Client.Types.State_Established
+                              else
+                                TLS_Client.Session.State (S.TLS_Sess) =
+                                  TLS_Client.Types.State_Closed);
+
+   procedure Attach_Idle_Conn_To_Slot
+     (S        : in out Outbound_Slot;
+      Idle_FD  : POSIX.FD_Type;
+      Idle_TLS : TLS_Client.Session.Client_Session)
+   is
+   begin
+      S.FD := Idle_FD;
+      if S.Use_TLS then
+         S.TLS_Sess := Idle_TLS;
+      end if;
+      S.Reused_Idle_Conn := True;
+   end Attach_Idle_Conn_To_Slot;
+
+   procedure Submit_Request_State
+     (Drv               : in out Driver_State;
+      HTTP_Conn         : Positive;
+      Stream_ID         : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag       : Request_Tag_Type;
+      Head_Only         : Boolean;
+      Req               : HTTP_Client.Types.Request_Spec;
+      Req_Body          : HTTP2.Types.Octet_Array;
+      Req_Body_Len      : Natural;
+      Proto_Pref        : Outbound_Protocol_Pref;
+      Timeout_Ms        : Positive;
+      CA_File           : String;
+      Parent_Trace      : HTTP2_Webserver.Traceparent.Trace_Context;
+      Accepted          : out Boolean;
+      Parent_Tracestate : HTTP2_Webserver.Traceparent.Bounded_Tracestate)
    is
       Out_Req   : Request_Spec := Req;
       Free_Idx  : Natural := 0;
       DNS_Key   : TTL_Cache.Types.Cache_Key;
       Key_OK    : Boolean;
       Now_Sec   : Integer_64;
+      Now_Ms    : Unsigned_64;
       Addrs     : POSIX.DNS_Address_List := POSIX.Empty_DNS_List;
       Look_Stat : TTL_Cache.Types.Lookup_Status;
       Res_OK    : Boolean;
@@ -2812,9 +3051,7 @@ is
       Use_H2    : Boolean := (Proto_Pref = Force_HTTP_2);
    begin
       Accepted := False;
-      if Drv = null
-        or else not Is_Valid_Request (Out_Req)
-        or else Req_Body_Len > Req_Body'Length
+      if not Is_Valid_Request (Out_Req)
         or else Req_Body_Len >
           HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes
         or else Out_Req.Body_Len /= Req_Body_Len
@@ -2823,28 +3060,37 @@ is
          return;
       end if;
 
-      --  Propagate W3C traceparent with a freshly generated span-id from
-      --  /dev/urandom while preserving trace-id and trace-flags.
-      if Traceparent.Is_Valid_Context (Parent_Trace)
-        and then not Has_Header (Out_Req.Headers, "traceparent")
-      then
+      --  Propagate W3C traceparent (child span from /dev/urandom) and
+      --  forward tracestate unchanged when Parent_Trace is valid.
+      if Traceparent.Is_Valid_Context (Parent_Trace) then
          declare
-            Rand_Raw    : PG_Wire.Types.Octet_Array
-              (1 .. Traceparent.Span_ID_Bytes_Len) := [others => 0];
-            Span_Bytes  : Traceparent.Span_ID_Bytes := [others => 0];
-            Rand_OK     : Boolean;
-            Child_Trace : Traceparent.Trace_Context;
-            Inj_OK      : Boolean;
+            Span_Bytes : Traceparent.Span_ID_Bytes := [others => 0];
+            Rand_OK    : Boolean := False;
+            TP_OK      : Boolean;
+            TS_OK      : Boolean;
          begin
-            POSIX.Read_Random_Bytes (Rand_Raw, Rand_OK);
-            if Rand_OK then
-               for I in 1 .. Traceparent.Span_ID_Bytes_Len loop
-                  Span_Bytes (I) := HTTP2.Types.Octet (Rand_Raw (I));
-               end loop;
-               Traceparent.Make_Child (Parent_Trace, Span_Bytes, Child_Trace);
-               Traceparent.Inject_Header (Out_Req, Child_Trace, Inj_OK);
-               pragma Unreferenced (Inj_OK);
+            if not Has_Header (Out_Req.Headers, "traceparent") then
+               declare
+                  Rand_Raw : PG_Wire.Types.Octet_Array
+                    (1 .. Traceparent.Span_ID_Bytes_Len);
+               begin
+                  POSIX.Read_Random_Bytes (Rand_Raw, Rand_OK);
+                  if Rand_OK then
+                     for I in 1 .. Traceparent.Span_ID_Bytes_Len loop
+                        Span_Bytes (I) := HTTP2.Types.Octet (Rand_Raw (I));
+                     end loop;
+                  end if;
+               end;
             end if;
+            Prepare_Outbound_Trace
+              (Req               => Out_Req,
+               Parent_Trace      => Parent_Trace,
+               Parent_Tracestate => Parent_Tracestate,
+               Span_Entropy      => Span_Bytes,
+               Has_Entropy       => Rand_OK,
+               Traceparent_OK    => TP_OK,
+               Tracestate_OK     => TS_OK);
+            pragma Unreferenced (TP_OK, TS_OK);
          end;
       end if;
 
@@ -2854,11 +3100,12 @@ is
         and then Proto_Pref = Prefer_Auto_ALPN
       then
          for I in Drv.H2_Pool'Range loop
-            if Drv.H2_Pool (I).State = H2C_Open
+            if Drv.H2_Pool (I).Core.State = H2C_Open
               and then Same_Host_Port_TLS
-                         (Drv.H2_Pool (I).Host, Drv.H2_Pool (I).Port,
-                          Drv.H2_Pool (I).Use_TLS,
-                          Drv.H2_Pool (I).CA_File, Drv.H2_Pool (I).CA_Len,
+                         (Drv.H2_Pool (I).Core.Host, Drv.H2_Pool (I).Core.Port,
+                          Drv.H2_Pool (I).Core.Use_TLS,
+                          Drv.H2_Pool (I).Core.CA_File,
+                          Drv.H2_Pool (I).Core.CA_Len,
                           Req.Host, Req.Port, True, CA_File, CA_File'Length)
             then
                Use_H2 := True;
@@ -2899,6 +3146,7 @@ is
                --  Launch non-blocking parallel A+AAAA DNS lookup with
                --  multi-nameserver failover and /etc/resolv.conf search list.
                for I in Drv.Slots'Range loop
+                  pragma Loop_Invariant (Free_Idx = 0);
                   if Drv.Slots (I).State = Slot_Unused then
                      Free_Idx := I;
                      exit;
@@ -2909,10 +3157,10 @@ is
                end if;
 
                declare
+                  Slot_I    : constant Slot_Index := Free_Idx;
                   Cands     : DNS_Local.Candidate_Name_List;
                   Body_Idx  : Body_Pool_Index := 0;
                   DNS_Start : Boolean;
-                  S         : Outbound_Slot renames Drv.Slots (Free_Idx);
                begin
                   if Drv.DNS_NS_List.Count = 0 then
                      POSIX.Load_Resolv_Conf (Drv.DNS_NS_List, Drv.DNS_Search);
@@ -2928,50 +3176,37 @@ is
                   end if;
 
                   if Req_Body_Len > 0 then
-                     Alloc_Body_Buf (Drv, Body_Idx);
+                     H2_Pool_Machine.Alloc_Body_Buf (Drv.Body_Pool, Body_Idx);
                      if Body_Idx = 0 then
                         return;
                      end if;
                      for I in 1 .. Req_Body_Len loop
                         Drv.Body_Pool (Body_Idx).Data (I) :=
-                          Req_Body (Req_Body'First + I - 1);
+                          Req_Body (Req_Body'First + (I - 1));
                      end loop;
                   end if;
 
-                  S.State            := Slot_Resolving_DNS;
-                  S.HTTP_Conn        := HTTP_Conn;
-                  S.Stream_ID        := Stream_ID;
-                  S.Request_Tag      := Request_Tag;
-                  S.Head_Only        := Head_Only;
-                  S.Addrs            := POSIX.Empty_DNS_List;
-                  S.Addr_Idx         := 1;
-                  S.FD               := POSIX.Invalid_FD;
-                  S.Use_TLS          := (Req.Scheme = Scheme_HTTPS);
-                  S.TLS_Want_Read    := False;
-                  S.TLS_Want_Write   := False;
-                  S.Req              := Out_Req;
-                  S.Req_Body_Idx     := Body_Idx;
-                  S.Req_Body_Len     := Req_Body_Len;
-                  S.Resp_Body_Idx    := 0;
-                  S.Resp_Body_Len    := 0;
-                  S.Proto_Pref       := Proto_Pref;
-                  S.CA_File          := [others => ' '];
-                  S.CA_Len           := CA_File'Length;
-                  if CA_File'Length > 0 then
-                     S.CA_File (1 .. CA_File'Length) := CA_File;
-                  end if;
-                  S.Deadline         := Clock + Milliseconds (Timeout_Ms);
-                  S.Timeout_Ms       := Timeout_Ms;
-                  S.Reused_Idle_Conn := False;
-                  S.Use_H2_After_DNS := Use_H2;
-                  S.DNS_Cands        := Cands;
-                  S.DNS_Cand_Idx     := 1;
-                  S.DNS_NS_Idx       := 1;
-                  TLS_Client.Session.Init_Session (S.TLS_Sess);
+                  Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+                  Init_Slot_For_DNS
+                    (S           => Drv.Slots (Slot_I),
+                     HTTP_Conn   => HTTP_Conn,
+                     Stream_ID   => Stream_ID,
+                     Request_Tag => Request_Tag,
+                     Head_Only   => Head_Only,
+                     Out_Req     => Out_Req,
+                     Body_Idx    => Body_Idx,
+                     Body_Len    => Req_Body_Len,
+                     Proto_Pref  => Proto_Pref,
+                     CA_File     => CA_File,
+                     Deadline_Ms =>
+                       Server_Logic.Compute_Deadline_Ms (Now_Ms, Timeout_Ms),
+                     Timeout_Ms  => Timeout_Ms,
+                     Use_H2      => Use_H2,
+                     Cands       => Cands);
 
-                  Start_Slot_DNS_Attempt (Drv, Free_Idx, DNS_Start);
+                  Start_Slot_DNS_Attempt (Drv, Slot_I, DNS_Start);
                   if not DNS_Start then
-                     Close_Slot (Drv, S);
+                     Close_Slot (Drv, Slot_I);
                      return;
                   end if;
                   Accepted := True;
@@ -2982,28 +3217,25 @@ is
       end;
 
       if Use_H2 then
-         declare
-            No_Idx : Body_Pool_Index := 0;
-         begin
-            H2_Submit_To_Pool
-              (Drv          => Drv,
-               HTTP_Conn    => HTTP_Conn,
-               Stream_ID    => Stream_ID,
-               Request_Tag  => Request_Tag,
-               Head_Only    => Head_Only,
-               Addrs        => Addrs,
-               Req          => Out_Req,
-               Req_Body     => Req_Body,
-               Req_Body_Len => Req_Body_Len,
-               Req_Body_Idx => No_Idx,
-               Timeout_Ms   => Timeout_Ms,
-               CA_File      => CA_File,
-               Accepted     => Accepted);
-         end;
+         H2_Submit_To_Pool
+           (Drv          => Drv,
+            HTTP_Conn    => HTTP_Conn,
+            Stream_ID    => Stream_ID,
+            Request_Tag  => Request_Tag,
+            Head_Only    => Head_Only,
+            Addrs        => Addrs,
+            Req          => Out_Req,
+            Req_Body     => Req_Body,
+            Req_Body_Len => Req_Body_Len,
+            Req_Body_Idx => 0,
+            Timeout_Ms   => Timeout_Ms,
+            CA_File      => CA_File,
+            Accepted     => Accepted);
          return;
       end if;
 
       for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (Free_Idx = 0);
          if Drv.Slots (I).State = Slot_Unused then
             Free_Idx := I;
             exit;
@@ -3014,139 +3246,243 @@ is
       end if;
 
       declare
-         S        : Outbound_Slot renames Drv.Slots (Free_Idx);
+         Slot_I   : constant Slot_Index := Free_Idx;
          Body_Idx : Body_Pool_Index := 0;
       begin
          if Req_Body_Len > 0 then
-            Alloc_Body_Buf (Drv, Body_Idx);
+            H2_Pool_Machine.Alloc_Body_Buf (Drv.Body_Pool, Body_Idx);
             if Body_Idx = 0 then
                return;
             end if;
             for I in 1 .. Req_Body_Len loop
                Drv.Body_Pool (Body_Idx).Data (I) :=
-                 Req_Body (Req_Body'First + I - 1);
+                 Req_Body (Req_Body'First + (I - 1));
             end loop;
          end if;
 
-         S.HTTP_Conn      := HTTP_Conn;
-         S.Stream_ID      := Stream_ID;
-         S.Request_Tag    := Request_Tag;
-         S.Head_Only      := Head_Only;
-         S.Addrs          := Addrs;
-         S.Addr_Idx       := 1;
-         S.FD             := POSIX.Invalid_FD;
-         S.Use_TLS        := (Req.Scheme = Scheme_HTTPS);
-         S.TLS_Want_Read  := False;
-         S.TLS_Want_Write := False;
-         S.Req            := Out_Req;
-         S.Req_Body_Idx   := Body_Idx;
-         S.Req_Body_Len   := Req_Body_Len;
-         S.Resp_Body_Idx  := 0;
-         S.Resp_Body_Len  := 0;
-         S.Proto_Pref     := Proto_Pref;
-         S.CA_File        := [others => ' '];
-         S.CA_Len         := CA_File'Length;
-         if CA_File'Length > 0 then
-            S.CA_File (1 .. CA_File'Length) := CA_File;
-         end if;
-         S.Deadline         := Clock + Milliseconds (Timeout_Ms);
-         S.Reused_Idle_Conn := False;
-         TLS_Client.Session.Init_Session (S.TLS_Sess);
+         Now_Ms := Unsigned_64 (POSIX.Current_Monotonic_Ms);
+         Init_Slot_For_Connect
+           (S           => Drv.Slots (Slot_I),
+            HTTP_Conn   => HTTP_Conn,
+            Stream_ID   => Stream_ID,
+            Request_Tag => Request_Tag,
+            Head_Only   => Head_Only,
+            Addrs       => Addrs,
+            Out_Req     => Out_Req,
+            Body_Idx    => Body_Idx,
+            Body_Len    => Req_Body_Len,
+            Proto_Pref  => Proto_Pref,
+            CA_File     => CA_File,
+            Deadline_Ms =>
+              Server_Logic.Compute_Deadline_Ms (Now_Ms, Timeout_Ms));
 
          --  Try persistent HTTP/1.1 keep-alive pool (both cleartext and TLS).
          declare
             Idle_FD    : POSIX.FD_Type;
             Idle_TLS   : TLS_Client.Session.Client_Session;
             Found_Idle : Boolean;
+            P_Host     : constant Bounded_Host := Drv.Slots (Slot_I).Req.Host;
+            P_Port     : constant Port_Number := Drv.Slots (Slot_I).Req.Port;
+            P_TLS      : constant Boolean := Drv.Slots (Slot_I).Use_TLS;
+            P_CA       : constant String := Drv.Slots (Slot_I).CA_File;
+            P_CAL      : constant CA_Len_Type := Drv.Slots (Slot_I).CA_Len;
          begin
             Pop_Idle_Conn
-              (Drv, S.Req.Host, S.Req.Port, S.Use_TLS,
-               S.CA_File, S.CA_Len, Idle_FD, Idle_TLS, Found_Idle);
+              (Drv.Idle_Pool, P_Host, P_Port, P_TLS, P_CA, P_CAL,
+               Idle_FD, Idle_TLS, Found_Idle);
             if Found_Idle then
-               S.FD := Idle_FD;
-               if S.Use_TLS then
-                  S.TLS_Sess := Idle_TLS;
-               end if;
-               S.Reused_Idle_Conn := True;
-               Begin_Protocol_Exchange (Drv, Free_Idx, Proto_HTTP_1_1);
+               Attach_Idle_Conn_To_Slot
+                 (Drv.Slots (Slot_I), Idle_FD, Idle_TLS);
+               Begin_Protocol_Exchange (Drv, Slot_I, Proto_HTTP_1_1);
                Accepted := True;
                return;
             end if;
          end;
 
-         Try_Connect_Next_Endpoint (Drv, Free_Idx, Started);
+         Try_Connect_Next_Endpoint (Drv, Slot_I, Started);
          if not Started then
-            Invalidate_DNS (Drv, S.Req.Host);
-            Close_Slot (Drv, S);
+            Invalidate_DNS (Drv.DNS_Cache, Drv.Slots (Slot_I).Req.Host);
+            Close_Slot (Drv, Slot_I);
             return;
          end if;
       end;
 
       Accepted := True;
+   end Submit_Request_State;
+
+   procedure Submit_Request
+     (Drv               : Driver_Access;
+      HTTP_Conn         : Positive;
+      Stream_ID         : HTTP2.Types.Non_Zero_Stream_ID;
+      Request_Tag       : Request_Tag_Type;
+      Head_Only         : Boolean;
+      Req               : HTTP_Client.Types.Request_Spec;
+      Req_Body          : HTTP2.Types.Octet_Array;
+      Req_Body_Len      : Natural;
+      Proto_Pref        : Outbound_Protocol_Pref := Prefer_Auto_ALPN;
+      Timeout_Ms        : Positive :=
+        HTTP2_Webserver.Config.Default_Outbound_Timeout_Ms;
+      CA_File           : String := "";
+      Parent_Trace      : HTTP2_Webserver.Traceparent.Trace_Context :=
+        HTTP2_Webserver.Traceparent.Empty_Trace_Context;
+      Accepted          : out Boolean;
+      Parent_Tracestate : HTTP2_Webserver.Traceparent.Bounded_Tracestate :=
+        HTTP2_Webserver.Traceparent.Empty_Tracestate)
+   is
+   begin
+      if Drv = null then
+         Accepted := False;
+         return;
+      end if;
+      Submit_Request_State
+        (Drv.all, HTTP_Conn, Stream_ID, Request_Tag, Head_Only,
+         Req, Req_Body, Req_Body_Len, Proto_Pref, Timeout_Ms,
+         CA_File, Parent_Trace, Accepted, Parent_Tracestate);
    end Submit_Request;
+
+   procedure Cancel_For_Stream_State
+     (Drv       : in out Driver_State;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Cancel_For_Stream_State
+     (Drv       : in out Driver_State;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID)
+   is
+      Need_Tx : Boolean;
+      Failed  : Boolean;
+   begin
+      for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         if Drv.Slots (I).State /= Slot_Unused
+           and then Drv.Slots (I).HTTP_Conn = HTTP_Conn
+           and then Drv.Slots (I).Stream_ID = Stream_ID
+         then
+            Release_Slot_DNS (Drv, I);
+            Close_Slot (Drv, I);
+         end if;
+      end loop;
+      for I in Drv.H2_Pool'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         H2_Pool_Machine.Cancel_Streams
+           (H         => Drv.H2_Pool (I).Core,
+            Pool      => Drv.Body_Pool,
+            HTTP_Conn => HTTP_Conn,
+            Match_SID => True,
+            Stream_ID => Stream_ID,
+            Need_Tx   => Need_Tx);
+         if Need_Tx
+           and then Drv.H2_Pool (I).Core.State in H2C_Open | H2C_Draining
+         then
+            H2_Try_Flush_Tx (Drv, I, Failed);
+            exit when Failed;
+         end if;
+      end loop;
+   end Cancel_For_Stream_State;
+
+   procedure Cancel_For_Stream
+     (Drv       : Driver_Access;
+      HTTP_Conn : Positive;
+      Stream_ID : HTTP2.Types.Non_Zero_Stream_ID)
+   is
+   begin
+      if Drv = null then
+         return;
+      end if;
+      Cancel_For_Stream_State (Drv.all, HTTP_Conn, Stream_ID);
+   end Cancel_For_Stream;
+
+   procedure Cancel_For_HTTP_Connection_State
+     (Drv       : in out Driver_State;
+      HTTP_Conn : Positive)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Cancel_For_HTTP_Connection_State
+     (Drv       : in out Driver_State;
+      HTTP_Conn : Positive)
+   is
+      Need_Tx : Boolean;
+      Failed  : Boolean;
+   begin
+      for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         if Drv.Slots (I).State /= Slot_Unused
+           and then Drv.Slots (I).HTTP_Conn = HTTP_Conn
+         then
+            Release_Slot_DNS (Drv, I);
+            Close_Slot (Drv, I);
+         end if;
+      end loop;
+      for I in Drv.H2_Pool'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         H2_Pool_Machine.Cancel_Streams
+           (H         => Drv.H2_Pool (I).Core,
+            Pool      => Drv.Body_Pool,
+            HTTP_Conn => HTTP_Conn,
+            Match_SID => False,
+            Stream_ID => 1,
+            Need_Tx   => Need_Tx);
+         if Need_Tx
+           and then Drv.H2_Pool (I).Core.State in H2C_Open | H2C_Draining
+         then
+            H2_Try_Flush_Tx (Drv, I, Failed);
+            exit when Failed;
+         end if;
+      end loop;
+   end Cancel_For_HTTP_Connection_State;
 
    procedure Cancel_For_HTTP_Connection
      (Drv       : Driver_Access;
       HTTP_Conn : Positive)
    is
-      RST_Stat : HTTP2.Types.Protocol_Status;
-      Drain_OK : Boolean;
    begin
       if Drv = null then
          return;
       end if;
-      for I in Drv.Slots'Range loop
-         if Drv.Slots (I).State /= Slot_Unused
-           and then Drv.Slots (I).HTTP_Conn = HTTP_Conn
-         then
-            Release_Slot_DNS (Drv, Drv.Slots (I));
-            Close_Slot (Drv, Drv.Slots (I));
-         end if;
-      end loop;
-      for I in Drv.H2_Pool'Range loop
-         if Drv.H2_Pool (I).State /= H2C_Unused then
-            for J in Drv.H2_Pool (I).Streams'Range loop
-               if Drv.H2_Pool (I).Streams (J).Active
-                 and then Drv.H2_Pool (I).Streams (J).HTTP_Conn = HTTP_Conn
-               then
-                  if Drv.H2_Pool (I).State in H2C_Open | H2C_Draining
-                    and then not Drv.H2_Pool (I).Streams (J).Queued
-                  then
-                     HTTP2.Connection.Queue_RST_Stream
-                       (Drv.H2_Pool (I).Conn,
-                        Drv.H2_Pool (I).Streams (J).H2_Stream,
-                        HTTP2.Types.Err_Cancel, RST_Stat);
-                     H2_Drain_Conn_Outbound (Drv.H2_Pool (I), Drain_OK);
-                     if not HTTP2.Types.Is_OK (RST_Stat)
-                       or else not Drain_OK
-                     then
-                        null;
-                     end if;
-                  end if;
-                  Free_Body_Buf
-                    (Drv, Drv.H2_Pool (I).Streams (J).Req_Body_Idx);
-                  Free_Body_Buf
-                    (Drv, Drv.H2_Pool (I).Streams (J).Resp_Body_Idx);
-                  Drv.H2_Pool (I).Streams (J).Active := False;
-                  Drv.H2_Pool (I).Streams (J).Queued := False;
-               end if;
-            end loop;
-         end if;
-      end loop;
+      Cancel_For_HTTP_Connection_State (Drv.all, HTTP_Conn);
    end Cancel_For_HTTP_Connection;
 
-   procedure Take_Completed_Reply
-     (Drv   : Driver_Access;
+   procedure Take_Completed_Reply_State
+     (Drv   : in out Driver_State;
+      Found : out Boolean;
+      Reply : out Completed_HTTP_Reply)
+     with Global => null,
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Take_Completed_Reply_State
+     (Drv   : in out Driver_State;
       Found : out Boolean;
       Reply : out Completed_HTTP_Reply)
    is
    begin
       Found := False;
-      if Drv = null or else Drv.Reply_Count = 0 then
+      Reply :=
+        (HTTP_Conn     => 1,
+         Stream_ID     => 1,
+         Request_Tag   => 0,
+         Head_Only     => False,
+         Outcome       =>
+           (Succeeded  => False,
+            Timed_Out  => False,
+            Client_Err => Status_OK,
+            Resp_Head  => Empty_Response_Head),
+         Resp_Body     => [others => 0],
+         Resp_Body_Len => 0);
+      if Drv.Reply_Q.Count = 0 then
          return;
       end if;
       declare
-         Q : Queued_HTTP_Reply renames Drv.Replies (Drv.Reply_Head);
+         H : constant Positive := Drv.Reply_Q.Head;
+         Q : Queued_HTTP_Reply renames Drv.Reply_Q.Replies (H);
       begin
          Reply.HTTP_Conn     := Q.Meta.HTTP_Conn;
          Reply.Stream_ID     := Q.Meta.Stream_ID;
@@ -3154,57 +3490,118 @@ is
          Reply.Head_Only     := Q.Meta.Head_Only;
          Reply.Outcome       := Q.Meta.Outcome;
          Reply.Resp_Body_Len := Q.Meta.Resp_Body_Len;
-         if Q.Meta.Resp_Body_Len > 0 and then Q.Resp_Body_Idx > 0 then
+         if Q.Meta.Resp_Body_Len > 0
+           and then Q.Meta.Resp_Body_Len <= Reply.Resp_Body'Length
+           and then Q.Resp_Body_Idx > 0
+         then
             for I in 1 .. Q.Meta.Resp_Body_Len loop
                Reply.Resp_Body (I) :=
                  Drv.Body_Pool (Q.Resp_Body_Idx).Data (I);
             end loop;
          end if;
-         Free_Body_Buf (Drv, Q.Resp_Body_Idx);
       end;
-      Drv.Reply_Head  := (Drv.Reply_Head mod Max_Reply_Cap) + 1;
-      Drv.Reply_Count := Drv.Reply_Count - 1;
-      Found           := True;
-   end Take_Completed_Reply;
+      H2_Pool_Machine.Consume_Completed_Reply (Drv.Reply_Q, Drv.Body_Pool);
+      Found := True;
+   end Take_Completed_Reply_State;
 
-   procedure Peek_Completed_Reply
-     (Drv      : Driver_Access;
-      Found    : out Boolean;
-      Reply    : out Completed_HTTP_Reply_Access;
-      Body_Buf : out Body_Bytes_Access)
+   procedure Take_Completed_Reply
+     (Drv   : Driver_Access;
+      Found : out Boolean;
+      Reply : out Completed_HTTP_Reply)
    is
    begin
-      if Drv = null or else Drv.Reply_Count = 0 then
-         Found    := False;
-         Reply    := null;
-         Body_Buf := null;
+      if Drv = null then
+         Found := False;
+         Reply :=
+           (HTTP_Conn     => 1,
+            Stream_ID     => 1,
+            Request_Tag   => 0,
+            Head_Only     => False,
+            Outcome       =>
+              (Succeeded  => False,
+               Timed_Out  => False,
+               Client_Err => Status_OK,
+               Resp_Head  => Empty_Response_Head),
+            Resp_Body     => [others => 0],
+            Resp_Body_Len => 0);
+         return;
+      end if;
+      Take_Completed_Reply_State (Drv.all, Found, Reply);
+   end Take_Completed_Reply;
+
+   procedure Peek_Completed_Reply_Meta
+     (Drv       : access constant Driver_State;
+      Found     : out Boolean;
+      Reply     : out Completed_HTTP_Reply_Meta;
+      Has_Bytes : out Boolean)
+   is
+   begin
+      Reply :=
+        (HTTP_Conn     => 1,
+         Stream_ID     => 1,
+         Request_Tag   => 0,
+         Head_Only     => False,
+         Outcome       =>
+           (Succeeded  => False,
+            Timed_Out  => False,
+            Client_Err => Status_OK,
+            Resp_Head  => Empty_Response_Head),
+         Resp_Body_Len => 0);
+      if Drv = null or else Drv.Reply_Q.Count = 0 then
+         Found     := False;
+         Has_Bytes := False;
          return;
       end if;
       declare
-         Q : Queued_HTTP_Reply renames Drv.Replies (Drv.Reply_Head);
+         H : constant Positive := Drv.Reply_Q.Head;
+         Q : Queued_HTTP_Reply renames Drv.Reply_Q.Replies (H);
       begin
-         Reply := Q.Meta'Access;
-         if Q.Meta.Resp_Body_Len > 0 and then Q.Resp_Body_Idx > 0 then
-            Body_Buf := Drv.Body_Pool (Q.Resp_Body_Idx).Data'Access;
-         else
-            Body_Buf := null;
-         end if;
+         Reply     := Q.Meta;
+         Has_Bytes := (Q.Meta.Resp_Body_Len > 0 and then Q.Resp_Body_Idx > 0);
       end;
       Found := True;
-   end Peek_Completed_Reply;
+   end Peek_Completed_Reply_Meta;
+
+   function Peek_Completed_Reply_Bytes
+     (Drv : access constant Driver_State)
+      return access constant Outbound_Body_Buffer
+   is
+   begin
+      if Drv.Reply_Q.Count > 0
+        and then Drv.Reply_Q.Head in 1 .. Max_Reply_Cap
+      then
+         declare
+            Idx : constant Body_Pool_Index :=
+              Drv.Reply_Q.Replies (Drv.Reply_Q.Head).Resp_Body_Idx;
+         begin
+            if Idx > 0 then
+               return Drv.Body_Pool (Idx).Data'Access;
+            end if;
+         end;
+      end if;
+      return null;
+   end Peek_Completed_Reply_Bytes;
+
+   procedure Consume_Completed_Reply_State (Drv : in out Driver_State)
+     with Global => null,
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Consume_Completed_Reply_State (Drv : in out Driver_State) is
+   begin
+      H2_Pool_Machine.Consume_Completed_Reply (Drv.Reply_Q, Drv.Body_Pool);
+   end Consume_Completed_Reply_State;
 
    procedure Consume_Completed_Reply (Drv : Driver_Access) is
    begin
-      if Drv = null or else Drv.Reply_Count = 0 then
+      if Drv = null then
          return;
       end if;
-      Free_Body_Buf (Drv, Drv.Replies (Drv.Reply_Head).Resp_Body_Idx);
-      Drv.Reply_Head  := (Drv.Reply_Head mod Max_Reply_Cap) + 1;
-      Drv.Reply_Count := Drv.Reply_Count - 1;
+      Consume_Completed_Reply_State (Drv.all);
    end Consume_Completed_Reply;
 
    procedure Append_Poll_FDs
-     (Drv     : Driver_Access;
+     (Drv     : access constant Driver_State;
       FDs     : in out POSIX.Poll_FD_Array;
       Count   : in out Natural;
       Map_Idx : in out HTTP2.Types.Octet_Array;
@@ -3222,126 +3619,111 @@ is
 
       if DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0 then
          for N in DNS_Local.Nameserver_Index loop
+            pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
             if Drv.DNS_UDP_FDs (N) /= POSIX.Invalid_FD
-              and then Count < FDs'Last
+              and then Count < FDs'Length
             then
                Count := Count + 1;
-               FDs (Count) :=
+               FDs (FDs'First + (Count - 1)) :=
                  (FD      => Drv.DNS_UDP_FDs (N),
                   Events  => POSIX.POLLIN,
                   Revents => 0);
-               Map_Idx (Count) := HTTP2.Types.Octet (DNS_UDP_Map_Base + N);
+               Map_Idx (Map_Idx'First + (Count - 1)) :=
+                 HTTP2.Types.Octet (DNS_UDP_Map_Base + N);
                Last := Count;
             end if;
          end loop;
       end if;
 
       for I in Drv.Slots'Range loop
-         declare
-            S : Outbound_Slot renames Drv.Slots (I);
-         begin
-            if S.State = Slot_Resolving_DNS then
-               for QT in DNS_Resolver.Types.Query_Type loop
-                  declare
-                     Sub : DNS_Sub_Query renames S.DNS_Sub (QT);
-                     Tag : constant Positive :=
-                       (if QT = DNS_Resolver.Types.Query_A
-                        then DNS_TCP_A_Map_Base + I
-                        else DNS_TCP_AAAA_Map_Base + I);
-                  begin
-                     if Sub.State = Sub_In_Flight
-                       and then Sub.TCP_FD /= POSIX.Invalid_FD
-                     then
-                        if Sub.TCP_Connecting
-                          or else Sub.TCP_Sent < Sub.TCP_Len
-                        then
-                           Mask := POSIX.POLLOUT;
-                        else
-                           Mask := POSIX.POLLIN;
-                        end if;
-                        if Count < FDs'Last then
-                           Count := Count + 1;
-                           FDs (Count) :=
-                             (FD      => Sub.TCP_FD,
-                              Events  => Mask,
-                              Revents => 0);
-                           Map_Idx (Count) := HTTP2.Types.Octet (Tag);
-                           Last := Count;
-                        end if;
-                     end if;
-                  end;
-               end loop;
-            elsif S.State /= Slot_Unused and then S.FD /= POSIX.Invalid_FD then
-               case S.State is
-                  when Slot_Connecting =>
-                     Mask := POSIX.POLLOUT;
-                  when Slot_TLS_Handshaking =>
-                     if S.TLS_Want_Write then
-                        Mask := POSIX.POLLOUT;
-                     else
-                        Mask := POSIX.POLLIN;
-                     end if;
-                  when Slot_Exchanging =>
-                     if S.Tx_Sent < S.Tx_Len or else S.TLS_Want_Write then
-                        Mask := short
-                          (Unsigned_16 (POSIX.POLLIN)
-                           or Unsigned_16 (POSIX.POLLOUT));
-                     else
-                        Mask := POSIX.POLLIN;
-                     end if;
-                  when Slot_Unused | Slot_Resolving_DNS =>
-                     Mask := 0;
-               end case;
+         pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
+         if Drv.Slots (I).State = Slot_Resolving_DNS then
+            for QT in DNS_Resolver.Types.Query_Type loop
+               pragma Loop_Invariant
+                 (Count <= FDs'Length and then Last = Count);
+               declare
+                  Int : constant Poll_Interest :=
+                    DNS_Coordinator.Sub_TCP_Poll_Interest
+                      (Drv.Slots (I).DNS_Job.Subs (QT),
+                       Drv.Slots (I).DNS_TCP_FDs (QT) /= POSIX.Invalid_FD);
+                  Tag : constant Positive :=
+                    (if QT = DNS_Resolver.Types.Query_A
+                     then DNS_TCP_A_Map_Base + I
+                     else DNS_TCP_AAAA_Map_Base + I);
+               begin
+                  if Int /= Poll_None and then Count < FDs'Length then
+                     Mask  := To_Poll_Mask (Int);
+                     Count := Count + 1;
+                     FDs (FDs'First + (Count - 1)) :=
+                       (FD      => Drv.Slots (I).DNS_TCP_FDs (QT),
+                        Events  => Mask,
+                        Revents => 0);
+                     Map_Idx (Map_Idx'First + (Count - 1)) :=
+                       HTTP2.Types.Octet (Tag);
+                     Last := Count;
+                  end if;
+               end;
+            end loop;
+         elsif Drv.Slots (I).State /= Slot_Unused
+           and then Drv.Slots (I).FD /= POSIX.Invalid_FD
+         then
+            Mask := To_Poll_Mask
+              (Slot_Poll_Interest
+                 (Drv.Slots (I).State,
+                  Drv.Slots (I).Tx_Sent < Drv.Slots (I).Tx_Len,
+                  Drv.Slots (I).TLS_Want_Write));
 
-               if Count < FDs'Last then
-                  Count := Count + 1;
-                  FDs (Count) := (FD => S.FD, Events => Mask, Revents => 0);
-                  Map_Idx (Count) := HTTP2.Types.Octet (I);
-                  Last := Count;
-               end if;
+            if Count < FDs'Length then
+               Count := Count + 1;
+               FDs (FDs'First + (Count - 1)) :=
+                 (FD => Drv.Slots (I).FD, Events => Mask, Revents => 0);
+               Map_Idx (Map_Idx'First + (Count - 1)) := HTTP2.Types.Octet (I);
+               Last := Count;
             end if;
-         end;
+         end if;
       end loop;
 
       for I in Drv.H2_Pool'Range loop
-         declare
-            H : H2_Conn_Slot renames Drv.H2_Pool (I);
-         begin
-            if H.State /= H2C_Unused and then H.FD /= POSIX.Invalid_FD then
-               case H.State is
-                  when H2C_Connecting =>
-                     Mask := POSIX.POLLOUT;
-                  when H2C_TLS_Handshaking =>
-                     if H.TLS_Want_Write then
-                        Mask := POSIX.POLLOUT;
-                     else
-                        Mask := POSIX.POLLIN;
-                     end if;
-                  when H2C_Open | H2C_Draining =>
-                     if H.Tx_Sent < H.Tx_Len or else H.TLS_Want_Write then
-                        Mask := short
-                          (Unsigned_16 (POSIX.POLLIN)
-                           or Unsigned_16 (POSIX.POLLOUT));
-                     else
-                        Mask := POSIX.POLLIN;
-                     end if;
-                  when H2C_Unused =>
-                     Mask := 0;
-               end case;
+         pragma Loop_Invariant (Count <= FDs'Length and then Last = Count);
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused
+           and then Drv.H2_Pool (I).FD /= POSIX.Invalid_FD
+         then
+            Mask := To_Poll_Mask
+              (H2_Poll_Interest
+                 (Drv.H2_Pool (I).Core.State,
+                  Drv.H2_Pool (I).Core.Tx_Sent < Drv.H2_Pool (I).Core.Tx_Len,
+                  Drv.H2_Pool (I).TLS_Want_Write));
 
-               if Count < FDs'Last then
-                  Count := Count + 1;
-                  FDs (Count) := (FD => H.FD, Events => Mask, Revents => 0);
-                  Map_Idx (Count) := HTTP2.Types.Octet (H2_Map_Base + I);
-                  Last := Count;
-               end if;
+            if Count < FDs'Length then
+               Count := Count + 1;
+               FDs (FDs'First + (Count - 1)) :=
+                 (FD => Drv.H2_Pool (I).FD, Events => Mask, Revents => 0);
+               Map_Idx (Map_Idx'First + (Count - 1)) :=
+                 HTTP2.Types.Octet (H2_Map_Base + I);
+               Last := Count;
             end if;
-         end;
+         end if;
       end loop;
    end Append_Poll_FDs;
 
-   procedure Step
-     (Drv   : Driver_Access;
+   procedure Step_State
+     (Drv   : in out Driver_State;
+      FDs   : POSIX.Poll_FD_Array;
+      First : Natural;
+      Last  : Natural;
+      Map   : HTTP2.Types.Octet_Array)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv)
+                    and then FDs'Length = Map'Length
+                    and then (Last < First
+                              or else (First >= 1
+                                       and then Last <= FDs'Length)),
+          Post   => State_Valid (Drv);
+
+   procedure Step_State
+     (Drv   : in out Driver_State;
       FDs   : POSIX.Poll_FD_Array;
       First : Natural;
       Last  : Natural;
@@ -3349,20 +3731,21 @@ is
    is
       use type Interfaces.C.short;
       Raw_Idx  : Natural;
-      Slot_Idx : Positive;
+      Slot_Idx : Slot_Index;
       Rev      : Interfaces.C.short;
       Conn_OK  : Boolean;
       Started  : Boolean;
       Failed   : Boolean;
    begin
-      if Drv = null or else Last < First then
+      if Last < First then
          return;
       end if;
 
       for P in First .. Last loop
-         Rev := FDs (P).Revents;
+         pragma Loop_Invariant (State_Valid (Drv));
+         Rev := FDs (FDs'First + (P - 1)).Revents;
          if Rev /= 0 then
-            Raw_Idx := Natural (Map (P));
+            Raw_Idx := Natural (Map (Map'First + (P - 1)));
             if Raw_Idx > DNS_UDP_Map_Base
               and then Raw_Idx - DNS_UDP_Map_Base <=
                 DNS_Local.Max_Nameservers
@@ -3386,83 +3769,111 @@ is
                H2_Step_Conn (Drv, Raw_Idx - H2_Map_Base, Rev);
             elsif Raw_Idx in 1 .. Max_Slots then
                Slot_Idx := Raw_Idx;
-               declare
-                  S : Outbound_Slot renames Drv.Slots (Slot_Idx);
-               begin
-                  if S.State /= Slot_Unused then
-                     if POSIX.Event_Set (Rev, POSIX.POLLNVAL) then
-                        Complete_Slot_Error
-                          (Drv, Slot_Idx, False, Status_Protocol_Error);
-                     else
-                        case S.State is
-                           when Slot_Connecting =>
-                              POSIX.Check_Connect_Complete (S.FD, Conn_OK);
+               if Drv.Slots (Slot_Idx).State /= Slot_Unused then
+                  if POSIX.Event_Set (Rev, POSIX.POLLNVAL) then
+                     Complete_Slot_Error
+                       (Drv, Slot_Idx, False, Status_Protocol_Error);
+                  else
+                     case Drv.Slots (Slot_Idx).State is
+                        when Slot_Connecting =>
+                           if Drv.Slots (Slot_Idx).FD < 0 then
+                              Complete_Slot_Error
+                                (Drv, Slot_Idx, False, Status_Protocol_Error);
+                           else
+                              POSIX.Check_Connect_Complete
+                                (Drv.Slots (Slot_Idx).FD, Conn_OK);
                               if Conn_OK then
                                  Start_Connected_Slot (Drv, Slot_Idx);
                               else
-                                 POSIX.Close_FD (S.FD);
-                                 S.Addr_Idx := S.Addr_Idx + 1;
+                                 POSIX.Close_FD (Drv.Slots (Slot_Idx).FD);
+                                 if Drv.Slots (Slot_Idx).Addr_Idx <=
+                                      POSIX.Max_DNS_Endpoints
+                                 then
+                                    Drv.Slots (Slot_Idx).Addr_Idx :=
+                                      Drv.Slots (Slot_Idx).Addr_Idx + 1;
+                                 end if;
                                  Try_Connect_Next_Endpoint
                                    (Drv, Slot_Idx, Started);
                                  if not Started then
-                                    Invalidate_DNS (Drv, S.Req.Host);
+                                    Invalidate_DNS
+                                      (Drv.DNS_Cache,
+                                       Drv.Slots (Slot_Idx).Req.Host);
                                     Complete_Slot_Error
                                       (Drv, Slot_Idx, False,
                                        Status_Protocol_Error);
                                  end if;
                               end if;
+                           end if;
 
-                           when Slot_TLS_Handshaking =>
-                              Drive_TLS_Handshake (Drv, Slot_Idx);
+                        when Slot_TLS_Handshaking =>
+                           Drive_TLS_Handshake (Drv, Slot_Idx);
 
-                           when Slot_Exchanging =>
-                              if S.Tx_Sent < S.Tx_Len
-                                and then (POSIX.Event_Set (Rev, POSIX.POLLOUT)
-                                          or else S.TLS_Want_Read)
-                              then
-                                 Try_Flush_Tx (Drv, Slot_Idx, Failed);
-                              else
-                                 Failed := False;
-                              end if;
+                        when Slot_Exchanging =>
+                           if Drv.Slots (Slot_Idx).Tx_Sent <
+                                Drv.Slots (Slot_Idx).Tx_Len
+                             and then (POSIX.Event_Set (Rev, POSIX.POLLOUT)
+                                       or else
+                                         Drv.Slots (Slot_Idx).TLS_Want_Read)
+                           then
+                              Try_Flush_Tx (Drv, Slot_Idx, Failed);
+                           else
+                              Failed := False;
+                           end if;
 
-                              if not Failed and then S.State = Slot_Exchanging
-                                and then (POSIX.Event_Set (Rev, POSIX.POLLIN)
-                                          or else POSIX.Event_Set
-                                                    (Rev, POSIX.POLLHUP)
-                                          or else POSIX.Event_Set
-                                                    (Rev, POSIX.POLLERR)
-                                          or else S.TLS_Want_Write)
-                              then
-                                 Drive_Exchange_Read (Drv, Slot_Idx);
-                              end if;
+                           if not Failed
+                             and then Drv.Slots (Slot_Idx).State =
+                                        Slot_Exchanging
+                             and then (POSIX.Event_Set (Rev, POSIX.POLLIN)
+                                       or else POSIX.Event_Set
+                                                 (Rev, POSIX.POLLHUP)
+                                       or else POSIX.Event_Set
+                                                 (Rev, POSIX.POLLERR)
+                                       or else
+                                         Drv.Slots (Slot_Idx).TLS_Want_Write)
+                           then
+                              Drive_Exchange_Read (Drv, Slot_Idx);
+                           end if;
 
-                           when Slot_Unused | Slot_Resolving_DNS =>
-                              null;
-                        end case;
-                     end if;
+                        when Slot_Unused | Slot_Resolving_DNS =>
+                           null;
+                     end case;
                   end if;
-               end;
+               end if;
             end if;
          end if;
       end loop;
-   end Step;
+   end Step_State;
 
-   procedure Check_Timeouts (Drv : Driver_Access) is
-      Now      : constant Time := Clock;
-      Now_S    : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
-      RST_Stat : HTTP2.Types.Protocol_Status;
-      Drain_OK : Boolean;
-      Failed   : Boolean;
+   procedure Step
+     (Drv   : Driver_Access;
+      FDs   : POSIX.Poll_FD_Array;
+      First : Natural;
+      Last  : Natural;
+      Map   : HTTP2.Types.Octet_Array)
+   is
    begin
       if Drv = null then
          return;
       end if;
+      Step_State (Drv.all, FDs, First, Last, Map);
+   end Step;
 
+   procedure Check_Timeouts_State (Drv : in out Driver_State)
+     with Global => (Input  => POSIX.Monotonic_Clock,
+                     In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Check_Timeouts_State (Drv : in out Driver_State) is
+      Now_Ms  : constant Unsigned_64 := POSIX.Current_Monotonic_Ms;
+      Now_S   : constant Integer_64 := POSIX.Current_Monotonic_Seconds;
+      Actions : H2_Pool_Machine.H2_Step_Actions;
+      Failed  : Boolean;
+   begin
       --  Drive non-blocking DNS_Resolver retries and deadlines.
       if DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0 then
          declare
-            Now_Ms  : constant DNS_Resolver.Types.Timestamp_Ms :=
-              POSIX.Current_Monotonic_Ms;
             T_H     : DNS_Resolver.Client.Slot_Index;
             Act     : DNS_Resolver.Client.Resolver_Action;
             Retry_B : DNS_Resolver.Types.Octet_Array
@@ -3473,25 +3884,27 @@ is
               DNS_Resolver.Types.Query_A;
          begin
             for Step_N in 1 .. DNS_Resolver.Types.Max_Inflight_Queries loop
+               pragma Loop_Invariant (State_Valid (Drv));
                DNS_Resolver.Client.On_Tick
                  (Drv.DNS_State, Now_Ms, T_H, Act, Retry_B, Retry_L);
                exit when Act = DNS_Resolver.Client.Action_None;
 
                Hit_I := 0;
-               Find_Tick :
                for I in Drv.Slots'Range loop
+                  pragma Loop_Invariant (Hit_I = 0);
                   if Drv.Slots (I).State = Slot_Resolving_DNS then
-                     for QT in DNS_Resolver.Types.Query_Type loop
-                        if Drv.Slots (I).DNS_Sub (QT).State = Sub_In_Flight
-                          and then Drv.Slots (I).DNS_Sub (QT).Handle = T_H
-                        then
-                           Hit_I  := I;
-                           Hit_QT := QT;
-                           exit Find_Tick;
+                     declare
+                        F_Sub : Boolean;
+                     begin
+                        DNS_Coordinator.Find_Matching_Sub
+                          (Drv.Slots (I).DNS_Job, T_H, F_Sub, Hit_QT);
+                        if F_Sub then
+                           Hit_I := I;
+                           exit;
                         end if;
-                     end loop;
+                     end;
                   end if;
-               end loop Find_Tick;
+               end loop;
 
                if Hit_I = 0 then
                   if Act = DNS_Resolver.Client.Action_Query_Failed then
@@ -3500,126 +3913,156 @@ is
                elsif Act = DNS_Resolver.Client.Action_Send_UDP then
                   declare
                      NS_I : constant DNS_Local.Nameserver_Index :=
-                       Drv.Slots (Hit_I).DNS_NS_Idx;
+                       Drv.Slots (Hit_I).DNS_Job.NS_Idx;
                      S_OK : Boolean;
                   begin
-                     if Drv.DNS_UDP_FDs (NS_I) /= POSIX.Invalid_FD then
+                     if Drv.DNS_UDP_FDs (NS_I) >= 0
+                       and then Retry_L <= Retry_B'Length
+                     then
                         POSIX.Send_UDP_Non_Blocking
                           (Drv.DNS_UDP_FDs (NS_I), Retry_B, Retry_L, S_OK);
                         pragma Unreferenced (S_OK);
                      end if;
                   end;
                elsif Act = DNS_Resolver.Client.Action_Query_Failed then
-                  declare
-                     Sub : DNS_Sub_Query renames
-                       Drv.Slots (Hit_I).DNS_Sub (Hit_QT);
-                  begin
-                     DNS_Resolver.Client.Release_Slot (Drv.DNS_State, T_H);
-                     POSIX.Close_FD (Sub.TCP_FD);
-                     Sub.State       := Sub_Failed;
-                     Sub.Fail_Reason := DNS_Resolver.Client.Fail_Timeout;
-                     Sub.Fail_RCode  := 0;
-                     Evaluate_Slot_DNS (Drv, Hit_I);
-                  end;
+                  POSIX.Close_FD (Drv.Slots (Hit_I).DNS_TCP_FDs (Hit_QT));
+                  DNS_Coordinator.On_Sub_Timeout
+                    (Drv.DNS_State, Drv.Slots (Hit_I).DNS_Job, Hit_QT);
+                  Evaluate_Slot_DNS (Drv, Hit_I);
                end if;
             end loop;
          end;
       end if;
 
       for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Slots (I).State /= Slot_Unused
-           and then Now >= Drv.Slots (I).Deadline
+           and then Server_Logic.Is_Deadline_Expired
+                      (True, Now_Ms, Drv.Slots (I).Deadline_Ms)
          then
             if Drv.Slots (I).State = Slot_Connecting then
-               Invalidate_DNS (Drv, Drv.Slots (I).Req.Host);
+               Invalidate_DNS (Drv.DNS_Cache, Drv.Slots (I).Req.Host);
             elsif Drv.Slots (I).State = Slot_Resolving_DNS then
-               Release_Slot_DNS (Drv, Drv.Slots (I));
+               Release_Slot_DNS (Drv, I);
             end if;
             Complete_Slot_Error (Drv, I, True, Status_Protocol_Error);
          end if;
       end loop;
 
       for I in Drv.H2_Pool'Range loop
-         declare
-            H            : H2_Conn_Slot renames Drv.H2_Pool (I);
-            Conn_Expired : Boolean := False;
-         begin
-            if H.State /= H2C_Unused then
-               for J in H.Streams'Range loop
-                  if H.Streams (J).Active
-                    and then Now >= H.Streams (J).Deadline
-                  then
-                     if H.State in H2C_Connecting | H2C_TLS_Handshaking then
-                        Invalidate_DNS (Drv, H.Host);
-                        Conn_Expired := True;
-                     elsif H.State in H2C_Open | H2C_Draining
-                       and then not H.Streams (J).Queued
-                     then
-                        HTTP2.Connection.Queue_RST_Stream
-                          (H.Conn, H.Streams (J).H2_Stream,
-                           HTTP2.Types.Err_Cancel, RST_Stat);
-                        if HTTP2.Types.Is_OK (RST_Stat) then
-                           H2_Drain_Conn_Outbound (H, Drain_OK);
-                           if Drain_OK and then H.Tx_Sent < H.Tx_Len then
-                              H2_Try_Flush_Tx (Drv, I, Failed);
-                              if Failed then
-                                 exit;
-                              end if;
-                           end if;
-                        end if;
-                     end if;
-                     if H.State /= H2C_Unused and then H.Streams (J).Active
-                     then
-                        H2_Complete_Stream_Error
-                          (Drv, I, J, True, Status_Protocol_Error);
-                     end if;
-                  end if;
-               end loop;
-
-               if Conn_Expired
-                 and then H.State in H2C_Connecting | H2C_TLS_Handshaking
-                 and then H2_Active_Stream_Count (H) = 0
-               then
-                  H2_Close_Conn_Transport (Drv, H);
-               elsif H.State = H2C_Open
-                 and then H2_Active_Stream_Count (H) = 0
-                 and then Now_S - H.Last_Used > Idle_TTL_S
-               then
-                  H2_Close_Conn_Transport (Drv, H);
-               end if;
-            end if;
-         end;
+         pragma Loop_Invariant (State_Valid (Drv));
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused then
+            H2_Pool_Machine.Sweep_Timeouts
+              (H       => Drv.H2_Pool (I).Core,
+               Pool    => Drv.Body_Pool,
+               Q       => Drv.Reply_Q,
+               Now_Ms  => Now_Ms,
+               Now_S   => Now_S,
+               Actions => Actions);
+            H2_Apply_Actions (Drv, I, Actions, Failed);
+         end if;
       end loop;
-   end Check_Timeouts;
+      pragma Unreferenced (Failed);
+   end Check_Timeouts_State;
 
-   procedure Shutdown_And_Close_All (Drv : Driver_Access) is
+   procedure Check_Timeouts (Drv : Driver_Access) is
    begin
       if Drv = null then
          return;
       end if;
+      Check_Timeouts_State (Drv.all);
+   end Check_Timeouts;
+
+   function Next_Timeout_Ms
+     (Drv        : access constant Driver_State;
+      Default_Ms : Integer) return Integer
+   is
+      Best       : Natural;
+      Now_Ms     : Unsigned_64;
+      Has_DNS_DL : Boolean;
+      DNS_DL_Ms  : DNS_Resolver.Types.Timestamp_Ms;
+   begin
+      if Drv = null or else Default_Ms <= 0 then
+         return Default_Ms;
+      end if;
+
+      Best   := Natural (Default_Ms);
+      Now_Ms := POSIX.Current_Monotonic_Ms;
+
+      if DNS_Resolver.Client.Active_Count (Drv.DNS_State) > 0 then
+         DNS_Resolver.Client.Next_Deadline
+           (Drv.DNS_State, Has_DNS_DL, DNS_DL_Ms);
+         Best := Compute_Min_Timeout_Ms
+           (Best, Has_DNS_DL, Now_Ms, Unsigned_64 (DNS_DL_Ms));
+      end if;
+
       for I in Drv.Slots'Range loop
+         Best := Compute_Min_Timeout_Ms
+           (Best,
+            Drv.Slots (I).State /= Slot_Unused,
+            Now_Ms,
+            Drv.Slots (I).Deadline_Ms);
+      end loop;
+
+      for I in Drv.H2_Pool'Range loop
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused then
+            for J in Drv.H2_Pool (I).Core.Streams'Range loop
+               Best := Compute_Min_Timeout_Ms
+                 (Best,
+                  Drv.H2_Pool (I).Core.Streams (J).Active,
+                  Now_Ms,
+                  Drv.H2_Pool (I).Core.Streams (J).Deadline_Ms);
+            end loop;
+         end if;
+      end loop;
+
+      return Integer (Best);
+   end Next_Timeout_Ms;
+
+   procedure Shutdown_And_Close_All_State (Drv : in out Driver_State)
+     with Global => (In_Out => (POSIX.OS_Runtime,
+                                TLS_Client.Shim.TLS_Runtime)),
+          Pre    => State_Valid (Drv),
+          Post   => State_Valid (Drv);
+
+   procedure Shutdown_And_Close_All_State (Drv : in out Driver_State) is
+   begin
+      for I in Drv.Slots'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Slots (I).State /= Slot_Unused then
-            Release_Slot_DNS (Drv, Drv.Slots (I));
-            Close_Slot (Drv, Drv.Slots (I));
+            Release_Slot_DNS (Drv, I);
+            Close_Slot (Drv, I);
          end if;
       end loop;
       for N in DNS_Local.Nameserver_Index loop
          POSIX.Close_FD (Drv.DNS_UDP_FDs (N));
       end loop;
       for I in Drv.Idle_Pool'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
          if Drv.Idle_Pool (I).Occupied then
             Close_Idle_Entry (Drv.Idle_Pool (I));
          end if;
       end loop;
       for I in Drv.H2_Pool'Range loop
-         if Drv.H2_Pool (I).State /= H2C_Unused then
-            H2_Close_Conn_Transport (Drv, Drv.H2_Pool (I));
+         pragma Loop_Invariant (State_Valid (Drv));
+         if Drv.H2_Pool (I).Core.State /= H2C_Unused then
+            H2_Close_Conn_Transport (Drv, I);
          end if;
       end loop;
-      for I in Drv.Replies'Range loop
-         Free_Body_Buf (Drv, Drv.Replies (I).Resp_Body_Idx);
+      for I in Drv.Reply_Q.Replies'Range loop
+         pragma Loop_Invariant (State_Valid (Drv));
+         H2_Pool_Machine.Free_Body_Buf
+           (Drv.Body_Pool, Drv.Reply_Q.Replies (I).Resp_Body_Idx);
       end loop;
-      Drv.Reply_Count := 0;
+      Drv.Reply_Q.Count := 0;
+   end Shutdown_And_Close_All_State;
+
+   procedure Shutdown_And_Close_All (Drv : Driver_Access) is
+   begin
+      if Drv = null then
+         return;
+      end if;
+      Shutdown_And_Close_All_State (Drv.all);
    end Shutdown_And_Close_All;
 
 end HTTP2_Webserver.HTTP_Client_Driver;
