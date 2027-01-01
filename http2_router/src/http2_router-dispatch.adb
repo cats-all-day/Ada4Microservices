@@ -33,16 +33,17 @@ is
       Allowed  : Method_Set := No_Methods;
    begin
       Result :=
-        (Outcome         => Match_Not_Found,
-         HTTP_Status     => Status_404_Not_Found,
-         Matched_Index   => 0,
-         Target          => Target_None,
-         Handler         => No_Handler,
-         Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => No_Methods,
-         Auth_Policy     => Default_Deny_Policy,
-         Pipeline        => Default_Route_Pipeline,
-         Params          => Empty_Path_Params);
+        (Outcome             => Match_Not_Found,
+         HTTP_Status         => Status_404_Not_Found,
+         Matched_Index       => 0,
+         Target              => Target_None,
+         Handler             => No_Handler,
+         Max_Body_Bytes      => Max_Request_Body_Size,
+         Stream_Inbound_Body => False,
+         Allowed_Methods     => No_Methods,
+         Auth_Policy         => Default_Deny_Policy,
+         Pipeline            => Default_Route_Pipeline,
+         Params              => Empty_Path_Params);
 
       if Path_Too_Long then
          Result.Outcome     := Match_URI_Too_Long;
@@ -87,16 +88,17 @@ is
                           (Item.Pattern, Path, Extracted, Ignored);
                      end if;
                      Result :=
-                       (Outcome         => Match_OK,
-                        HTTP_Status     => Status_200_OK,
-                        Matched_Index   => I,
-                        Target          => Item.Target,
-                        Handler         => Item.Handler,
-                        Max_Body_Bytes  => Item.Max_Body_Bytes,
-                        Allowed_Methods => Item.Methods,
-                        Auth_Policy     => Item.Auth_Policy,
-                        Pipeline        => Item.Pipeline,
-                        Params          => Extracted);
+                       (Outcome             => Match_OK,
+                        HTTP_Status         => Status_200_OK,
+                        Matched_Index       => I,
+                        Target              => Item.Target,
+                        Handler             => Item.Handler,
+                        Max_Body_Bytes      => Item.Max_Body_Bytes,
+                        Stream_Inbound_Body => Item.Stream_Inbound_Body,
+                        Allowed_Methods     => Item.Methods,
+                        Auth_Policy         => Item.Auth_Policy,
+                        Pipeline            => Item.Pipeline,
+                        Params              => Extracted);
                   end;
                   return;
                end if;
@@ -106,16 +108,17 @@ is
 
       if Path_Hit then
          Result :=
-           (Outcome         => Match_Method_Not_Allowed,
-            HTTP_Status     => Status_405_Method_Not_Allowed,
-            Matched_Index   => 0,
-            Target          => Target_None,
-            Handler         => No_Handler,
-            Max_Body_Bytes  => Max_Request_Body_Size,
-            Allowed_Methods => Allowed,
-            Auth_Policy     => Default_Deny_Policy,
-            Pipeline        => Default_Route_Pipeline,
-            Params          => Empty_Path_Params);
+           (Outcome             => Match_Method_Not_Allowed,
+            HTTP_Status         => Status_405_Method_Not_Allowed,
+            Matched_Index       => 0,
+            Target              => Target_None,
+            Handler             => No_Handler,
+            Max_Body_Bytes      => Max_Request_Body_Size,
+            Stream_Inbound_Body => False,
+            Allowed_Methods     => Allowed,
+            Auth_Policy         => Default_Deny_Policy,
+            Pipeline            => Default_Route_Pipeline,
+            Params              => Empty_Path_Params);
       end if;
    end Match_Route;
 

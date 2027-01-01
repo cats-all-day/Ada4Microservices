@@ -100,11 +100,14 @@ is
       PG_Query        : in out PG_Wire.Types.Octet_Array;
       Out_Body        : in out HTTP2.Types.Octet_Array)
    is
-      pragma Unreferenced (Head, Request_Body, Body_Overflowed, Out_Body);
+      pragma Unreferenced (Head, Body_Overflowed, Out_Body);
    begin
       Resp_Body := [others => 0];
-      --  Verify context starts cleanly wiped by the server!
-      if Ctx /= Empty_Workflow_Context then
+      --  Verify context starts cleanly wiped by the server (except when
+      --  On_Request_Chunk accumulated streaming inbound DATA into Ctx).
+      if Match.Handler /= Handler_Upload_Stream
+        and then Ctx /= Empty_Workflow_Context
+      then
          Build_Plain_Response
            (HTTP2_Router.Types.Status_500_Internal_Server_Error,
             "dirty_ctx", Next, Resp_Body);
@@ -143,6 +146,39 @@ is
          Ctx.Route_Kind := 5;
          Ctx.Step_Trace := 1;
          Prepare_Fast_HTTP (5001, "/trace", Next);
+      elsif Match.Handler = Handler_Trace_Full then
+         Ctx.Route_Kind := 5;
+         Ctx.Step_Trace := 1;
+         Prepare_Fast_HTTP (5002, "/trace-full", Next);
+      elsif Match.Handler = Handler_Stall_Deadline then
+         Ctx.Route_Kind := 6;
+         Ctx.Step_Trace := 1;
+         Prepare_Fast_HTTP (6001, "/stall", Next);
+         Next.Timeout_Ms := 5_000;
+      elsif Match.Handler = Handler_Upload_Stream then
+         declare
+            B_Img : constant String := Natural'Image (Ctx.Upload_Bytes);
+            S_Img : constant String :=
+              Interfaces.Unsigned_32'Image (Ctx.Upload_Sum);
+         begin
+            Build_Plain_Response
+              (HTTP2_Router.Types.Status_200_OK,
+               "bytes=" & B_Img (B_Img'First + 1 .. B_Img'Last)
+               & ",sum=" & S_Img (S_Img'First + 1 .. S_Img'Last),
+               Next, Resp_Body);
+         end;
+      elsif Match.Handler = Handler_JSON_Buffered then
+         declare
+            Body_Str : String (1 .. Request_Body'Length);
+         begin
+            for I in 0 .. Request_Body'Length - 1 loop
+               Body_Str (1 + I) :=
+                 Character'Val (Request_Body (Request_Body'First + I));
+            end loop;
+            Build_Plain_Response
+              (HTTP2_Router.Types.Status_200_OK,
+               "buffered=" & Body_Str, Next, Resp_Body);
+         end;
       else
          Build_Plain_Response
            (HTTP2_Router.Types.Status_404_Not_Found,
@@ -279,5 +315,29 @@ is
       Chunk_Len           := Take;
       Done                := (Ctx.Stream_Produced >= Ctx.Stream_Total);
    end On_Stream_Chunk;
+
+   procedure On_Request_Chunk
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Workflow_Context;
+      Abort_Stream : out Boolean)
+   is
+      use type Interfaces.Unsigned_32;
+      pragma Unreferenced (Head, Is_Final);
+   begin
+      Abort_Stream := False;
+      if Match.Handler /= Handler_Upload_Stream then
+         return;
+      end if;
+      Ctx.Upload_Chunks := Ctx.Upload_Chunks + 1;
+      for I in Chunk'Range loop
+         Ctx.Upload_Bytes := Ctx.Upload_Bytes + 1;
+         Ctx.Upload_Sum   :=
+           (Ctx.Upload_Sum + Interfaces.Unsigned_32 (Chunk (I)))
+           mod 1_000_000_007;
+      end loop;
+   end On_Request_Chunk;
 
 end Test_Workflow_Handlers;

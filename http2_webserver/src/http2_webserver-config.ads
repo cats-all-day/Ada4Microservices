@@ -3,6 +3,8 @@
 
 with HTTP2_Webserver.HTTP_Limits;
 with HTTP2_Webserver.DB_Limits;
+with HTTP2_Webserver.DB_Query_Limits;
+with HTTP2_Webserver.Inbound_Limits;
 
 package HTTP2_Webserver.Config
   with Pure, SPARK_Mode => On
@@ -11,6 +13,9 @@ is
    Default_Port                : constant Positive := 8080;
    Default_Shutdown_Timeout_Ms : constant Positive := 9_000;
    Default_Idle_Timeout_Ms     : constant Positive := 2_000;
+   Default_Request_Timeout_Ms  : constant Positive := 30_000;
+   Default_PG_Query_Timeout_Ms : constant Positive := 5_000;
+   Default_PG_Tx_Timeout_Ms    : constant Positive := 15_000;
    Default_PG_Port             : constant Positive := 5432;
    Default_PG_User             : constant String   := "postgres";
    Default_PG_Database         : constant String   := "postgres";
@@ -25,7 +30,8 @@ is
    Max_Config_Text         : constant Positive := 256;
    Max_Unix_Socket_Path    : constant Positive := 107;
    Max_Timeout_Ms          : constant Positive := 600_000;
-   Max_DB_Query_Bytes      : constant Positive := 2_048;
+   Max_DB_Query_Bytes           : constant Positive :=
+     HTTP2_Webserver.DB_Query_Limits.Max_DB_Query_Bytes;
    Max_DB_Resp_Bytes            : constant Positive :=
      HTTP2_Webserver.DB_Limits.Max_DB_Resp_Bytes;
    Max_Rate_Limit_Requests      : constant Positive := 1_000_000;
@@ -34,6 +40,9 @@ is
    Max_Outbound_HTTP_Requests   : constant Positive := 16;
    Max_Outbound_HTTP_Body_Bytes : constant Positive :=
      HTTP2_Webserver.HTTP_Limits.Max_Outbound_HTTP_Body_Bytes;
+   Max_Inbound_Body_Bytes       : constant Positive :=
+     HTTP2_Webserver.Inbound_Limits.Max_Inbound_Body_Bytes;
+   subtype Inbound_Body_Len_Type is Natural range 0 .. Max_Inbound_Body_Bytes;
    Max_Outbound_DNS_Entries     : constant Positive := 64;
    Default_Outbound_DNS_TTL_S   : constant Positive := 60;
    Max_Outbound_DNS_TTL_S       : constant Positive := 86_400;
@@ -66,6 +75,9 @@ is
       Port                : Port_Number       := Default_Port;
       Shutdown_Timeout_Ms : Positive          := Default_Shutdown_Timeout_Ms;
       Idle_Timeout_Ms     : Positive          := Default_Idle_Timeout_Ms;
+      Request_Timeout_Ms  : Positive          := Default_Request_Timeout_Ms;
+      PG_Query_Timeout_Ms : Positive          := Default_PG_Query_Timeout_Ms;
+      PG_Tx_Timeout_Ms    : Positive          := Default_PG_Tx_Timeout_Ms;
       PG_Mode             : PG_Transport_Kind := PG_Disabled;
       PG_Host             : Config_String     := Empty_Config_String;
       PG_Port             : Port_Number       := Default_PG_Port;

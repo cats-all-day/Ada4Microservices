@@ -93,6 +93,48 @@ is
          Cfg.Idle_Timeout_Ms := Num;
       end if;
 
+      if EV.Exists ("REQUEST_TIMEOUT_MS")
+        and then EV.Value ("REQUEST_TIMEOUT_MS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("REQUEST_TIMEOUT_MS"), 1, Max_Timeout_Ms, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid REQUEST_TIMEOUT_MS");
+            return;
+         end if;
+         Cfg.Request_Timeout_Ms := Num;
+      end if;
+
+      if EV.Exists ("PG_QUERY_TIMEOUT_MS")
+        and then EV.Value ("PG_QUERY_TIMEOUT_MS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("PG_QUERY_TIMEOUT_MS"), 1, Max_Timeout_Ms, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PG_QUERY_TIMEOUT_MS");
+            return;
+         end if;
+         Cfg.PG_Query_Timeout_Ms := Num;
+      end if;
+
+      if EV.Exists ("PG_TX_TIMEOUT_MS")
+        and then EV.Value ("PG_TX_TIMEOUT_MS") /= ""
+      then
+         Parse_Positive_Bounded
+           (EV.Value ("PG_TX_TIMEOUT_MS"), 1, Max_Timeout_Ms, Num, Valid);
+         if not Valid then
+            Logger.Log_Event
+              (Logger.Severity_ERROR, "config_error",
+               "Invalid PG_TX_TIMEOUT_MS");
+            return;
+         end if;
+         Cfg.PG_Tx_Timeout_Ms := Num;
+      end if;
+
       if EV.Exists ("RATE_LIMIT_ENABLED")
         and then EV.Value ("RATE_LIMIT_ENABLED") /= ""
       then
@@ -290,6 +332,24 @@ is
                     (Val, 1, Max_Timeout_Ms, Num, Valid);
                   if Valid then
                      Cfg.Idle_Timeout_Ms := Num;
+                  end if;
+               elsif Arg = "--request-timeout-ms" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Timeout_Ms, Num, Valid);
+                  if Valid then
+                     Cfg.Request_Timeout_Ms := Num;
+                  end if;
+               elsif Arg = "--pg-query-timeout-ms" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Timeout_Ms, Num, Valid);
+                  if Valid then
+                     Cfg.PG_Query_Timeout_Ms := Num;
+                  end if;
+               elsif Arg = "--pg-tx-timeout-ms" then
+                  Parse_Positive_Bounded
+                    (Val, 1, Max_Timeout_Ms, Num, Valid);
+                  if Valid then
+                     Cfg.PG_Tx_Timeout_Ms := Num;
                   end if;
                elsif Arg = "--rate-limit-enabled" then
                   Parse_Boolean (Val, Flag, Valid);

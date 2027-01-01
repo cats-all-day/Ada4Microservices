@@ -7,6 +7,7 @@ with HTTP2.HPACK;
 with HTTP2_Router.Types;
 with HTTP_Client.Types;
 with PG_Wire.Types;
+with PG_Pooler.Transaction;
 with TLS_Client.Types;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.App;
@@ -17,6 +18,7 @@ is
    use type Interfaces.Unsigned_32;
    use type HTTP2.Types.Window_Size;
    use type HTTP2.HPACK.Field_List;
+   use type PG_Pooler.Transaction.Tx_Options;
 
    Max_Steps_Per_Request : constant Positive := 16;
    subtype Step_Count_Type is Natural range 0 .. Max_Steps_Per_Request;
@@ -78,9 +80,11 @@ is
         HTTP2_Router.Types.Status_200_OK;
       --  Action_Stream_Response fields:
       Stream_Tag    : Interfaces.Unsigned_32              := 0;
-      --  Action_Query_DB fields:
+      --  Action_Query_DB / Action_Tx_* fields:
       PG_Query_Len  : PG_Wire.Types.Byte_Count            := 0;
       Query_Tag     : Interfaces.Unsigned_32              := 0;
+      Tx_Opts       : PG_Pooler.Transaction.Tx_Options    :=
+        PG_Pooler.Transaction.Default_Tx_Options;
       --  Action_Call_HTTP fields:
       Out_Req       : HTTP_Client.Types.Request_Spec      :=
         HTTP_Client.Types.Empty_Request;
@@ -110,12 +114,20 @@ is
      (Kind         : Tx_Action_Kind;
       Query_Tag    : Interfaces.Unsigned_32;
       PG_Query_Len : PG_Wire.Types.Byte_Count := 0;
-      Next         : out Next_Action)
-     with Post =>
-       Next.Kind = Kind
-       and then Next.Query_Tag = Query_Tag
-       and then Next.PG_Query_Len =
-         (if Kind = Action_Tx_Query then PG_Query_Len else 0);
+      Next         : out Next_Action;
+      Tx_Opts      : PG_Pooler.Transaction.Tx_Options :=
+        PG_Pooler.Transaction.Default_Tx_Options)
+     with Pre  =>
+            (if Kind = Action_Tx_Begin then
+               PG_Pooler.Transaction.Is_Valid_Tx_Options (Tx_Opts)),
+          Post =>
+            Next.Kind = Kind
+            and then Next.Query_Tag = Query_Tag
+            and then Next.PG_Query_Len =
+              (if Kind = Action_Tx_Query then PG_Query_Len else 0)
+            and then Next.Tx_Opts =
+              (if Kind = Action_Tx_Begin then Tx_Opts
+               else PG_Pooler.Transaction.Default_Tx_Options);
 
    procedure Emit_HTTP_JSON
      (Request_Tag  : Interfaces.Unsigned_32;

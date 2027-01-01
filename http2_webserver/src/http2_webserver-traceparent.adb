@@ -275,4 +275,157 @@ is
       OK := (Stat = HTTP_Client.Types.Status_OK);
    end Inject_Header;
 
+   procedure Parse_Tracestate
+     (Raw : HTTP2.Types.Octet_Array;
+      TS  : out Bounded_Tracestate;
+      OK  : out Boolean)
+   is
+      First_Idx : Natural;
+      Last_Idx  : Natural;
+      Trim_Len  : Natural;
+   begin
+      TS := Empty_Tracestate;
+      OK := False;
+
+      if Raw'Length = 0 then
+         return;
+      end if;
+
+      First_Idx := Raw'First;
+      Last_Idx  := Raw'Last;
+
+      while First_Idx <= Last_Idx
+        and then (Raw (First_Idx) = 16#20# or else Raw (First_Idx) = 16#09#)
+      loop
+         pragma Loop_Invariant (First_Idx >= Raw'First);
+         pragma Loop_Invariant (Last_Idx = Raw'Last);
+         pragma Loop_Variant (Increases => First_Idx);
+         First_Idx := First_Idx + 1;
+      end loop;
+
+      if First_Idx > Last_Idx then
+         return;
+      end if;
+
+      while Last_Idx > First_Idx
+        and then (Raw (Last_Idx) = 16#20# or else Raw (Last_Idx) = 16#09#)
+      loop
+         pragma Loop_Invariant (First_Idx in Raw'Range);
+         pragma Loop_Invariant (Last_Idx in First_Idx .. Raw'Last);
+         pragma Loop_Variant (Decreases => Last_Idx);
+         Last_Idx := Last_Idx - 1;
+      end loop;
+
+      Trim_Len := Last_Idx - First_Idx + 1;
+      if Trim_Len > Max_Tracestate_Length then
+         return;
+      end if;
+
+      for I in 0 .. Trim_Len - 1 loop
+         declare
+            B : constant HTTP2.Types.Octet := Raw (First_Idx + I);
+         begin
+            if not Is_Valid_Tracestate_Byte (B) then
+               TS := Empty_Tracestate;
+               return;
+            end if;
+            TS.Data (1 + I) := Character'Val (B);
+         end;
+         pragma Loop_Invariant
+           (for all K in 1 .. 1 + I =>
+              Is_Valid_Tracestate_Byte
+                (HTTP2.Types.Octet (Character'Pos (TS.Data (K)))));
+      end loop;
+
+      TS.Length := Trim_Len;
+      OK        := True;
+   end Parse_Tracestate;
+
+   procedure Parse_Tracestate_String
+     (Raw : String;
+      TS  : out Bounded_Tracestate;
+      OK  : out Boolean)
+   is
+      First_Idx : Positive;
+      Last_Idx  : Natural;
+      Trim_Len  : Natural;
+   begin
+      TS := Empty_Tracestate;
+      OK := False;
+
+      if Raw'Length = 0 then
+         return;
+      end if;
+
+      First_Idx := Raw'First;
+      Last_Idx  := Raw'Last;
+
+      while First_Idx <= Last_Idx
+        and then (Raw (First_Idx) = ' '
+                  or else Character'Pos (Raw (First_Idx)) = 9)
+      loop
+         pragma Loop_Invariant (First_Idx >= Raw'First);
+         pragma Loop_Invariant (Last_Idx = Raw'Last);
+         pragma Loop_Variant (Increases => First_Idx);
+         if First_Idx = Last_Idx then
+            return;
+         end if;
+         First_Idx := First_Idx + 1;
+      end loop;
+
+      while Last_Idx > First_Idx
+        and then (Raw (Last_Idx) = ' '
+                  or else Character'Pos (Raw (Last_Idx)) = 9)
+      loop
+         pragma Loop_Invariant (First_Idx in Raw'Range);
+         pragma Loop_Invariant (Last_Idx in First_Idx .. Raw'Last);
+         pragma Loop_Variant (Decreases => Last_Idx);
+         Last_Idx := Last_Idx - 1;
+      end loop;
+
+      Trim_Len := Last_Idx - First_Idx + 1;
+      if Trim_Len > Max_Tracestate_Length then
+         return;
+      end if;
+
+      for I in 0 .. Trim_Len - 1 loop
+         declare
+            Ch : constant Character := Raw (First_Idx + I);
+            B  : constant HTTP2.Types.Octet :=
+              HTTP2.Types.Octet (Character'Pos (Ch));
+         begin
+            if not Is_Valid_Tracestate_Byte (B) then
+               TS := Empty_Tracestate;
+               return;
+            end if;
+            TS.Data (1 + I) := Ch;
+         end;
+         pragma Loop_Invariant
+           (for all K in 1 .. 1 + I =>
+              Is_Valid_Tracestate_Byte
+                (HTTP2.Types.Octet (Character'Pos (TS.Data (K)))));
+      end loop;
+
+      TS.Length := Trim_Len;
+      OK        := True;
+   end Parse_Tracestate_String;
+
+   procedure Inject_Tracestate_Header
+     (Req : in out HTTP_Client.Types.Request_Spec;
+      TS  : Bounded_Tracestate;
+      OK  : out Boolean)
+   is
+      use type HTTP_Client.Types.Client_Status;
+      Stat : HTTP_Client.Types.Client_Status;
+   begin
+      if HTTP_Client.Types.Has_Header (Req.Headers, "tracestate") then
+         OK := True;
+         return;
+      end if;
+
+      HTTP_Client.Types.Add_Header
+        (Req, "tracestate", TS.Data (1 .. TS.Length), Stat);
+      OK := (Stat = HTTP_Client.Types.Status_OK);
+   end Inject_Tracestate_Header;
+
 end HTTP2_Webserver.Traceparent;

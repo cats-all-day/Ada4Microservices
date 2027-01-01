@@ -26,17 +26,30 @@ def recv_exact(conn: socket.socket, n: int) -> bytes:
 
 def handle(conn: socket.socket) -> None:
     try:
-        # Read StartupMessage: 4-byte length + body
+        # Read StartupMessage or CancelRequest: 4-byte length + body
         hdr = recv_exact(conn, 4)
         if len(hdr) < 4:
             return
         total_len = struct.unpack("!I", hdr)[0]
         if total_len < 8 or total_len > 65536:
             return
-        _ = recv_exact(conn, total_len - 4)
+        body = recv_exact(conn, total_len - 4)
+        if len(body) >= 4 and struct.unpack("!I", body[:4])[0] == 80877102:
+            # Out-of-band PostgreSQL CancelRequest (code 80877102)
+            if len(body) >= 12:
+                pid = struct.unpack("!I", body[4:8])[0]
+                key = body[8:12]
+                if pid == 4242 and key == b"\x11\x22\x33\x44":
+                    with open("/tmp/ada4m_ws_v7_cancel_seen", "w") as f:
+                        f.write("cancelled\n")
+            return
 
-        # Reply AuthenticationOk + ReadyForQuery('I')
-        conn.sendall(msg(b"R", struct.pack("!I", 0)) + msg(b"Z", b"I"))
+        # Reply AuthenticationOk + BackendKeyData(4242, 0x11223344) + ReadyForQuery('I')
+        conn.sendall(
+            msg(b"R", struct.pack("!I", 0))
+            + msg(b"K", struct.pack("!I", 4242) + b"\x11\x22\x33\x44")
+            + msg(b"Z", b"I")
+        )
 
         while True:
             mtype = recv_exact(conn, 1)
@@ -48,11 +61,25 @@ def handle(conn: socket.socket) -> None:
             mlen = struct.unpack("!I", mlen_raw)[0]
             if mlen < 4 or mlen > 65536:
                 return
-            _ = recv_exact(conn, mlen - 4)
+            payload = recv_exact(conn, mlen - 4)
 
             if mtype == b"X":  # Terminate
                 return
             elif mtype in (b"Q", b"S"):  # Simple Query or Extended Sync
+                if b"STALL_QUERY" in payload:
+                    import time
+                    time.sleep(2.0)
+                    return
+                if payload.startswith(b"BEGIN"):
+                    sql_txt = payload.rstrip(b"\x00").decode("ascii", errors="ignore")
+                    with open("/tmp/ada4m_ws_v7_begin_sql", "w") as f:
+                        f.write(sql_txt)
+                    resp = (
+                        msg(b"C", b"BEGIN\x00")
+                        + msg(b"Z", b"T")
+                    )
+                    conn.sendall(resp)
+                    continue
                 # RowDescription (1 text column "v") + DataRow("db_ok")
                 # + CommandComplete("SELECT 1") + ReadyForQuery('I')
                 col = (

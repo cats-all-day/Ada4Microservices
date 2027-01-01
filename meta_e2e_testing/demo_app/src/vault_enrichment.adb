@@ -20,8 +20,11 @@ is
         Enrichment_Callbacks.Enrichment_Server.Default_On_DB_Reply'Access,
       On_HTTP_Reply   =>
         Enrichment_Callbacks.Enrichment_Server.Default_On_HTTP_Reply'Access,
-      On_Stream_Chunk =>
-        Enrichment_Callbacks.Enrichment_Server.Default_On_Stream_Chunk'Access);
+      On_Stream_Chunk  =>
+        Enrichment_Callbacks.Enrichment_Server.Default_On_Stream_Chunk'Access,
+      On_Request_Chunk =>
+        Enrichment_Callbacks.Enrichment_Server
+          .Default_On_Request_Chunk'Access);
    Bookends : constant Enrichment_Callbacks.Enrichment_Server.Outer_Bookends :=
      (On_Request_Enter => Enrichment_Callbacks.On_Request_Enter'Access,
       On_Response_Emit => Enrichment_Callbacks.On_Response_Emit'Access);

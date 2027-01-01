@@ -905,3 +905,372 @@ fix cycle is recorded here before modifying code.
   - `http2_webserver.gpr`: **11,331 / 11,331 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`).
   - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **11,500 / 11,500 checks proved** (0 unproved, 0 justified).
 - **Test (`test_http2_webserver`):** **ALL TESTS PASSED**.
+
+---
+
+## Roadmap v6 — W3C `tracestate`, PG & Stream Deadlines, Configurable Inbound Ceiling & DATA Streaming, & Shrinking `SPARK_Mode => Off`
+
+### Iteration 1 (v6) — `HTTP2_Webserver.Server_Logic`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `http2_webserver-server_logic.ads:150:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatyg` 79-column limit)
+- **Diagnosis:** Comment on line 150 of `http2_webserver-server_logic.ads` was 80 characters.
+- **Fix / Diff Summary:** Wrapped comment on line 150 of `http2_webserver-server_logic.ads` under 79 characters.
+- **Outcome:** Re-running `build` and `gnatprove` on the new SPARK Gold units.
+
+### Iteration 2 (v6) — `HTTP2_Webserver.HTTP_Client_Logic`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-http_client_logic.adb:49:07: warning: "Unsigned_8" is already use-visible` / `use clause for type "RCode_Value" has no effect`
+  - `http2_webserver-http_client_logic.adb:105:26: error: "Format_Authority_Str" not declared in "Types"`
+  - `http2_webserver-http_client_logic.adb:145:52: error: "To_Lower_Byte" not declared in "Types"`
+- **Counterexample (if any):** N/A (Ada compile-time checks)
+- **Diagnosis:** `RCode_Value` is a subtype of `Unsigned_8` already use-visible via `HTTP2.Types.Octet`; `Format_Authority_Str` and `To_Lower_Byte` were local helpers in `HTTP_Client_Driver` rather than `HTTP_Client.Types`.
+- **Fix / Diff Summary:** Removed redundant `use type RCode_Value;` and implemented pure SPARK Gold `To_Lower_Byte` and `Format_Authority` (zero `'Image`, bounded port formatting) directly inside `HTTP2_Webserver.HTTP_Client_Logic`.
+- **Outcome:** Re-running `build`.
+
+### Iteration 3 (v6) — `HTTP2_Webserver.HTTP_Client_Logic`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `http2_webserver-http_client_logic.ads:19:04: warning: use clause for type "Port_Number" has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A (`-gnatwae`)
+- **Diagnosis:** `HTTP_Client.Types.Port_Number` is a subtype of `Standard.Positive`, whose operators are already visible.
+- **Fix / Diff Summary:** Removed redundant `use type HTTP_Client.Types.Port_Number;` from `http2_webserver-http_client_logic.ads`.
+- **Outcome:** `http2_webserver` build PASS (1.48 s); moving to `gnatprove`.
+
+### Iteration 4 (v6) — `HTTP2_Webserver.App.Extract_Request_Metadata`
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:** `http2_webserver-app.adb:195, 209: error: non-scalar object or object with address clause declared before loop-invariant is not yet supported`
+- **Counterexample (if any):** N/A (SPARK RM loop-invariant placement rule)
+- **Diagnosis:** `pragma Loop_Invariant` in `Extract_Request_Metadata` was placed at the end of the `for I in 1 .. Fields.Count loop` after nested `declare` blocks declaring non-scalar `Parsed` and `Parsed_TS` records.
+- **Fix / Diff Summary:** Moved `pragma Loop_Invariant` to the very top of the `for` loop in `Extract_Request_Metadata` (before any `declare` block).
+- **Outcome:** Continuing with `Server` wiring before re-running `build` and `gnatprove`.
+
+### Iteration 5 (v6) — `HTTP2_Webserver.HTTP_Client_Driver` & `HTTP2_Webserver.Server`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-http_client_driver.adb:3007:49: error: pragma "Unreferenced" argument must be in same declarative part`
+  - `http2_webserver-server.adb:908:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatwae -gnatyg`)
+- **Diagnosis:** `pragma Unreferenced (Failed);` in `Cancel_For_Stream` appeared inside a nested `if` rather than the declarative part of `Cancel_For_Stream`, and `C.Rx_Buf (Data_Start .. Data_Start + Data_Len - 1),` reached 80 columns.
+- **Fix / Diff Summary:** Scoped `Failed` inside a local `declare` block in `HTTP_Client_Driver.Cancel_For_Stream` and wrapped the slice expression in `Server.Handle_Data_Event` under 79 columns.
+- **Outcome:** `http2_webserver` build PASS (2.08 s).
+
+### Iteration 6 (v6) — `Test_HTTP2_Webserver` & E2E Apps (`App_Handlers.On_Request_Chunk`)
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:** `test_http2_webserver.adb:1109:12: error: no value supplied for component "On_Request_Chunk"`
+- **Counterexample (if any):** N/A (Ada record aggregate completeness)
+- **Diagnosis:** Adding `On_Request_Chunk` to `Server.App_Handlers` required updating existing named `App_Handlers` record aggregates in `test_http2_webserver.adb`, `e2e_app.adb`, `vault_api.adb`, and `vault_enrichment.adb`.
+- **Fix / Diff Summary:** Added `On_Request_Chunk => ...Default_On_Request_Chunk'Access` to the existing `App_Handlers` aggregates and added `Test_Roadmap_V6_Unit_And_Live` + `h2c_v6_verify.py`.
+- **Outcome:** PASS — all unit, live `h2c`, GNATprove, and Compose E2E gates passed.
+
+### Milestone (Roadmap v6) — W3C `tracestate`, PG & Stream Deadlines, Configurable Inbound Ceiling & DATA Streaming, & Shrinking `SPARK_Mode => Off` (PASS)
+- **Changes:**
+  - **W3C `tracestate` Pass-Through:** Added bounded `Bounded_Tracestate` (`Max_Tracestate_Length = 512`), `Is_Valid_Tracestate_Byte`, `Is_Valid_Tracestate`, `Parse_Tracestate`, `Parse_Tracestate_String`, `Tracestate_To_String`, and `Inject_Tracestate_Header` to pure SPARK Gold `HTTP2_Webserver.Traceparent`. Updated `App.Extract_Request_Metadata` with a proved postcondition discarding `tracestate` whenever inbound `traceparent` is missing or invalid (regardless of header order). Wired `Current_Request_Tracestate` in `Server` and unchanged outbound forwarding via `HTTP_Client_Logic.Prepare_Outbound_Trace` and `HTTP_Client_Driver.Submit_Request`.
+  - **`PG_Driver` Query / Transaction Timeouts & Per-Stream Overall Request Deadline:** Added `Request_Timeout_Ms` (`REQUEST_TIMEOUT_MS` / `--request-timeout-ms`, default `30_000`), `PG_Query_Timeout_Ms` (`PG_QUERY_TIMEOUT_MS` / `--pg-query-timeout-ms`, default `5_000`), and `PG_Tx_Timeout_Ms` (`PG_TX_TIMEOUT_MS` / `--pg-tx-timeout-ms`, default `15_000`) to `Config`/`Env`. Added `PG_Driver.Check_Timeouts`, `PG_Driver.Cancel_For_Stream`, and `HTTP_Client_Driver.Cancel_For_Stream` so wedged queries or abandoned pinned transactions recycle their backend slot cleanly and return `504 Gateway Timeout`. Added monotonic per-stream `Deadline_Ms` in `Server`, remaining-budget propagation (`Clamp_Step_Timeout_Ms`) to downstream DB/HTTP calls, deadline-aware `poll(2)` wakeup, and `504 Gateway Timeout` (`"request_timeout"`) / `RST_STREAM` cleanup on expiry.
+  - **Configurable Inbound Request Body Ceiling + Uniform-Slot Inbound `DATA` Streaming:** Added GPR scenario variable `ADA4M_INBOUND_BODY_CEILING` (`16k` default, `64k`, `256k`, `1m`) selecting `HTTP2_Webserver.Inbound_Limits.Max_Inbound_Body_Bytes`, scaling default-limit routes while preserving tighter per-route caps via `Server_Logic.Effective_Inbound_Body_Limit`, and replaced full-slot copies with in-place `Reset_Stream_Slot`. Added push-based `Request_Chunk_Hook` (`On_Request_Chunk`) to `Server.App_Handlers` reusing each slot's fixed `Body_Buf` in chunks via `Server_Logic.Step_Streaming_Data` while preserving `Stream_Context` into `On_Request`.
+  - **Shrinking `SPARK_Mode => Off`:** Extracted pure SPARK Gold `HTTP2_Webserver.Server_Logic` (`Pure, SPARK_Mode => On`) and `HTTP2_Webserver.HTTP_Client_Logic` (`SPARK_Mode => On`) covering deadline/budget math, poll-timeout planning, inbound buffered/streaming `DATA` reducers, octet shifting, ALPN/endpoint matching, DNS failover classification, poll-interest mapping, outbound trace propagation, H2 request header normalization, H2 response header extraction/1xx counting, and static pool-slot allocation.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):**
+  - `http2_webserver` (`16k` default): PASS (0 warnings, 0 errors).
+  - `http2_webserver` (`ADA4M_INBOUND_BODY_CEILING=64k` and `1m`): PASS (0 warnings, 0 errors).
+  - `meta_e2e_testing/e2e_app` & `meta_e2e_testing/demo_app`: PASS (0 warnings, 0 errors).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):**
+  - `http2_webserver.gpr`: **1,116 / 1,116 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`).
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **1,285 / 1,285 checks proved** (0 unproved, 0 justified).
+- **Unit & Live `h2c` Tests (`alr -n test`):** **ALL TESTS PASSED** (including `Test_Roadmap_V6_Unit_And_Live` and `h2c_v6_verify.py`).
+- **Live Compose E2E (`meta_e2e_testing`):**
+  - `test_pg19_e2e.py`: **ALL PG 19 E2E CHECKS PASSED** (41 s).
+  - `test_demo_e2e.py`: **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (44 s).
+
+---
+
+## Roadmap v7 — Per-Route Inbound Streaming Opt-In, PG `CancelRequest` & Fast Recovery, Configurable DB Query Ceiling & Tx Modes, & `PG_Logic` Extraction
+
+### Iteration 1 (v7) — `HTTP2_Webserver.PG_Driver`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `http2_webserver-pg_driver.adb:2318:80: (style) this line is too long: 80 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatyg` 79-column limit)
+- **Diagnosis:** `Mask := To_Poll_Mask (Cancel_Poll_Interest (Drv.Cancels (I).State));` was 80 columns.
+- **Fix / Diff Summary:** Wrapped line 2318 in `http2_webserver-pg_driver.adb` under 79 columns.
+- **Outcome:** Re-running `build` and `gnatprove`.
+
+### Iteration 2 (v7) — `HTTP2_Webserver.PG_Logic`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-pg_logic.adb:155:19: warning: use clause for type "UInt64" has no effect [-gnatwu]`
+  - `http2_webserver-pg_logic.ads:146:80: (style) this line is too long: 81 [-gnatyM]`
+- **Counterexample (if any):** N/A (`-gnatwae -gnatyg`)
+- **Diagnosis:** `PG_Wire.Types.UInt64` is a subtype of `Interfaces.Unsigned_64` already use-visible in `PG_Logic.ads`, and the postcondition line on `Append_PG_Bytes` reached 81 columns.
+- **Fix / Diff Summary:** Removed redundant `use type PG_Wire.Types.UInt64;` in `http2_webserver-pg_logic.adb` and wrapped line 146 of `http2_webserver-pg_logic.ads` under 79 columns.
+- **Outcome:** Re-running `build` (`2k`, `32k`, `128k`), `test`, and `gnatprove`.
+
+### Iteration 3 (v7) — `HTTP2_Webserver.Server` (`Check_Stream_Deadlines` Ordering)
+- **Gate:** `test` (`alr -n test` / `h2c_v6_verify.py`)
+- **Check / Message:** `AssertionError: expected request_timeout 504 body, got 'http_failed'` (latency 304 ms on 300 ms request deadline)
+- **Counterexample (if any):** N/A (live timing race when remaining budget equals downstream step timeout)
+- **Diagnosis:** Because remaining-budget propagation clamped the outbound HTTP step timeout to the exact stream deadline (`300 ms`), both `HTTP_Client_Driver.Check_Timeouts` and `Check_Stream_Deadlines` became due on the same poll wakeup; running `HTTP_Client_Driver.Check_Timeouts` + `Deliver_HTTP_Replies` before `Check_Stream_Deadlines` delivered a `502` reply before the stream's `504 Gateway Timeout` fired.
+- **Fix / Diff Summary:** Moved `Check_Stream_Deadlines (Srv)` to run before `PG_Driver.Check_Timeouts` and `HTTP_Client_Driver.Check_Timeouts` in `Server.Run` so an expired overall stream deadline always takes precedence and returns `504 Gateway Timeout`.
+- **Outcome:** Re-running `alr -n test`.
+
+### Iteration 4 (v7) — `HTTP2_Webserver.PG_Logic.Step_Auth_Message`
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`)
+- **Check / Message:**
+  - `http2_webserver-pg_logic.adb:118:07: warning: initialization of "Last" has no effect`
+  - `http2_webserver-pg_logic.adb:221:31: medium: precondition might fail, cannot prove State.Phase = SCRAM_First_Sent`
+  - `http2_webserver-pg_logic.adb:245:28: medium: precondition might fail` (`SCRAM_Verify_Server_Final`: `State.Phase = SCRAM_Final_Sent`)
+- **Counterexample (if any):** Out-of-order `Auth_SASL_Continue` or `Auth_SASL_Final` arriving before `SCRAM_Client_First` / `SCRAM_Process_Server_First` completed.
+- **Diagnosis:** Moving PostgreSQL auth stepping out of `SPARK_Mode => Off` into SPARK Gold `PG_Logic` exposed missing runtime guards on `SCRAM.Phase`, `SCRAM.Client_Nonce_Len`, and `SCRAM.First_Bare_Len` before invoking `SCRAM_Process_Server_First` and `SCRAM_Verify_Server_Final`.
+- **Fix / Diff Summary:** Removed unused `:= 0` on `Last` and added fail-closed phase/length checks (`SCRAM.Phase = SCRAM_First_Sent and then SCRAM.Client_Nonce_Len > 0 and then SCRAM.First_Bare_Len > 0` before `SCRAM_Process_Server_First`, and `SCRAM.Phase = SCRAM_Final_Sent` before `SCRAM_Verify_Server_Final`) in `http2_webserver-pg_logic.adb`.
+- **Outcome:** PASS — all Roadmap v7 build, SPARK Gold GNATprove, unit/live `h2c`, and Compose E2E gates passed.
+
+### Milestone (Roadmap v7) — Per-Route Inbound Streaming Opt-In, PG `CancelRequest` & Fast Recovery, Configurable DB Query Ceiling & Tx Modes, & `PG_Logic` Extraction (PASS)
+- **Changes:**
+  - **Per-Route Opt-In for `On_Request_Chunk`:** Added `Stream_Inbound_Body : Boolean := False` to `HTTP2_Router.Dispatch.Route_Entry`, `Make_Route`, and `Match_Result` (with formal `Contract_Cases` propagation), plus `Server_Logic.Should_Stream_Inbound` so `On_Request_Chunk` activates only on routes that explicitly set `Stream_Inbound_Body => True`, leaving normal JSON routes receiving `Request_Body` directly in `On_Request`.
+  - **PostgreSQL `CancelRequest` & Immediate Timeout Reconnect:** Added non-blocking out-of-band `Cancel_Slot` sockets in `PG_Driver` encoding PostgreSQL `CancelRequest` via `PG_Logic.Prepare_Cancel_Packet` / `PG_Wire.Frontend.Encode_Cancel_Request`, and `Immediate_Reconnect => True` in `Drop_Backend` on query/tx timeout and stream cancellation (eliminating the 500 ms reconnect backoff on timeout-driven slot recycling).
+  - **Build-Time Configurable `Max_DB_Query_Bytes` & `Action_Tx_Begin` Isolation/Read-Only Modes:** Added GPR scenario variable `ADA4M_DB_QUERY_CEILING` (`2k` default, `8k`, `32k`, `128k`) selecting `HTTP2_Webserver.DB_Query_Limits.Max_DB_Query_Bytes` (and sizing `PG_Driver.Max_PG_Buf` accordingly). Exposed `Tx_Opts : PG_Pooler.Transaction.Tx_Options` on `Workflow.Next_Action`, `Workflow.Emit_Tx_Step`, and `PG_Driver.Submit_Tx_Begin`, encoding `BEGIN [ISOLATION LEVEL ...] [READ ONLY] [DEFERRABLE]` via `PG_Pooler.Transaction.Encode_Begin_Frame`.
+  - **Shrinking `SPARK_Mode => Off` (`PG_Logic` & `Server_Logic`):** Extracted pure SPARK Gold `HTTP2_Webserver.PG_Logic` (`SPARK_Mode => On`) covering backend/cancel slot states, poll-interest mapping, query/tx timeout classification, `CancelRequest` encoding, fail-closed SCRAM/MD5/Cleartext auth-handshake stepping (`Step_Auth_Message`), and bounded PG byte-buffer helpers; expanded `Server_Logic` with `Should_Stream_Inbound`, `Inc_Pending`, and `Dec_Pending`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):**
+  - `http2_router`: PASS (0 warnings, 0 errors).
+  - `http2_webserver` (`2k` default and `ADA4M_DB_QUERY_CEILING=32k`): PASS (0 warnings, 0 errors).
+  - `meta_e2e_testing/e2e_app` & `meta_e2e_testing/demo_app`: PASS (0 warnings, 0 errors).
+- **GNATprove (`--level=2 --mode=all --warnings=error --checks-as-errors=on --no-subprojects`):**
+  - `http2_webserver.gpr`: **1,461 / 1,461 checks proved** (0 unproved, 0 justified, 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`).
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **1,630 / 1,630 checks proved** (0 unproved, 0 justified).
+  - `http2_router.gpr` (`-u http2_router-dispatch.adb http2_router-session.adb`): **258 / 258 checks proved** (0 unproved, 0 justified).
+- **Unit & Live `h2c` Tests (`alr -n test`):**
+  - `http2_router`: PASS.
+  - `http2_webserver`: **ALL TESTS PASSED** (including `Test_Roadmap_V7_Unit_And_Live` and updated `h2c_v6_verify.py` verifying per-route streaming vs buffered JSON coexistence, wire `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, out-of-band `CancelRequest`, and immediate timeout reconnect).
+- **Live Compose E2E (`meta_e2e_testing`):**
+  - `test_pg19_e2e.py`: **ALL PG 19 E2E CHECKS PASSED** (37 s).
+  - `test_demo_e2e.py`: **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (56 s).
+
+---
+
+## Roadmap v8 — Minimal `SPARK_Mode => Off` Footprint & `HTTP_Client_Driver.Next_Timeout_Ms`
+
+### Iteration 1 (v8) — `HTTP2_Webserver.Logger`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-env.adb:52:22: error: "Severity_ERROR" not declared in "Logger"`
+  - `http2_webserver-logger.ads:11:04: warning: use clause for type "Log_Severity" has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A (Ada subtype visibility rule)
+- **Diagnosis:** Re-exporting `subtype Log_Severity is HTTP2_Webserver.Log_Format.Log_Severity;` in `HTTP2_Webserver.Logger` does not automatically expose the enumeration literals `Severity_INFO`, `Severity_WARNING`, and `Severity_ERROR` under `Logger.*`, and `use all type` is unused inside `Logger.ads`.
+- **Fix / Diff Summary:** Removed `use all type` from `http2_webserver-logger.ads` and added `function Severity_INFO/Severity_WARNING/Severity_ERROR return Log_Severity renames HTTP2_Webserver.Log_Format.Severity_*;`.
+- **Outcome:** Re-running `http2_webserver` build.
+
+### Iteration 2 (v8) — `HTTP2_Webserver.HTTP_Client_Logic` & `HTTP_Client_Driver`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-http_client_driver.adb:3511:80: (style) this line is too long: 80 [-gnatyM]`
+  - `http2_webserver-http_client_logic.ads:14:21: warning: unit "HTTP2_Webserver.Config" is not referenced in spec [-gnatwu]`
+- **Counterexample (if any):** N/A (`-gnatwae -gnatyg`)
+- **Diagnosis:** One `Is_Idle_Expired` call line reached 80 columns, and `HTTP2_Webserver.Config` is only referenced inside `HTTP_Client_Logic`'s body (not spec).
+- **Fix / Diff Summary:** Wrapped line 3511 of `http2_webserver-http_client_driver.adb` under 79 columns and moved `with HTTP2_Webserver.Config;` from `http2_webserver-http_client_logic.ads` to `.adb`.
+- **Outcome:** Re-running `http2_webserver` build.
+
+### Iteration 3 (v8) — `Server_Logic.Can_Send_Conn_Window_Update` & `HTTP_Client_Logic.{Ring_Push_Slot, Is_Idle_Expired}`
+- **Gate:** `gnatprove` (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:**
+  - `http2_webserver-server_logic.ads:151:47: high: overflow check might fail, cannot prove upper bound for HTTP2.Types.Max_Window_Size - Recv_Conn_Window`
+  - `http2_webserver-http_client_logic.ads:212:16: high: overflow check might fail, cannot prove upper bound for Head + Count`
+  - `http2_webserver-http_client_logic.ads:225:23: high: overflow check might fail, cannot prove upper bound for Now_S - Last_Used_S`
+- **Counterexample (if any):** `Recv_Conn_Window = -1`; `Head = Positive'Last, Count = 1`; `Last_Used_S = -1, Now_S = Integer_64'Last`.
+- **Diagnosis:** Subtracting a possibly negative `Window_Size` from `Max_Window_Size`, adding `Head + Count` near `Positive'Last`, and subtracting a negative `Last_Used_S` from `Integer_64'Last` can overflow 32/64-bit signed integers.
+- **Fix / Diff Summary:** Rewrote `Can_Send_Conn_Window_Update` in `Long_Long_Integer`, rewrote `Ring_Push_Slot` as `if Count <= Cap - Head then Head + Count else Head - (Cap - Count)`, and guarded `Is_Idle_Expired` with `Last_Used_S >= 0`.
+- **Outcome:** Running targeted GNATprove on `Log_Format` and the modified SPARK Gold units.
+
+### Iteration 4 (v8) — `HTTP2_Webserver.Log_Format` (Modular Contracts to Prevent Prover Inlining Explosion)
+- **Gate:** `gnatprove` (`-u http2_webserver-log_format.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:** Prover timeout (>120 s) in `HTTP2_Webserver.Log_Format`
+- **Counterexample (if any):** N/A (VC blowup from automatic contextual inlining)
+- **Diagnosis:** Internal helpers `Append_Raw`, `Append_Char`, `Append_UInt64`, and `Append_JSON_Escaped` had no explicit `Post` contracts, causing GNATprove to inline all ~40 calls (including loops) directly into `Format_Access_Log` and `Format_Event_Log`. Additionally, `Append_JSON_Escaped` needed `pragma Loop_Invariant (Len <= Limit)` to keep `Limit - Len` non-negative.
+- **Fix / Diff Summary:** Added modular `Post => Len >= Len'Old` contracts on `Append_Raw`, `Append_Char`, `Append_UInt64`, and `Append_JSON_Escaped` (and `Len <= Limit` invariant in `Append_JSON_Escaped`) so GNATprove analyzes each helper independently.
+- **Outcome:** Re-running GNATprove on `http2_webserver-log_format.adb`.
+
+### Iteration 5 (v8) — `HTTP2_Webserver.Log_Format.Append_UInt64`
+- **Gate:** `gnatprove` (`-u http2_webserver-log_format.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:** `http2_webserver-log_format.adb:32:19: medium: postcondition might fail` (`Len >= Len'Old`; possible fix: loop at line 105 should mention `Len` in a loop invariant)
+- **Counterexample (if any):** N/A (missing loop invariant on `for I in 0 .. Cnt - 1`)
+- **Diagnosis:** Every VC in `Log_Format` proved (including `Format_UTC_Timestamp`, `Valid_UTF8_Seq_Len`, `Append_JSON_Escaped`, `Format_Access_Log`, and `Format_Event_Log`) except `Append_UInt64`'s postcondition because the digit-emit loop lacked `pragma Loop_Invariant (Len >= Len'Loop_Entry);`.
+- **Fix / Diff Summary:** Added `pragma Loop_Invariant (Len >= Len'Loop_Entry);` to the digit-emit loop in `Append_UInt64`.
+- **Outcome:** Re-running full `http2_webserver.gpr` GNATprove.
+
+### Iteration 6 (v8) — `HTTP2_Webserver.Logger` & `Test_HTTP2_Webserver.Test_Roadmap_V8_Unit`
+- **Gate:** `test` (`alr -n test`)
+- **Check / Message:**
+  - `test_http2_webserver.adb:659:40: error: operator for type "Log_Severity" defined at http2_webserver-log_format.ads:9 is not directly visible`
+  - `test_http2_webserver.adb:2936:43: error: operator for type "Window_Size" defined at http2-types.ads:158 is not directly visible`
+  - `test_http2_webserver.adb:2977:27: error: "Set_Host" not declared in "Types"` / `"Set_Path" not declared in "Types"`
+- **Counterexample (if any):** N/A (Ada operator visibility & `HTTP_Client.Types` helper names)
+- **Diagnosis:** Existing `Test_Logger` had `use HTTP2_Webserver.Logger;` without `use type Log_Format.Log_Severity;` (which no longer brings `"="` into scope once `Log_Severity` is a subtype of `Log_Format.Log_Severity`); `Test_Roadmap_V8_Unit` needed `use type HTTP2.Types.Window_Size;` for `-1` and `Make_Host`/`Make_Path` instead of `Set_Host`/`Set_Path`.
+- **Fix / Diff Summary:** Added `function "=" (L, R : Log_Severity) return Boolean renames HTTP2_Webserver.Log_Format."=";` to `HTTP2_Webserver.Logger` for 100% backwards-compatible operator visibility; added `use type HTTP2.Types.Window_Size;` and switched to `Make_Host`/`Make_Path` in `Test_Roadmap_V8_Unit`.
+- **Outcome:** Re-running `alr -n test`.
+
+### Iteration 7 (v8) — `HTTP2_Webserver.Server_Logic`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:** `http2_webserver-server_logic.ads:19:04: warning: use clause for type "Window_Size" defined at http2-types.ads:158 has no effect [-gnatwu]`
+- **Counterexample (if any):** N/A (`-gnatwae`)
+- **Diagnosis:** Rewriting `Can_Send_Conn_Window_Update` in `Long_Long_Integer` eliminated the last `Window_Size` operator in `Server_Logic.ads`.
+- **Fix / Diff Summary:** Removed unused `use type HTTP2.Types.Window_Size;` from `http2_webserver-server_logic.ads`.
+- **Outcome:** Re-running `http2_webserver` build and `alr -n test`.
+
+### Milestone (Roadmap v8) — Minimal `SPARK_Mode => Off` Footprint & `HTTP_Client_Driver.Next_Timeout_Ms` (PASS)
+- **Changes:**
+  - **Pure SPARK Gold `HTTP2_Webserver.Log_Format` (`Pure, SPARK_Mode => On`):** Extracted all RFC 3339 UTC timestamp formatting (Howard Hinnant `civil_from_days` clamped to year 9999), strict UTF-8 sequence validation (`Valid_UTF8_Seq_Len`), RFC 8259 JSON string escaping (`Append_JSON_Escaped`), `Format_Access_Log`, and `Format_Event_Log` out of `HTTP2_Webserver.Logger` into `HTTP2_Webserver.Log_Format` (532 LOC proved at SPARK Gold). Reduced `HTTP2_Webserver.Logger` from 455 LOC to a 109-LOC (`49 .adb` + `60 .ads`) `SPARK_Mode => Off` `stdout` shell that re-exports all types/literals/operators/subprograms for 100% source compatibility.
+  - **Expanded Pure SPARK Gold Sans-I/O Logic Units:**
+    - `HTTP2_Webserver.Server_Logic`: Added overflow-safe `Can_Send_Conn_Window_Update` / `Can_Send_Stream_Window_Update` (in `Long_Long_Integer`), `Can_Reap_Idle_Conn`, `Build_Bookend_Request_Info`, and `Build_Access_Log_Entry`.
+    - `HTTP2_Webserver.HTTP_Client_Logic`: Added shared dual-query (`A` + `AAAA`) `Decide_DNS_Evaluation` (Happy Eyeballs merge, TTL clamping, multi-NS failover, search-candidate traversal), `Classify_TLS_Status`, `Compute_Min_Timeout_Ms`, overflow-free `Ring_Advance` / `Ring_Push_Slot`, and `Is_Idle_Expired`.
+    - `HTTP2_Webserver.PG_Logic`: Added `Make_Client_Cancel_Key` and `Is_Tx_Failed_Ready_Byte`.
+    - Refactored `HTTP_Client_Driver`, `PG_Driver`, and `Server` to delegate to these verified helpers and switched `HTTP_Client_Driver` slot/H2-stream deadlines from `Ada.Real_Time.Time` to monotonic `Unsigned_64` ms (`POSIX.Current_Monotonic_Ms`).
+  - **`HTTP_Client_Driver.Next_Timeout_Ms` Poll Wakeup:** Added `HTTP_Client_Driver.Next_Timeout_Ms (Drv, Default_Ms)` scanning `DNS_Resolver.Client.Next_Deadline`, active `Slots`, and active `H2_Pool` streams via `HTTP_Client_Logic.Compute_Min_Timeout_Ms`, and wired `Integer'Min (PG_Driver.Next_Reconnect_Timeout_Ms (Srv.PG, 100), HTTP_Client_Driver.Next_Timeout_Ms (Srv.Out_HTTP, 100))` into `Server.Run`'s `poll(2)` timeout calculation.
+- **SPARK Gold Footprint (`http2_webserver/src`):**
+  - `SPARK_Mode => On`: **4,837 LOC** across 14 pure units (0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`).
+  - `Logger` (`SPARK_Mode => Off`): **455 LOC -> 109 LOC** (-76%).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors across `http2_webserver`, `e2e_app`, and `demo_app`).
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):**
+  - `http2_webserver.gpr`: **1,716 / 1,716 checks proved** (+255 checks over v7; 0 unproved, 0 justified, 0 warnings).
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **1,885 / 1,885 checks proved** (0 unproved, 0 justified, 0 warnings).
+- **Unit & Live `h2c` Tests (`alr -n test`):** **ALL TESTS PASSED** (including `Test_Roadmap_V8_Unit` covering `Log_Format`, `HTTP_Client_Logic`, `Server_Logic`, `PG_Logic`, and `HTTP_Client_Driver.Next_Timeout_Ms`).
+- **Live Compose E2E (`meta_e2e_testing`):**
+  - `test_pg19_e2e.py`: **ALL PG 19 E2E CHECKS PASSED** (29 s).
+  - `test_demo_e2e.py`: **ALL ADA4MICROSERVICES DEMO E2E CHECKS PASSED** (37 s).
+
+---
+
+## Roadmap v9 — Full Sans-I/O Core Extractions (`DNS_Coordinator`, `H2_Pool_Machine`, `PG_Core`, `Server_Core`)
+
+### Iteration 1 (v9) — `HTTP2_Webserver.DNS_Coordinator`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-dns_coordinator.ads:65, 188, 189`: missing `use type` visibility for `Failure_Reason`, `DNS_Eval_Outcome`, and `Interfaces.Integer_64` in spec contracts
+  - `http2_webserver-dns_coordinator.adb:379`: `"Max_Candidates" not declared in "DNS_Local"`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Missing `use type` clauses in `dns_coordinator.ads` and wrong constant name instead of `DNS_Local.Candidate_Index'Last`.
+- **Fix / Diff Summary:** Added `use type Interfaces.Integer_64;`, `use type DNS_Resolver.Client.Failure_Reason;`, and `use type HTTP_Client_Logic.DNS_Eval_Outcome;` in `dns_coordinator.ads` (removing duplicates from `.adb`), and used `DNS_Local.Candidate_Index'Last` in `Evaluate_Job`.
+- **Outcome:** Re-running build + GNATprove on `DNS_Coordinator`.
+
+### Iteration 2 (v9) — `HTTP2_Webserver.DNS_Coordinator.Prepare_UDP_Attempt`
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_coordinator.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:** `http2_webserver-dns_coordinator.adb:107:32: error: renamed index cannot depend on variable input "Job" [E0007]`
+- **Counterexample (if any):** N/A (SPARK anti-aliasing rule)
+- **Diagnosis:** `Cand_Buf : ... renames Job.Cands.Items (Job.Cand_Idx)` is forbidden in SPARK because `Job` is an `in out` variable.
+- **Fix / Diff Summary:** Changed `Cand_Buf` to a `constant` copy of `Job.Cands.Items (Job.Cand_Idx)`.
+- **Outcome:** Re-running GNATprove on `DNS_Coordinator`.
+
+### Iteration 3 (v9) — `HTTP2_Webserver.DNS_Coordinator` (`Slots_Well_Formed` & Fail-Closed Slot State Guards)
+- **Gate:** `gnatprove` (`-u http2_webserver-dns_coordinator.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:**
+  - Precondition failures for `DNS_Resolver.Client.Slots_Well_Formed (Resolver)` across `Release_Sub_Queries`, `Prepare_UDP_Attempt`, `On_UDP_Send_Failed`, `On_Sub_UDP_Action`, `On_Sub_TCP_Data`, `On_Sub_TCP_Error`, `On_Sub_Timeout`
+  - Precondition failures for `Get_Result` (`Slot_Done`), `Get_Failure` (`Slot_Failed`), `On_TCP_Data` (`Slot_Query_TCP`)
+  - 3 unused initializations (`Q_H`, `Q_Stat`, `Q_Len`) in `Prepare_UDP_Attempt`
+- **Counterexample (if any):** N/A (missing `Slots_Well_Formed (Resolver)` pre/post/loop-invariant threading)
+- **Diagnosis:** `DNS_Coordinator` did not thread `DNS_Resolver.Client.Slots_Well_Formed (Resolver)` through its `Pre`/`Post` contracts and loop invariants, and called `Get_Result`/`Get_Failure`/`On_TCP_Data`/`On_TCP_Error` without checking `Resolver.Slots (Handle).State`.
+- **Fix / Diff Summary:** Added `Pre => DNS_Resolver.Client.Slots_Well_Formed (Resolver)` and `Post => DNS_Resolver.Client.Slots_Well_Formed (Resolver)` (plus loop invariants) to all `Resolver`-taking procedures in `DNS_Coordinator`, added fail-closed `Resolver.Slots (Handle).State` checks before `Get_Result`/`Get_Failure`/`On_TCP_Data`/`On_TCP_Error`, and removed unused initializations in `Prepare_UDP_Attempt`.
+- **Outcome:** PASS (`DNS_Coordinator` proved with 0 unproved checks).
+
+### Iteration 4 (v9) — `HTTP2_Webserver.DNS_Coordinator.On_Sub_UDP_Action`
+- **Gate:** code review (pre-test)
+- **Check / Message:** Spurious early-return guard `or else Resolver.Slots (Job.Subs (QT).Handle).State /= DNS_Resolver.Client.Slot_Query_TCP` in `On_Sub_UDP_Action` (copy-pasted from `On_Sub_TCP_Data`) would have ignored `Action_Query_Complete` (`Slot_Done`) and `Action_Query_Failed` (`Slot_Failed`) on UDP responses.
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Only `On_Sub_TCP_Data` requires `Slot_Query_TCP`; `On_Sub_UDP_Action` handles `Slot_Done`, `Slot_Query_TCP`, and `Slot_Failed` per branch.
+- **Fix / Diff Summary:** Removed the `Slot_Query_TCP` precondition guard from `On_Sub_UDP_Action` while keeping the per-branch `Slot_Done` / `Slot_Failed` fail-closed guards.
+- **Outcome:** PASS (`alr -n build` 0 warnings/errors, `DNS_Coordinator` GNATprove 10,506/10,506 checks proved, `alr -n test` ALL TESTS PASSED).
+
+### Iteration 5 (v9) — `HTTP2_Webserver.H2_Pool_Machine`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-h2_pool_machine.ads:13:11`: unused `with HTTP2.Frames;` in spec
+  - `http2_webserver-h2_pool_machine.adb:604, 661`: `Pay_Len <= Natural (Window_Increment'Last)` always true (`-gnatwc`)
+  - `http2_webserver-h2_pool_machine.adb:610, 668, 720`: `pragma Unreferenced` argument must be in same declarative part
+  - `http2_webserver-h2_pool_machine.adb:784`: redundant parentheses (`-gnatyz`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Minor `-gnatwae -gnatyg` style/warning cleanup on initial `H2_Pool_Machine` extraction.
+- **Fix / Diff Summary:** Moved `with HTTP2.Frames;` to `.adb`, removed redundant `Window_Increment'Last` checks, replaced nested `pragma Unreferenced` with explicit `if ... then null; end if;` checks, and removed redundant parentheses.
+- **Outcome:** 2 warnings remaining.
+
+### Iteration 6 (v9) — `HTTP2_Webserver.H2_Pool_Machine`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-h2_pool_machine.ads:24:04`: unused `use type Interfaces.Unsigned_64;` (`-gnatwu`)
+  - `http2_webserver-h2_pool_machine.adb:718:25`: `if Close_Now then null; end if;` has no effect (`-gnatwr`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Unused `use type` in spec and no-op `if` in GOAWAY loop.
+- **Fix / Diff Summary:** Removed unused `use type Interfaces.Unsigned_64;` and accumulated `Actions.Need_Close_Conn := Actions.Need_Close_Conn or else Close_Now;` in the GOAWAY loop.
+- **Outcome:** Build PASS; GNATprove reported missing `Connection_Valid (H.Conn)` invariant, `Copy_Field_List_Compact` `out` parameter init checks, `WU_Stat` unused warnings, and `Active_Stream_Count (H) = 0` postcondition timeout.
+
+### Iteration 7 (v9) — `HTTP2_Webserver.H2_Pool_Machine`
+- **Gate:** `gnatprove` (`-u http2_webserver-h2_pool_machine.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:**
+  - `http2_webserver-h2_pool_machine.adb:224, 369, 532, 778, 825`: `medium: precondition might fail, cannot prove Table_Valid (Conn.Streams)`
+  - `http2_webserver-h2_pool_machine.ads:164`: `low: "Dst.Arena" / "Dst.Spans" might not be set in "Copy_Field_List_Compact"`
+  - `http2_webserver-h2_pool_machine.adb:607, 663`: `warning: "WU_Stat" is set by "Queue_Window_Update" but not used` / `statement has no effect`
+  - `http2_webserver-h2_pool_machine.ads:239`: `medium: postcondition might fail, cannot prove Active_Stream_Count (H) = 0`
+  - `http2_webserver-h2_pool_machine.adb:517, 669`: `Core_Well_Formed (H)` timeout in `Process_Frames`
+- **Counterexample (if any):** N/A (missing `Connection_Valid (H.Conn)` ghost invariant and `Active_Stream_Count` zero-equivalence postcondition)
+- **Diagnosis:** `Core_Well_Formed` did not carry `HTTP2.Connection.Connection_Valid (H.Conn)` for `H2C_Open | H2C_Draining` states; `Copy_Field_List_Compact` used `out` instead of `in out` while intentionally copying only active prefix spans/arena; `Active_Stream_Count` lacked the `(Result = 0) = (for all I => not Active)` postcondition; and `Process_Frames` had a large body mixing DATA-frame handling inline.
+- **Fix / Diff Summary:** Marked `Core_Well_Formed` as `Ghost` and added `(if H.State in H2C_Open | H2C_Draining then HTTP2.Connection.Connection_Valid (H.Conn))`; added `H2C_Open | H2C_Draining` guards in `Drain_Conn_Outbound`/`Queue_Stream_Request`; changed `Copy_Field_List_Compact.Dst` to `in out`; added zero-equivalence postcondition + loop invariant to `Active_Stream_Count`; extracted `Best_Effort_Window_Update` and `Handle_Data_Frame` helpers out of `Process_Frames`.
+- **Outcome:** All checks proved except 1 timeout on `Core_Well_Formed (H)` quantified `Interim_Count` check in `Process_Frames`.
+
+### Iteration 8 (v9) — `HTTP2_Webserver.H2_Pool_Machine` (Tight Subtypes)
+- **Gate:** `gnatprove` (`-u http2_webserver-h2_pool_machine.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:** `http2_webserver-h2_pool_machine.adb:637:33: medium: loop invariant might not be preserved by an arbitrary iteration, cannot prove H.Streams (I).Interim_Count <= HTTP_Client_Logic.Max_H2_Interim_Responses` (prover timeout)
+- **Counterexample (if any):** N/A (quantified invariant over `H2_Stream_Array` on wide `Natural` fields)
+- **Diagnosis:** Encoding per-field range bounds (`Interim_Count`, `Req_Body_Len`, `Resp_Body_Len`, `CA_Len`, `Rx_Len`, `Tx_Len`, `Tx_Sent`) as a quantified predicate in `Core_Well_Formed` forced the SMT solver to re-verify all stream slots across every frame-processing branch.
+- **Fix / Diff Summary:** Tightened `H2_Stream_Entry` and `H2_Conn_Core` field subtypes (`H2_Interim_Count`, `Outbound_Body_Len_Type`, `CA_Len_Type`, `H2_Rx_Len_Type`, `H2_Tx_Len_Type`) so the Ada/SPARK type system enforces these bounds natively, leaving `Core_Well_Formed` as `H.Tx_Sent <= H.Tx_Len and then (if H.State in H2C_Open | H2C_Draining then HTTP2.Connection.Connection_Valid (H.Conn))`.
+- **Outcome:** PASS (`alr -n build` 0 warnings/errors, `H2_Pool_Machine` GNATprove 10,757/10,757 checks proved, 0 unproved; wired into `HTTP_Client_Driver` removing 565 LOC from `SPARK_Mode => Off`; `alr -n test` ALL TESTS PASSED).
+
+### Iteration 9 (v9) — `HTTP2_Webserver.PG_Core`
+- **Gate:** `build` (`alr -n build -- -gnatwae -gnatyg -gnat2022`)
+- **Check / Message:**
+  - `http2_webserver-pg_core.adb:16`: `"Wire_Error" not declared in "Types"` (type is `PG_Wire.Types.Error_Kind`)
+  - `http2_webserver-pg_core.adb:23, 43, 64`: missing previous specs (`-gnatys`)
+  - `http2_webserver-pg_core.adb:100`: `"Initial_SCRAM_State" not declared in "Auth"`
+  - `http2_webserver-pg_core.ads:295`, `.adb:1315`: 80-char lines (`-gnatyM`)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Minor type-name and `-gnatyg` style fixes on initial `PG_Core` extraction.
+- **Fix / Diff Summary:** Switched to `PG_Wire.Types.Error_Kind`, added forward specs for internal helpers, default-initialized `SCRAM` via a default-initialized `SCRAM_Client_State` constant, and wrapped the two 80-char lines.
+- **Outcome:** Build PASS; GNATprove reported 2 SPARK RM 6.4.2 aliasing checks, 1 flow-init check on `Initialize_Core`, and 1 postcondition timeout in `Handle_Backend_Dropped`.
+
+### Iteration 10 (v9) — `HTTP2_Webserver.PG_Core`
+- **Gate:** `gnatprove` (`-u http2_webserver-pg_core.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:**
+  - `http2_webserver-pg_core.adb:600`: `high: formal parameters "Core" and "Data" are aliased (SPARK RM 6.4.2)`
+  - `http2_webserver-pg_core.adb:813`: `high: formal parameters "Core" and "Payload" are aliased (SPARK RM 6.4.2)`
+  - `http2_webserver-pg_core.ads:173`: `low: "Core.Backends" might not be set in "Initialize_Core"`
+  - `http2_webserver-pg_core.ads:259`: `medium: postcondition might fail, cannot prove not Core.Backends (B_Idx).Registered` (timeout)
+- **Counterexample (if any):** N/A
+- **Diagnosis:** Passing slices of `Core.Queries` / `Core.Backends` alongside `Core : in out` violated SPARK RM 6.4.2 anti-aliasing; field-by-field loop init of `Core.Backends` didn't satisfy flow init; `Reset_Query_Slot_Fields (Core, Q_Idx)` obscured `Core.Backends (B_Idx).Registered = False` in `Handle_Backend_Dropped`.
+- **Fix / Diff Summary:** Called `Append_PG_Bytes` directly on `Core.Backends (B_Idx).Tx_Buf` and `Core.Queries (Q_Idx).Req_Buf` in `Pump_Client_Frames`; passed `(Pay_First, Pay_Last)` instead of a `Payload` slice to `Process_Auth_Frame`; initialized `Core.Backends (I)` with a whole-record aggregate in `Initialize_Core`; and placed `Core.Backends (B_Idx).Registered := False;` at the end of `Handle_Backend_Dropped`.
+- **Outcome:** PASS (`alr -n build` 0 warnings/errors, `PG_Core` GNATprove 11,049/11,049 checks proved, 0 unproved; wired into `PG_Driver` removing 908 LOC from `SPARK_Mode => Off`; `alr -n test` ALL TESTS PASSED).
+
+### Iteration 11 (v9) — `HTTP2_Webserver.Server_Core`
+- **Gate:** `gnatprove` (`-u http2_webserver-server_core.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:**
+  - `http2_webserver-server_core.ads:147:28`: `medium: postcondition might fail, cannot prove not C.Preface_Done` (timeout)
+  - `http2_webserver-server_core.adb:781, 794`: `warning: "OK" is set by "Add_Route" but not used after the call`
+- **Counterexample (if any):** N/A
+- **Diagnosis:** `Pull_Outbound` did not state in its `Post` that it preserves `C.Preface_Done`, `C.Should_Close`, and `C.Rx_Len`, obscuring `Initialize_Conn_Core`'s postcondition; `Ensure_Probe_Routes` discarded `Add_Route`'s `OK` output.
+- **Fix / Diff Summary:** Added frame-preservation clauses (`Preface_Done`, `Should_Close`, `Rx_Len`) to `Pull_Outbound`'s `Post` (and loop invariant) and exposed `Added_OK : out Boolean` on `Ensure_Probe_Routes`.
+- **Outcome:** 1 check remaining (`not C.Should_Close` in `Initialize_Conn_Core`).
+
+### Iteration 12 (v9) — `HTTP2_Webserver.Server_Core.Initialize_Conn_Core`
+- **Gate:** `gnatprove` (`-u http2_webserver-server_core.adb --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j4`)
+- **Check / Message:** `http2_webserver-server_core.ads:148:28: medium: postcondition might fail, cannot prove not C.Should_Close`
+- **Counterexample (if any):** N/A (`Initialize_With_Settings` returns `Stat` which may not be `Is_OK`)
+- **Diagnosis:** `Initialize_Conn_Core` sets `C.Should_Close := not Is_OK (Stat)`, so `not C.Should_Close` is unprovable when `Initialize_With_Settings` returns an error status.
+- **Fix / Diff Summary:** Added `OK : out Boolean` to `Initialize_Conn_Core` and tightened the postcondition to `C.Should_Close = not OK`.
+- **Outcome:** PASS (`alr -n build` 0 warnings/errors, `Server_Core` GNATprove 11,242/11,242 checks proved, 0 unproved; wired into `Server` removing 574 LOC from `SPARK_Mode => Off`; `alr -n test` ALL TESTS PASSED).
+
+### Milestone (Roadmap v9) — Full Sans-I/O Core Extractions (`DNS_Coordinator`, `H2_Pool_Machine`, `PG_Core`, `Server_Core`) (PASS)
+- **Changes:**
+  - **Shared Pure SPARK Gold `HTTP2_Webserver.DNS_Coordinator` (`SPARK_Mode => On`, 585 LOC):** Extracted parallel A+AAAA DNS slot management, UDP retry/TCP fallback buffering, multi-nameserver failover, and `/etc/resolv.conf` search-candidate traversal out of both `HTTP_Client_Driver` and `PG_Driver` with `DNS_Resolver.Client.Slots_Well_Formed` invariants.
+  - **Pure SPARK Gold `HTTP2_Webserver.H2_Pool_Machine` (`SPARK_Mode => On`, 1,266 LOC):** Extracted the HTTP/2 client connection-pool state machine (`Process_Frames`, `Handle_Data_Frame`, `Queue_Stream_Request`, `Enter_Open`, `Drain_Conn_Outbound`, `Cancel_Streams`, `Sweep_Timeouts`, `Fail_All_Streams_And_Reset`), static `Body_Pool` allocator, and `Reply_Queue_State` ring buffer out of `HTTP_Client_Driver` with `HTTP2.Connection.Connection_Valid` and tight subtype bounds. Reduced `HTTP_Client_Driver` from 3,951 LOC to 2,951 LOC (`-1,000 LOC` across v9).
+  - **Pure SPARK Gold `HTTP2_Webserver.PG_Core` (`SPARK_Mode => On`, 1,605 LOC):** Extracted the PostgreSQL pooler/query/transaction state machine (`Process_Backend_Rx`, `Process_Auth_Frame`, `Pump_Client_Frames`, `Submit_Query`, `Submit_Tx_Begin`/`Query`/`Control`, `Abort_Tx_For_Stream`, `Cancel_For_Stream`, `Cancel_For_HTTP_Connection`, `Sweep_Query_Timeouts`, `Handle_Backend_Dropped`), `DB_Resp_Pool` allocator, and `Reply_Queue_State` out of `PG_Driver` with `PG_Pooler.Pool.Pool_Invariant`. Reduced `PG_Driver` from 3,034 LOC to 1,814 LOC (`-1,220 LOC` across v9).
+  - **Pure SPARK Gold `HTTP2_Webserver.Server_Core` (`SPARK_Mode => On`, 1,060 LOC):** Extracted HTTP/2 server connection state (`Initialize_Conn_Core`, `Check_Preface`, `Pop_Next_Frame`, `Apply_Data_Window_Updates`, `Apply_Buffered_Data_Frame`, `Init_New_Stream_Slot`, `Apply_Stream_Reset_Or_Error`, `Apply_Connection_Error`, `Queue_Buffered_Response`, `Flush_Buffered_Responses`, `Start_Streaming_Response`, `Step_Streaming_Slot`, `Queue_Graceful_GoAway`, `Queue_Final_GoAway`, `Update_Earliest_Deadline`, `Ensure_Probe_Routes`) out of `Server` with `HTTP2.Connection.Connection_Valid`. Reduced `Server` from 2,900 LOC to 2,151 LOC (`-749 LOC` across v9).
+- **SPARK Gold Footprint:**
+  - `http2_webserver/src`: **9,350 LOC** `SPARK_Mode => On` across 33 files (**51.5%**, up from 4,837 LOC / 14 units; `+4,513 LOC` proved at SPARK Gold; `-3,200 LOC` removed from `SPARK_Mode => Off`).
+  - Entire repository (all 20 top-level crates `src/`): **63,427 / 73,321 LOC (86.5%)** `SPARK_Mode => On` across 255 files (0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`).
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (0 warnings, 0 errors across `http2_webserver`, `e2e_app`, and `demo_app`).
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):**
+  - `http2_webserver.gpr`: **12,700 / 12,700 checks proved** (0 unproved, 0 justified, 0 warnings).
+  - `tests/http2_webserver_tests.gpr` (`-u spark_webserver_verify.adb`): **12,869 / 12,869 checks proved** (0 unproved, 0 justified, 0 warnings).
+- **Unit & Live `h2c` Tests (`alr -n test`):** **ALL TESTS PASSED**.

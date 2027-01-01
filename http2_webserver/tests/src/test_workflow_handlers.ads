@@ -21,6 +21,9 @@ is
       Step_Trace       : Natural := 0;
       Stream_Total     : Natural := 0;
       Stream_Produced  : Natural := 0;
+      Upload_Bytes     : Natural := 0;
+      Upload_Chunks    : Natural := 0;
+      Upload_Sum       : Interfaces.Unsigned_32 := 0;
    end record;
 
    Empty_Workflow_Context : constant Workflow_Context :=
@@ -29,7 +32,10 @@ is
       Saw_HTTP        => False,
       Step_Trace      => 0,
       Stream_Total    => 0,
-      Stream_Produced => 0);
+      Stream_Produced => 0,
+      Upload_Bytes    => 0,
+      Upload_Chunks   => 0,
+      Upload_Sum      => 0);
 
    package WF_Server is new HTTP2_Webserver.Server
      (Stream_Context => Workflow_Context,
@@ -40,6 +46,10 @@ is
    Handler_Infinite_Loop  : constant HTTP2_Router.Dispatch.Handler_ID := 12;
    Handler_Stream_Large   : constant HTTP2_Router.Dispatch.Handler_ID := 13;
    Handler_Trace_Echo     : constant HTTP2_Router.Dispatch.Handler_ID := 14;
+   Handler_Trace_Full     : constant HTTP2_Router.Dispatch.Handler_ID := 15;
+   Handler_Stall_Deadline : constant HTTP2_Router.Dispatch.Handler_ID := 16;
+   Handler_Upload_Stream  : constant HTTP2_Router.Dispatch.Handler_ID := 17;
+   Handler_JSON_Buffered  : constant HTTP2_Router.Dispatch.Handler_ID := 18;
 
    Stream_Tag_Large       : constant Interfaces.Unsigned_32 := 9001;
    Stream_Large_Bytes     : constant Natural := 131_072;
@@ -85,5 +95,13 @@ is
       Chunk_Buf  : out HTTP2.Types.Octet_Array;
       Chunk_Len  : out Natural;
       Done       : out Boolean);
+
+   procedure On_Request_Chunk
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Workflow_Context;
+      Abort_Stream : out Boolean);
 
 end Test_Workflow_Handlers;

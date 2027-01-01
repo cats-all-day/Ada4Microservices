@@ -19,6 +19,28 @@ def handle(conn):
             conn.sendall(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfast-ok"
             )
+        elif b"GET /stall" in data:
+            time.sleep(2.0)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nstall-ok"
+            )
+        elif b"GET /trace-full" in data:
+            tp = b"missing"
+            ts = b"none"
+            for line in data.split(b"\r\n"):
+                low = line.lower()
+                if low.startswith(b"traceparent:"):
+                    tp = line.split(b":", 1)[1].strip()
+                elif low.startswith(b"tracestate:"):
+                    ts = line.split(b":", 1)[1].strip()
+            body = tp + b"|" + ts
+            resp = (
+                b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body
+            )
+            conn.sendall(resp)
         elif b"GET /trace" in data:
             tp = b"missing"
             for line in data.split(b"\r\n"):

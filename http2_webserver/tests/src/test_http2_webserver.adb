@@ -7,6 +7,7 @@ with Interfaces;
 with Interfaces.C;
 with Interfaces.C.Strings;
 with DNS_Resolver.Types;
+with DNS_Resolver.Client;
 with HTTP2.Types;
 with HTTP2.Frames;
 with HTTP2.HPACK;
@@ -14,8 +15,12 @@ with HTTP2.Fields;
 with HTTP2.Connection;
 with HTTP_Client.Types;
 with HTTP_Client.Session;
+with TLS_Client.Types;
 with HTTP2_Webserver.DNS_Local;
 with HTTP2_Webserver.Traceparent;
+with HTTP2_Webserver.Server_Logic;
+with HTTP2_Webserver.HTTP_Client_Logic;
+with HTTP2_Webserver.PG_Logic;
 with HTTP2_Webserver.Workflow;
 with HTTP2_Webserver.POSIX;
 with HTTP2_Webserver.PG_Driver;
@@ -28,14 +33,20 @@ with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Router.Health;       use HTTP2_Router.Health;
 with HTTP2_Router.Session;
 with PG_Wire.Types;
+with PG_Wire.Auth;
+with PG_Wire.Backend;
+with PG_Wire.Session;
+with PG_Wire.Frontend;
 with PG_Pooler.Types;
 with PG_Pooler.Pool;
+with PG_Pooler.Transaction;
 with JSON_Parser.Types;
 with JSON_Parser.Document;
 with Rate_Limiter.Types;
 with HTTP2_Webserver.Config;    use HTTP2_Webserver.Config;
 with HTTP2_Webserver.App;       use HTTP2_Webserver.App;
 with HTTP2_Webserver.Bookends;  use HTTP2_Webserver.Bookends;
+with HTTP2_Webserver.Log_Format;
 with HTTP2_Webserver.Logger;
 with Spark_Webserver_Verify;
 with Test_Bookend_Hooks;
@@ -62,6 +73,9 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Non_Blocking_Outbound_HTTP;
    procedure Test_Workflow_And_Live_Continuations;
    procedure Test_Workflow_Builders_And_Auth_Gate;
+   procedure Test_Roadmap_V6_Unit_And_Live;
+   procedure Test_Roadmap_V7_Unit_And_Live;
+   procedure Test_Roadmap_V8_Unit;
 
    procedure Check (Cond : Boolean; Msg : String) is
    begin
@@ -1109,8 +1123,11 @@ procedure Test_HTTP2_Webserver is
            (On_Request      => Test_Workflow_Handlers.On_Request'Access,
             On_DB_Reply     => Test_Workflow_Handlers.On_DB_Reply'Access,
             On_HTTP_Reply   => Test_Workflow_Handlers.On_HTTP_Reply'Access,
-            On_Stream_Chunk =>
-              Test_Workflow_Handlers.On_Stream_Chunk'Access);
+            On_Stream_Chunk  =>
+              Test_Workflow_Handlers.On_Stream_Chunk'Access,
+            On_Request_Chunk =>
+              Test_Workflow_Handlers.WF_Server
+                .Default_On_Request_Chunk'Access);
       begin
          accept Start;
          Test_Workflow_Handlers.WF_Server.Run
@@ -1961,6 +1978,1032 @@ procedure Test_HTTP2_Webserver is
       Ada.Text_IO.Put_Line ("PASS: Test_Traceparent_And_Streaming_Unit");
    end Test_Traceparent_And_Streaming_Unit;
 
+   procedure Test_Roadmap_V6_Unit_And_Live is
+      use HTTP2_Webserver.Traceparent;
+      use HTTP2_Webserver.Server_Logic;
+      use HTTP2_Webserver.HTTP_Client_Logic;
+      use type HTTP_Client.Types.Client_Status;
+      use type TLS_Client.Types.ALPN_Preference;
+      use type HTTP2_Webserver.POSIX.FD_Type;
+
+      function C_System (Cmd : Interfaces.C.Strings.chars_ptr)
+        return Interfaces.C.int
+        with Import, Convention => C, External_Name => "system";
+
+      function C_Kill
+        (Pid : Interfaces.C.int;
+         Sig : Interfaces.C.int) return Interfaces.C.int
+        with Import, Convention => C, External_Name => "kill";
+
+      function C_Getpid return Interfaces.C.int
+        with Import, Convention => C, External_Name => "getpid";
+
+      function Run_Cmd (S : String) return Interfaces.C.int;
+      function Run_Cmd (S : String) return Interfaces.C.int is
+         CS : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (S);
+         RC : constant Interfaces.C.int := C_System (CS);
+      begin
+         Interfaces.C.Strings.Free (CS);
+         return RC;
+      end Run_Cmd;
+
+      Valid_TP : constant String :=
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+      Valid_TS : constant String := "vendor1=abc,vendor2=def";
+      Ctx      : Trace_Context;
+      TS       : Bounded_Tracestate;
+      OK       : Boolean;
+      Fields   : HTTP2.HPACK.Field_List;
+      Meta     : Request_Metadata;
+      Req      : HTTP_Client.Types.Request_Spec;
+      Stat     : HTTP_Client.Types.Client_Status;
+      TP_OK    : Boolean;
+      TS_OK    : Boolean;
+      Entropy  : constant Span_ID_Bytes :=
+        [16#11#, 16#22#, 16#33#, 16#44#, 16#55#, 16#66#, 16#77#, 16#88#];
+   begin
+      --  1. W3C tracestate unit tests (parse, trim, reject CTL, discard rules)
+      Parse_Tracestate_String ("  " & Valid_TS & "  ", TS, OK);
+      Check (OK and then Is_Valid_Tracestate (TS)
+             and then Tracestate_To_String (TS) = Valid_TS,
+             "Parse_Tracestate_String trims OWS and preserves value");
+
+      Parse_Tracestate_String ("   ", TS, OK);
+      Check (not OK and then TS.Length = 0,
+             "Parse_Tracestate_String rejects whitespace-only");
+
+      Parse_Tracestate_String ("a=1" & ASCII.CR & "b=2", TS, OK);
+      Check (not OK and then TS.Length = 0,
+             "Parse_Tracestate_String rejects CR injection");
+
+      --  Extract_Request_Metadata: tracestate before valid traceparent
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      HTTP2.HPACK.Append_Field_String (Fields, "tracestate", Valid_TS);
+      HTTP2.HPACK.Append_Field_String (Fields, "traceparent", Valid_TP);
+      Extract_Request_Metadata (Fields, Meta);
+      Check (Meta.Has_Traceparent and then Meta.Has_Tracestate
+             and then Tracestate_To_String (Meta.Tracestate) = Valid_TS,
+             "tracestate kept when traceparent is valid (any order)");
+
+      --  Extract_Request_Metadata: tracestate discarded when traceparent
+      --  missing or invalid
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      HTTP2.HPACK.Append_Field_String (Fields, "tracestate", Valid_TS);
+      Extract_Request_Metadata (Fields, Meta);
+      Check (not Meta.Has_Traceparent and then not Meta.Has_Tracestate
+             and then Meta.Tracestate.Length = 0,
+             "tracestate discarded when traceparent is missing");
+
+      Fields := HTTP2.HPACK.Empty_Field_List;
+      HTTP2.HPACK.Append_Field_String (Fields, "traceparent", "ff-invalid");
+      HTTP2.HPACK.Append_Field_String (Fields, "tracestate", Valid_TS);
+      Extract_Request_Metadata (Fields, Meta);
+      Check (not Meta.Has_Traceparent and then not Meta.Has_Tracestate
+             and then Meta.Tracestate.Length = 0,
+             "tracestate discarded when traceparent is invalid");
+
+      --  2. HTTP_Client_Logic unit tests
+      Req := HTTP_Client.Types.Empty_Request;
+      HTTP_Client.Types.Make_Host ("example.com", Req.Host, Stat);
+      Check (Stat = HTTP_Client.Types.Status_OK, "Make_Host example.com");
+      HTTP_Client.Types.Make_Target ("/api", Req.Target, Stat);
+      Check (Stat = HTTP_Client.Types.Status_OK, "Make_Target /api");
+      Parse_String (Valid_TP, Ctx, OK);
+      Check (OK, "parse valid traceparent for Prepare_Outbound_Trace");
+      Parse_Tracestate_String (Valid_TS, TS, OK);
+      Check (OK, "parse valid tracestate for Prepare_Outbound_Trace");
+
+      Prepare_Outbound_Trace
+        (Req, Empty_Trace_Context, TS, Entropy, True, TP_OK, TS_OK);
+      Check (not TP_OK and then not TS_OK
+             and then not HTTP_Client.Types.Has_Header
+               (Req.Headers, "tracestate"),
+             "Prepare_Outbound_Trace skips both when Parent_Trace invalid");
+
+      Prepare_Outbound_Trace (Req, Ctx, TS, Entropy, True, TP_OK, TS_OK);
+      Check (TP_OK and then TS_OK
+             and then HTTP_Client.Types.Has_Header
+               (Req.Headers, "traceparent")
+             and then HTTP_Client.Types.Has_Header
+               (Req.Headers, "tracestate"),
+             "Prepare_Outbound_Trace injects both when Parent_Trace valid");
+
+      HTTP_Client.Types.Add_Header (Req, "Host", "example.com", Stat);
+      HTTP_Client.Types.Add_Header (Req, "Connection", "keep-alive", Stat);
+      HTTP_Client.Types.Add_Header (Req, "X-Custom", "v1", Stat);
+      declare
+         H2_F   : HTTP2.HPACK.Field_List;
+         H2_OK  : Boolean;
+         Found  : Boolean;
+         Idx    : HTTP2.HPACK.Field_Index;
+         Inter  : Natural := 0;
+         RHead  : HTTP_Client.Types.Response_Head;
+         HOut   : H2_Headers_Outcome;
+         BMap   : Boolean_Slot_Map (1 .. 4) := [others => False];
+         P_Idx  : Natural;
+      begin
+         Build_H2_Request_Headers (Req, H2_F, H2_OK);
+         Check (H2_OK, "Build_H2_Request_Headers succeeds");
+         HTTP_Client.Types.Find_Header (H2_F, "host", Found, Idx);
+         Check (not Found, "Build_H2_Request_Headers strips Host");
+         HTTP_Client.Types.Find_Header (H2_F, "connection", Found, Idx);
+         Check (not Found, "Build_H2_Request_Headers strips Connection");
+         HTTP_Client.Types.Find_Header (H2_F, "x-custom", Found, Idx);
+         Check (Found, "Build_H2_Request_Headers lowercases X-Custom");
+
+         --  Extract_H2_Response_Head: 100 interim + 200 final
+         H2_F := HTTP2.HPACK.Empty_Field_List;
+         HTTP2.HPACK.Append_Field_String (H2_F, ":status", "100");
+         for K in 1 .. Max_H2_Interim_Responses loop
+            Extract_H2_Response_Head (H2_F, False, 1, Inter, RHead, HOut);
+            Check (HOut = H2_Hdr_Interim and then Inter = K,
+                   "Extract_H2_Response_Head counts 1xx interim");
+         end loop;
+         Extract_H2_Response_Head (H2_F, False, 1, Inter, RHead, HOut);
+         Check (HOut = H2_Hdr_Too_Many_Interim,
+                "Extract_H2_Response_Head rejects >8 1xx interim");
+
+         H2_F := HTTP2.HPACK.Empty_Field_List;
+         HTTP2.HPACK.Append_Field_String (H2_F, ":status", "200");
+         HTTP2.HPACK.Append_Field_String (H2_F, "content-type", "text/plain");
+         Inter := 0;
+         Extract_H2_Response_Head (H2_F, True, 1, Inter, RHead, HOut);
+         Check (HOut = H2_Hdr_Final and then RHead.Status_Code = 200
+                and then RHead.Headers.Count = 1,
+                "Extract_H2_Response_Head extracts final 200 head");
+
+         --  Alloc_Pool_Slot / Free_Pool_Slot
+         Alloc_Pool_Slot (BMap, P_Idx);
+         Check (P_Idx = 1 and then BMap (1), "Alloc_Pool_Slot #1");
+         Free_Pool_Slot (BMap, P_Idx);
+         Check (P_Idx = 0 and then not BMap (1), "Free_Pool_Slot #1");
+
+         --  ALPN, poll interest, failover
+         Check (To_ALPN (HTTP2_Webserver.Workflow.Force_HTTP_2) =
+                  TLS_Client.Types.ALPN_H2,
+                "To_ALPN Force_HTTP_2");
+         Check (Slot_Poll_Interest (Slot_Connecting, False, False) =
+                  Poll_Write,
+                "Slot_Poll_Interest connecting");
+         Check (H2_Poll_Interest (H2C_Open, True, False) = Poll_Read_Write,
+                "H2_Poll_Interest open with tx");
+         Check (Is_DNS_Failover_Error
+                  (True, DNS_Resolver.Client.Fail_RCode_Error, 2),
+                "Is_DNS_Failover_Error SERVFAIL");
+      end;
+
+      --  3. Server_Logic unit tests (deadlines, budgets, ceilings, streaming)
+      Check (Compute_Deadline_Ms (1_000, 500) = 1_500,
+             "Compute_Deadline_Ms basic");
+      Check (Compute_Deadline_Ms (Interfaces.Unsigned_64'Last - 10, 500) =
+               Interfaces.Unsigned_64'Last,
+             "Compute_Deadline_Ms saturates safely");
+      Check (Remaining_Budget_Ms (1_200, 1_500) = 300,
+             "Remaining_Budget_Ms positive");
+      Check (Remaining_Budget_Ms (1_500, 1_500) = 0,
+             "Remaining_Budget_Ms zero at deadline");
+      Check (Clamp_Step_Timeout_Ms (5_000, 250) = 250,
+             "Clamp_Step_Timeout_Ms clamps to remaining budget");
+      Check (Plan_Timeout_Action (Slot_Streaming_External) = Timeout_Send_504,
+             "Plan_Timeout_Action sends 504 before headers");
+      Check (Plan_Timeout_Action (Slot_Streaming_Response) =
+               Timeout_Reset_Stream,
+             "Plan_Timeout_Action resets stream after headers");
+      Check (Compute_Poll_Timeout_Ms (100, False, 0, True, 25) = 25,
+             "Compute_Poll_Timeout_Ms respects earliest stream deadline");
+      Check (Effective_Inbound_Body_Limit (16_384, 65_536) = 65_536,
+             "default route scales to build-time inbound ceiling");
+      Check (Effective_Inbound_Body_Limit (1_024, 65_536) = 1_024,
+             "tighter route limit preserved under larger ceiling");
+
+      --  Step_Streaming_Data fixed-slot multi-chunk packing
+      declare
+         Slot_Buf : HTTP2.Types.Octet_Array (1 .. 64) := [others => 0];
+         Pay      : HTTP2.Types.Octet_Array (1 .. 200) := [others => 0];
+         B_Len    : Natural := 0;
+         P_Off    : Natural := 0;
+         Flush_It : Boolean := False;
+         Flushes  : Natural := 0;
+         Total_Rx : Natural := 0;
+      begin
+         for I in Pay'Range loop
+            Pay (I) := HTTP2.Types.Octet (I mod 251);
+         end loop;
+         while P_Off < Pay'Length loop
+            Step_Streaming_Data
+              (Slot_Buf, B_Len, 64, Pay, P_Off, Flush_It);
+            if Flush_It then
+               Flushes  := Flushes + 1;
+               Total_Rx := Total_Rx + B_Len;
+               B_Len    := 0;
+            end if;
+         end loop;
+         Total_Rx := Total_Rx + B_Len;
+         Check (Flushes = 3 and then B_Len = 8 and then Total_Rx = 200,
+                "Step_Streaming_Data packs 200B into 64B slot (3x64 + 8)");
+      end;
+
+      --  4. Live PG_Driver query timeout + pinned-transaction timeout tests
+      declare
+         PG_PID  : constant String := "/tmp/ada4m_ws_v6_mockpg.pid";
+         PG_Cfg  : Runtime_Config := Default_Runtime_Config;
+         PG_Drv  : HTTP2_Webserver.PG_Driver.Driver_Access;
+         RC      : Interfaces.C.int;
+         FDs     : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 16);
+         Map     : HTTP2.Types.Octet_Array (1 .. 16) := [others => 0];
+         Cnt     : Natural;
+         F1, L1  : Natural;
+         Ready   : Integer;
+         Poll_OK : Boolean;
+         Acc     : Boolean;
+         Found   : Boolean;
+         Rep     : HTTP2_Webserver.PG_Driver.Completed_Reply;
+         Q_Buf   : PG_Wire.Types.Octet_Array (1 .. 64) := [others => 0];
+         Q_Len   : PG_Wire.Types.Byte_Count;
+         W_St    : PG_Wire.Types.Wire_Status;
+      begin
+         RC := Run_Cmd
+           ("python3 tests/mock_pg_server.py 15433 >/dev/null 2>&1 & "
+            & "echo $! > " & PG_PID);
+         Check (RC = 0, "started v6 mock PG server");
+         delay 0.2;
+
+         PG_Cfg.PG_Mode             := PG_TCP;
+         PG_Cfg.PG_Host             := Make_Config_String ("127.0.0.1");
+         PG_Cfg.PG_Port             := 15_433;
+         PG_Cfg.PG_Pool_Size        := 1;
+         PG_Cfg.PG_Query_Timeout_Ms := 150;
+         PG_Cfg.PG_Tx_Timeout_Ms    := 150;
+         HTTP2_Webserver.PG_Driver.Initialize (PG_Drv, PG_Cfg);
+
+         --  Wait for backend slot to become ready
+         for Round in 1 .. 40 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            else
+               delay 0.025;
+            end if;
+            exit when Is_Ready
+              (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1));
+         end loop;
+         Check (Is_Ready
+                  (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1)),
+                "v6 PG_Driver ready for timeout tests");
+
+         --  4a. Slow query timeout -> 504 db_query_timeout + slot freed
+         PG_Wire.Frontend.Encode_Query
+           (PG_Wire.Types.From_String ("SELECT STALL_QUERY"),
+            Q_Buf, Q_Len, W_St);
+         Check (PG_Wire.Types.Is_OK (W_St), "encoded STALL_QUERY");
+         HTTP2_Webserver.PG_Driver.Submit_Query
+           (PG_Drv, 1, 1, 701, False, Q_Buf, Q_Len, Acc);
+         Check (Acc, "submitted STALL_QUERY");
+
+         Found := False;
+         for Round in 1 .. 40 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            HTTP2_Webserver.PG_Driver.Check_Timeouts (PG_Drv);
+            HTTP2_Webserver.PG_Driver.Take_Completed_Reply
+              (PG_Drv, Found, Rep);
+            exit when Found;
+            delay 0.02;
+         end loop;
+         Check (Found and then Rep.Service_Error
+                and then Rep.HTTP_Status = Status_504_Gateway_Timeout
+                and then Rep.Error_Len = 16
+                and then Rep.Error_Code (1 .. 16) = "db_query_timeout",
+                "PG_Driver query timeout returns 504 db_query_timeout");
+         Check (HTTP2_Webserver.PG_Driver.In_Flight_Count (PG_Drv) = 0,
+                "PG_Driver query timeout freed slot");
+
+         --  Wait for backend slot to reconnect cleanly
+         for Round in 1 .. 60 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            else
+               delay 0.025;
+            end if;
+            exit when Is_Ready
+              (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1));
+         end loop;
+         Check (Is_Ready
+                  (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1)),
+                "PG_Driver reconnected cleanly after query timeout");
+
+         --  4b. Abandoned pinned transaction timeout -> slot freed
+         HTTP2_Webserver.PG_Driver.Submit_Tx_Begin
+           (PG_Drv, 1, 3, 702, False, Acc);
+         Check (Acc, "submitted pinned BEGIN");
+         Found := False;
+         for Round in 1 .. 40 loop
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            end if;
+            HTTP2_Webserver.PG_Driver.Take_Completed_Reply
+              (PG_Drv, Found, Rep);
+            exit when Found;
+         end loop;
+         Check (Found and then not Rep.Service_Error
+                and then Rep.In_Transaction,
+                "pinned transaction BEGIN succeeded");
+         Check (HTTP2_Webserver.PG_Driver.In_Flight_Count (PG_Drv) = 1,
+                "pinned transaction holds slot while open");
+
+         --  Let pinned transaction sit idle past PG_Tx_Timeout_Ms (150ms)
+         for Round in 1 .. 30 loop
+            HTTP2_Webserver.PG_Driver.Check_Timeouts (PG_Drv);
+            exit when HTTP2_Webserver.PG_Driver.In_Flight_Count (PG_Drv) = 0;
+            delay 0.02;
+         end loop;
+         Check (HTTP2_Webserver.PG_Driver.In_Flight_Count (PG_Drv) = 0,
+                "abandoned pinned transaction timed out and freed slot");
+
+         HTTP2_Webserver.PG_Driver.Shutdown_And_Close_All (PG_Drv);
+         declare
+            Clean_RC : constant Interfaces.C.int := Run_Cmd
+              ("if [ -f " & PG_PID & " ]; then kill $(cat " & PG_PID
+               & ") >/dev/null 2>&1 || true; rm -f " & PG_PID & "; fi");
+            pragma Unreferenced (Clean_RC);
+         begin
+            null;
+         end;
+      end;
+
+      --  5. Live h2c Roadmap v6 server verification:
+      --     tracestate pass-through/discard, 504 request deadline, and
+      --     uniform-slot multi-chunk inbound DATA streaming (> 16 KiB)
+      declare
+         HTTP_PID : constant String := "/tmp/ada4m_ws_v6_httpup.pid";
+         Cfg      : Runtime_Config := Default_Runtime_Config;
+         Routes   : Route_Table;
+         Route_OK : Boolean;
+         Srv_Port : constant Positive := 18_286;
+         RC       : Interfaces.C.int;
+
+         task type V6_Server_Task
+           with Storage_Size => 8 * 1024 * 1024
+         is
+            entry Start;
+         end V6_Server_Task;
+
+         task body V6_Server_Task is
+            Run_OK : Boolean;
+            H      : constant Test_Workflow_Handlers.WF_Server.App_Handlers :=
+              (On_Request       => Test_Workflow_Handlers.On_Request'Access,
+               On_DB_Reply      => Test_Workflow_Handlers.On_DB_Reply'Access,
+               On_HTTP_Reply    =>
+                 Test_Workflow_Handlers.On_HTTP_Reply'Access,
+               On_Stream_Chunk  =>
+                 Test_Workflow_Handlers.On_Stream_Chunk'Access,
+               On_Request_Chunk =>
+                 Test_Workflow_Handlers.On_Request_Chunk'Access);
+         begin
+            accept Start;
+            Test_Workflow_Handlers.WF_Server.Run
+              (Cfg => Cfg, Routes => Routes, Handlers => H, OK => Run_OK);
+            pragma Unreferenced (Run_OK);
+         end V6_Server_Task;
+
+         Srv_Runner : V6_Server_Task;
+      begin
+         RC := Run_Cmd
+           ("python3 tests/outbound_test_server.py 18186 >/dev/null 2>&1 & "
+            & "echo $! > " & HTTP_PID);
+         Check (RC = 0, "started v6 HTTP upstream server");
+         delay 0.25;
+
+         Test_Workflow_Handlers.HTTP_Upstream_Port := 18_186;
+         Cfg.Host                := Make_Config_String ("127.0.0.1");
+         Cfg.Port                := Srv_Port;
+         Cfg.Rate_Limit_Enabled  := False;
+         Cfg.Request_Timeout_Ms  := 300;
+         Cfg.Shutdown_Timeout_Ms := 2_000;
+
+         Build_Probe_Route_Table (Routes);
+         Add_Route
+           (Routes,
+            Make_Route
+              (Pattern     => "/trace-full",
+               Methods     => GET_And_HEAD,
+               Target      => Target_Handler,
+               Handler     => Test_Workflow_Handlers.Handler_Trace_Full,
+               Auth_Policy => Public_Route_Policy),
+            Route_OK);
+         Check (Route_OK, "add /trace-full");
+         Add_Route
+           (Routes,
+            Make_Route
+              (Pattern     => "/stall-deadline",
+               Methods     => GET_And_HEAD,
+               Target      => Target_Handler,
+               Handler     => Test_Workflow_Handlers.Handler_Stall_Deadline,
+               Auth_Policy => Public_Route_Policy),
+            Route_OK);
+         Check (Route_OK, "add /stall-deadline");
+         Add_Route
+           (Routes,
+            Make_Route
+              (Pattern             => "/upload-stream",
+               Methods             => Single_Method (Method_POST),
+               Target              => Target_Handler,
+               Handler             =>
+                 Test_Workflow_Handlers.Handler_Upload_Stream,
+               Auth_Policy         => Public_Route_Policy,
+               Stream_Inbound_Body => True),
+            Route_OK);
+         Check (Route_OK, "add /upload-stream");
+         Add_Route
+           (Routes,
+            Make_Route
+              (Pattern     => "/json-buffered",
+               Methods     => Single_Method (Method_POST),
+               Target      => Target_Handler,
+               Handler     => Test_Workflow_Handlers.Handler_JSON_Buffered,
+               Auth_Policy => Public_Route_Policy),
+            Route_OK);
+         Check (Route_OK, "add /json-buffered");
+
+         declare
+            Mask_FD : HTTP2_Webserver.POSIX.FD_Type;
+            Mask_OK : Boolean;
+         begin
+            HTTP2_Webserver.POSIX.Setup_Shutdown_Signal_FD (Mask_FD, Mask_OK);
+            Check (Mask_OK, "masked SIGTERM for v6 server test");
+            HTTP2_Webserver.POSIX.Close_FD (Mask_FD);
+         end;
+
+         Srv_Runner.Start;
+         delay 0.3;
+
+         RC := Run_Cmd ("python3 tests/h2c_v6_verify.py 18286");
+         declare
+            Kill_RC : constant Interfaces.C.int := C_Kill (C_Getpid, 15);
+            pragma Unreferenced (Kill_RC);
+         begin
+            null;
+         end;
+         declare
+            Clean_RC : constant Interfaces.C.int := Run_Cmd
+              ("if [ -f " & HTTP_PID & " ]; then kill $(cat " & HTTP_PID
+               & ") >/dev/null 2>&1 || true; rm -f " & HTTP_PID & "; fi");
+            pragma Unreferenced (Clean_RC);
+         begin
+            null;
+         end;
+         Check (RC = 0, "live h2c Roadmap v6 checks passed");
+      end;
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Roadmap_V6_Unit_And_Live");
+   end Test_Roadmap_V6_Unit_And_Live;
+
+   procedure Test_Roadmap_V7_Unit_And_Live is
+      use HTTP2_Webserver.PG_Logic;
+      use HTTP2_Webserver.Server_Logic;
+      use HTTP2_Webserver.HTTP_Client_Logic;
+      use HTTP2_Webserver.Workflow;
+      use PG_Pooler.Transaction;
+      use type Interfaces.C.int;
+
+      function C_System (Cmd : Interfaces.C.Strings.chars_ptr)
+        return Interfaces.C.int
+        with Import, Convention => C, External_Name => "system";
+
+      function Run_Cmd (S : String) return Interfaces.C.int;
+      function Run_Cmd (S : String) return Interfaces.C.int is
+         CS : Interfaces.C.Strings.chars_ptr :=
+           Interfaces.C.Strings.New_String (S);
+         RC : constant Interfaces.C.int := C_System (CS);
+      begin
+         Interfaces.C.Strings.Free (CS);
+         return RC;
+      end Run_Cmd;
+
+      Table   : Route_Table;
+      M_Strm  : Match_Result;
+      M_Buf   : Match_Result;
+      OK      : Boolean;
+      Next    : Next_Action;
+      Opts    : constant Tx_Options :=
+        (Isolation   => Isolation_Repeatable_Read,
+         Access_Mode => Access_Read_Only,
+         Deferrable  => False);
+      Pkt     : Cancel_Packet_Buffer;
+      Pkt_Len : Natural;
+      Key     : PG_Wire.Types.Cancel_Key;
+   begin
+      --  1. Per-route Stream_Inbound_Body opt-in & Server_Logic helpers
+      Build_Probe_Route_Table (Table);
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern             => "/upload",
+            Methods             => Single_Method (Method_POST),
+            Target              => Target_Handler,
+            Handler             => 1,
+            Auth_Policy         => Public_Route_Policy,
+            Stream_Inbound_Body => True),
+         OK);
+      Check (OK, "v7 add /upload");
+      Add_Route
+        (Table,
+         Make_Route
+           (Pattern     => "/json",
+            Methods     => Single_Method (Method_POST),
+            Target      => Target_Handler,
+            Handler     => 2,
+            Auth_Policy => Public_Route_Policy),
+         OK);
+      Check (OK, "v7 add /json");
+
+      Match_Route (Table, Method_POST, Make_Path ("/upload"), False, M_Strm);
+      Match_Route (Table, Method_POST, Make_Path ("/json"), False, M_Buf);
+      Check (M_Strm.Stream_Inbound_Body
+             and then Should_Stream_Inbound (True, M_Strm)
+             and then not Should_Stream_Inbound (False, M_Strm),
+             "Should_Stream_Inbound true only with hook + opt-in");
+      Check (not M_Buf.Stream_Inbound_Body
+             and then not Should_Stream_Inbound (True, M_Buf),
+             "Should_Stream_Inbound false for default JSON route");
+      Check (Inc_Pending (0) = 1 and then Dec_Pending (1) = 0
+             and then Dec_Pending (0) = 0,
+             "Inc_Pending / Dec_Pending underflow-safe");
+
+      --  2. Workflow Emit_Tx_Step with Tx_Options
+      Emit_Tx_Step (Action_Tx_Begin, 99, 0, Next, Opts);
+      Check (Next.Kind = Action_Tx_Begin
+             and then Next.Tx_Opts = Opts,
+             "Emit_Tx_Step preserves Tx_Opts on Action_Tx_Begin");
+
+      --  3. PG_Logic unit tests
+      Check (Classify_Query_Timeout (True, True, False, 500, 400, 0) =
+               Timeout_Query,
+             "Classify_Query_Timeout -> Timeout_Query");
+      Check (Classify_Query_Timeout (True, False, True, 500, 0, 400) =
+               Timeout_Tx,
+             "Classify_Query_Timeout -> Timeout_Tx");
+      Check (Classify_Query_Timeout (True, True, True, 300, 400, 500) =
+               Timeout_None,
+             "Classify_Query_Timeout -> Timeout_None");
+      Check (Timeout_Error_Code (Timeout_Query) = "db_query_timeout"
+             and then Timeout_Error_Code (Timeout_Tx) = "db_tx_timeout",
+             "Timeout_Error_Code strings");
+      Check (Effective_Step_Timeout (0, 5_000) = 5_000
+             and then Effective_Step_Timeout (300, 5_000) = 300,
+             "Effective_Step_Timeout clamping");
+      Check (Backend_Poll_Interest (Slot_Connecting, False) = Poll_Write
+             and then Backend_Poll_Interest (Slot_Ready, True) =
+                        Poll_Read_Write
+             and then Cancel_Poll_Interest (Cancel_Sending) = Poll_Write,
+             "PG_Logic poll interest mapping");
+
+      Key := Fallback_Backend_Key (3);
+      Prepare_Cancel_Packet
+        (True, Key, PG_Wire.Types.Protocol_Version_3_0, Pkt, Pkt_Len, OK);
+      Check (OK and then Pkt_Len = 16,
+             "Prepare_Cancel_Packet encodes 16-byte v3.0 CancelRequest");
+      Prepare_Cancel_Packet
+        (False, Key, PG_Wire.Types.Protocol_Version_3_0, Pkt, Pkt_Len, OK);
+      Check (not OK and then Pkt_Len = 0,
+             "Prepare_Cancel_Packet rejects missing key");
+
+      --  Step_Auth_Message unit check (Auth_Ok -> ReadyForQuery)
+      declare
+         Sess      : PG_Wire.Session.Session_State;
+         SCRAM     : PG_Wire.Auth.SCRAM_Client_State;
+         Start_Buf : PG_Wire.Types.Octet_Array (1 .. 256) := [others => 0];
+         S_Last    : PG_Wire.Types.Byte_Count;
+         W_St      : PG_Wire.Types.Wire_Status;
+         Auth_Buf  : Auth_Response_Buffer;
+         Auth_Len  : Natural;
+         Ready_Now : Boolean;
+         Step_OK   : Boolean;
+         Nonce     : constant SCRAM_Nonce_Bytes := [others => 1];
+         Auth_Ok_P : constant PG_Wire.Types.Octet_Array (1 .. 4) :=
+           [0, 0, 0, 0];
+         RFQ_P     : constant PG_Wire.Types.Octet_Array (1 .. 1) :=
+           [1 => Character'Pos ('I')];
+      begin
+         PG_Wire.Session.Initialize (Sess);
+         PG_Wire.Session.Send_Simple_Startup
+           (Sess, PG_Wire.Types.From_String ("u"),
+            PG_Wire.Types.From_String ("d"),
+            PG_Wire.Types.From_String ("a"),
+            Start_Buf, S_Last, W_St);
+         Check (PG_Wire.Types.Is_OK (W_St), "PG_Logic startup");
+         Step_Auth_Message
+           (Sess, SCRAM, PG_Wire.Backend.Msg_Authentication, Auth_Ok_P,
+            PG_Wire.Types.From_String ("u"), PG_Wire.Types.From_String ("p"),
+            Nonce, True, Auth_Buf, Auth_Len, Ready_Now, Step_OK);
+         Check (Step_OK and then not Ready_Now and then Auth_Len = 0,
+                "Step_Auth_Message Auth_Ok");
+         Step_Auth_Message
+           (Sess, SCRAM, PG_Wire.Backend.Msg_Ready_For_Query, RFQ_P,
+            PG_Wire.Types.From_String ("u"), PG_Wire.Types.From_String ("p"),
+            Nonce, True, Auth_Buf, Auth_Len, Ready_Now, Step_OK);
+         Check (Step_OK and then Ready_Now,
+                "Step_Auth_Message ReadyForQuery -> Ready_Now");
+      end;
+
+      --  4. Live PG_Driver test: CancelRequest + immediate reconnect +
+      --     BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY
+      declare
+         PG_PID  : constant String := "/tmp/ada4m_ws_v7_mockpg.pid";
+         PG_Cfg  : Runtime_Config := Default_Runtime_Config;
+         PG_Drv  : HTTP2_Webserver.PG_Driver.Driver_Access;
+         RC      : Interfaces.C.int;
+         FDs     : HTTP2_Webserver.POSIX.Poll_FD_Array (1 .. 16);
+         Map     : HTTP2.Types.Octet_Array (1 .. 16) := [others => 0];
+         Cnt     : Natural;
+         F1, L1  : Natural;
+         Ready   : Integer;
+         Poll_OK : Boolean;
+         Acc     : Boolean;
+         Found   : Boolean;
+         Rep     : HTTP2_Webserver.PG_Driver.Completed_Reply;
+         Q_Buf   : PG_Wire.Types.Octet_Array (1 .. 64) := [others => 0];
+         Q_Len   : PG_Wire.Types.Byte_Count;
+         W_St    : PG_Wire.Types.Wire_Status;
+      begin
+         RC := Run_Cmd
+           ("rm -f /tmp/ada4m_ws_v7_cancel_seen /tmp/ada4m_ws_v7_begin_sql "
+            & "&& python3 tests/mock_pg_server.py 15434 >/dev/null 2>&1 & "
+            & "echo $! > " & PG_PID);
+         Check (RC = 0, "started v7 mock PG server");
+         delay 0.2;
+
+         PG_Cfg.PG_Mode             := PG_TCP;
+         PG_Cfg.PG_Host             := Make_Config_String ("127.0.0.1");
+         PG_Cfg.PG_Port             := 15_434;
+         PG_Cfg.PG_Pool_Size        := 1;
+         PG_Cfg.PG_Query_Timeout_Ms := 150;
+         PG_Cfg.PG_Tx_Timeout_Ms    := 500;
+         HTTP2_Webserver.PG_Driver.Initialize (PG_Drv, PG_Cfg);
+
+         for Round in 1 .. 40 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            else
+               delay 0.025;
+            end if;
+            exit when Is_Ready
+              (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1));
+         end loop;
+         Check (Is_Ready
+                  (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1)),
+                "v7 PG_Driver ready");
+
+         --  4a. Submit BEGIN with Isolation_Repeatable_Read + Access_Read_Only
+         HTTP2_Webserver.PG_Driver.Submit_Tx_Begin
+           (PG_Drv, 1, 1, 801, False, Acc, Tx_Opts => Opts);
+         Check (Acc, "submitted REPEATABLE READ READ ONLY BEGIN");
+         Found := False;
+         for Round in 1 .. 40 loop
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            end if;
+            HTTP2_Webserver.PG_Driver.Take_Completed_Reply
+              (PG_Drv, Found, Rep);
+            exit when Found;
+         end loop;
+         Check (Found and then not Rep.Service_Error
+                and then Rep.In_Transaction,
+                "REPEATABLE READ READ ONLY BEGIN succeeded");
+         RC := Run_Cmd
+           ("grep -q 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' "
+            & "/tmp/ada4m_ws_v7_begin_sql");
+         Check (RC = 0,
+                "wire BEGIN carried ISOLATION LEVEL REPEATABLE READ READ "
+                & "ONLY");
+         HTTP2_Webserver.PG_Driver.Abort_Tx_For_Stream (PG_Drv, 1, 1);
+
+         --  Wait for backend reconnect after abort
+         for Round in 1 .. 50 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 25, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            else
+               delay 0.025;
+            end if;
+            exit when Is_Ready
+              (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1));
+         end loop;
+         Check (Is_Ready
+                  (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1)),
+                "v7 PG_Driver ready for CancelRequest test");
+
+         --  4b. Slow query timeout -> CancelRequest sent AND immediate
+         --      reconnect (< 200ms, no 500ms backoff!)
+         PG_Wire.Frontend.Encode_Query
+           (PG_Wire.Types.From_String ("SELECT STALL_QUERY"),
+            Q_Buf, Q_Len, W_St);
+         Check (PG_Wire.Types.Is_OK (W_St), "v7 encoded STALL_QUERY");
+         HTTP2_Webserver.PG_Driver.Submit_Query
+           (PG_Drv, 1, 3, 802, False, Q_Buf, Q_Len, Acc);
+         Check (Acc, "v7 submitted STALL_QUERY");
+
+         Found := False;
+         for Round in 1 .. 40 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            HTTP2_Webserver.PG_Driver.Check_Timeouts (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 20, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            end if;
+            HTTP2_Webserver.PG_Driver.Take_Completed_Reply
+              (PG_Drv, Found, Rep);
+            exit when Found;
+         end loop;
+         Check (Found and then Rep.Service_Error
+                and then Rep.HTTP_Status = Status_504_Gateway_Timeout,
+                "v7 slow query timed out with 504");
+
+         --  Pump poll loop briefly (<= 200ms) to finish CancelRequest +
+         --  immediate reconnect (proving no 500ms backoff!)
+         for Round in 1 .. 10 loop
+            HTTP2_Webserver.PG_Driver.Maintain_Connections (PG_Drv);
+            Cnt := 0;
+            HTTP2_Webserver.PG_Driver.Append_Poll_FDs
+              (PG_Drv, FDs, Cnt, Map, F1, L1);
+            if Cnt > 0 then
+               HTTP2_Webserver.POSIX.Poll_FDs (FDs, Cnt, 20, Ready, Poll_OK);
+               if Poll_OK and then Ready > 0 then
+                  HTTP2_Webserver.PG_Driver.Step (PG_Drv, FDs, F1, L1, Map);
+               end if;
+            end if;
+            exit when Is_Ready
+              (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1));
+         end loop;
+         Check (Is_Ready
+                  (HTTP2_Webserver.PG_Driver.Readiness (PG_Drv, False, 0, 1)),
+                "v7 immediate reconnect restored readiness without 500ms "
+                & "backoff");
+
+         delay 0.05;
+         RC := Run_Cmd ("test -f /tmp/ada4m_ws_v7_cancel_seen");
+         Check (RC = 0,
+                "v7 out-of-band PostgreSQL CancelRequest received by server");
+
+         HTTP2_Webserver.PG_Driver.Shutdown_And_Close_All (PG_Drv);
+         declare
+            Clean_RC : constant Interfaces.C.int := Run_Cmd
+              ("if [ -f " & PG_PID & " ]; then kill $(cat " & PG_PID
+               & ") >/dev/null 2>&1 || true; rm -f " & PG_PID
+               & " /tmp/ada4m_ws_v7_cancel_seen /tmp/ada4m_ws_v7_begin_sql;"
+               & " fi");
+            pragma Unreferenced (Clean_RC);
+         begin
+            null;
+         end;
+      end;
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Roadmap_V7_Unit_And_Live");
+   end Test_Roadmap_V7_Unit_And_Live;
+
+   procedure Test_Roadmap_V8_Unit is
+      use HTTP2_Webserver.Log_Format;
+      use HTTP2_Webserver.HTTP_Client_Logic;
+      use HTTP2_Webserver.Server_Logic;
+      use HTTP2_Webserver.PG_Logic;
+      use type Interfaces.Integer_64;
+      use type HTTP2.Types.Window_Size;
+      use type HTTP_Client.Types.Client_Status;
+
+      TS_Buf   : String (1 .. 24);
+      TS_Len   : Natural;
+      Log_Buf  : Log_Buffer;
+      Log_Len  : Natural;
+      Meta     : Request_Metadata;
+      Entry_It : Access_Log_Entry;
+
+      Empty_R  : constant DNS_Resolver.Types.Decoded_Response :=
+        DNS_Resolver.Types.Empty_Response;
+      V4_R     : DNS_Resolver.Types.Decoded_Response :=
+        DNS_Resolver.Types.Empty_Response;
+      Out_DNS  : DNS_Eval_Outcome;
+      Merged   : HTTP2_Webserver.DNS_Local.Merged_Endpoint_List;
+      Eff_TTL  : Interfaces.Integer_64;
+      CK       : PG_Wire.Types.Cancel_Key;
+   begin
+      --  1. Pure SPARK Gold Log_Format
+      Format_UTC_Timestamp (0, 0, TS_Buf, TS_Len);
+      Check (TS_Len = 24 and then TS_Buf = "1970-01-01T00:00:00.000Z",
+             "Log_Format epoch timestamp");
+      Format_UTC_Timestamp (1_709_251_199, 987, TS_Buf, TS_Len);
+      Check (TS_Len = 24 and then TS_Buf = "2024-02-29T23:59:59.987Z",
+             "Log_Format leap-day timestamp");
+      Format_UTC_Timestamp (-5, 12, TS_Buf, TS_Len);
+      Check (TS_Len = 24 and then TS_Buf = "1970-01-01T00:00:00.012Z",
+             "Log_Format negative timestamp clamps to epoch");
+      Check (Severity_For_Status (200) = Severity_INFO
+             and then Severity_For_Status (404) = Severity_WARNING
+             and then Severity_For_Status (504) = Severity_ERROR,
+             "Log_Format Severity_For_Status");
+
+      Meta.Raw_Method.Data (1 .. 3) :=
+        [Character'Pos ('G'), Character'Pos ('E'), Character'Pos ('T')];
+      Meta.Raw_Method.Length := 3;
+      Meta.Raw_Path.Data (1 .. 5) :=
+        [Character'Pos ('/'), Character'Pos ('t'), Character'Pos ('e'),
+         Character'Pos ('s'), Character'Pos ('t')];
+      Meta.Raw_Path.Length := 5;
+      Build_Access_Log_Entry
+        (Meta         => Meta,
+         Unix_Seconds => 0,
+         Millis       => 5,
+         Latency_Ms   => 12,
+         Status       => 200,
+         Bytes_Sent   => 42,
+         Rate_Limited => False,
+         Retry_After  => 0,
+         Entry_Item   => Entry_It);
+      Format_Access_Log (Entry_It, Log_Buf, Log_Len);
+      Check (Log_Len > 40
+             and then Log_Buf (1) = '{'
+             and then Log_Buf (Log_Len) = '}',
+             "Log_Format Format_Access_Log emits valid JSON envelope");
+
+      Format_Event_Log
+        (Severity_WARNING, 0, 0, "ev", "a""b\c", Log_Buf, Log_Len);
+      Check (Log_Len > 20
+             and then Log_Buf (1) = '{'
+             and then Log_Buf (Log_Len) = '}',
+             "Log_Format Format_Event_Log escapes quotes/backslashes");
+
+      --  2. Pure SPARK Gold HTTP_Client_Logic helpers
+      Check (Classify_TLS_Status (TLS_Client.Types.Status_OK) = TLS_Done
+             and then Classify_TLS_Status (TLS_Client.Types.Status_Want_Read)
+                        = TLS_Want_Read
+             and then Classify_TLS_Status (TLS_Client.Types.Status_Want_Write)
+                        = TLS_Want_Write
+             and then Classify_TLS_Status (TLS_Client.Types.Status_IO_Error)
+                        = TLS_Failed,
+             "Classify_TLS_Status");
+      Check (Compute_Min_Timeout_Ms (100, False, 1_000, 1_010) = 100
+             and then Compute_Min_Timeout_Ms (100, True, 1_000, 1_020) = 20
+             and then Compute_Min_Timeout_Ms (100, True, 1_000, 999) = 0
+             and then Compute_Min_Timeout_Ms (100, True, 1_000, 1_500) = 100,
+             "Compute_Min_Timeout_Ms");
+      Check (Ring_Advance (1, 4) = 2 and then Ring_Advance (4, 4) = 1,
+             "Ring_Advance wraps cleanly");
+      Check (Ring_Push_Slot (1, 0, 4) = 1
+             and then Ring_Push_Slot (3, 2, 4) = 1
+             and then Ring_Push_Slot (Positive'Last, 1, Positive'Last) = 1,
+             "Ring_Push_Slot overflow-free wrap");
+      Check (not Is_Idle_Expired (False, 100, 0, 30)
+             and then not Is_Idle_Expired (True, 30, 0, 30)
+             and then Is_Idle_Expired (True, 31, 0, 30),
+             "Is_Idle_Expired");
+
+      --  Decide_DNS_Evaluation: Wait, Resolved, Next_NS, Next_Candidate,
+      --  Exhausted
+      Decide_DNS_Evaluation
+        (True, False, Empty_R, False, Empty_R, False, False, 1, 2, 1, 2, 60,
+         Out_DNS, Merged, Eff_TTL);
+      Check (Out_DNS = DNS_Wait, "Decide_DNS_Evaluation -> DNS_Wait");
+
+      V4_R.Answer_Count := 1;
+      V4_R.Answers (1).Kind := DNS_Resolver.Types.Addr_IPv4;
+      V4_R.Answers (1).IPv4 := [127, 0, 0, 1];
+      V4_R.Answers (1).TTL  := 15;
+      Decide_DNS_Evaluation
+        (False, False, Empty_R, True, V4_R, False, False, 1, 2, 1, 2, 60,
+         Out_DNS, Merged, Eff_TTL);
+      Check (Out_DNS = DNS_Resolved and then Merged.Count = 1
+             and then Eff_TTL = 15,
+             "Decide_DNS_Evaluation -> DNS_Resolved clamps TTL");
+
+      Decide_DNS_Evaluation
+        (False, False, Empty_R, False, Empty_R, True, False, 1, 2, 1, 2, 60,
+         Out_DNS, Merged, Eff_TTL);
+      Check (Out_DNS = DNS_Next_NS, "Decide_DNS_Evaluation -> DNS_Next_NS");
+
+      Decide_DNS_Evaluation
+        (False, False, Empty_R, False, Empty_R, False, False, 1, 2, 1, 2, 60,
+         Out_DNS, Merged, Eff_TTL);
+      Check (Out_DNS = DNS_Next_Candidate,
+             "Decide_DNS_Evaluation -> DNS_Next_Candidate");
+
+      Decide_DNS_Evaluation
+        (False, False, Empty_R, False, Empty_R, False, False, 2, 2, 2, 2, 60,
+         Out_DNS, Merged, Eff_TTL);
+      Check (Out_DNS = DNS_Exhausted,
+             "Decide_DNS_Evaluation -> DNS_Exhausted");
+
+      --  3. Server_Logic WINDOW_UPDATE & idle-reap predicates
+      Check (Can_Send_Conn_Window_Update (-1, 1024)
+             and then Can_Send_Stream_Window_Update (-1, 1024)
+             and then not Can_Send_Conn_Window_Update
+                            (HTTP2.Types.Max_Window_Size, 1),
+             "Server_Logic overflow-safe WINDOW_UPDATE admission");
+      Check (Can_Reap_Idle_Conn (False, 0, 0, 0, True)
+             and then not Can_Reap_Idle_Conn (True, 0, 0, 0, True)
+             and then not Can_Reap_Idle_Conn (False, 1, 0, 0, True),
+             "Server_Logic Can_Reap_Idle_Conn");
+
+      --  4. PG_Logic helpers
+      CK := Make_Client_Cancel_Key (5, 2);
+      Check (PG_Wire.Types.Is_Valid_Cancel_Key
+               (CK, PG_Wire.Types.Protocol_Version_3_0)
+             and then Is_Tx_Failed_Ready_Byte (True, Character'Pos ('E'))
+             and then not Is_Tx_Failed_Ready_Byte (True, Character'Pos ('T'))
+             and then not Is_Tx_Failed_Ready_Byte (False, Character'Pos ('E')),
+             "PG_Logic Make_Client_Cancel_Key & Is_Tx_Failed_Ready_Byte");
+
+      --  5. HTTP_Client_Driver.Next_Timeout_Ms
+      declare
+         Drv    : HTTP2_Webserver.HTTP_Client_Driver.Driver_Access;
+         Req    : HTTP_Client.Types.Request_Spec :=
+           HTTP_Client.Types.Empty_Request;
+         EmptyB : constant HTTP2.Types.Octet_Array (1 .. 0) := [others => 0];
+         C_St   : HTTP_Client.Types.Client_Status;
+         Acc    : Boolean;
+         T_Idle : Integer;
+         T_Act  : Integer;
+      begin
+         HTTP2_Webserver.HTTP_Client_Driver.Initialize (Drv);
+         T_Idle := HTTP2_Webserver.HTTP_Client_Driver.Next_Timeout_Ms
+           (Drv, 100);
+         Check (T_Idle = 100, "Next_Timeout_Ms idle returns Default_Ms");
+
+         --  Submit a request with a short 25 ms timeout against an unbound
+         --  non-routable test DNS lookup or localhost slot so an active
+         --  deadline is tracked by Next_Timeout_Ms.
+         HTTP2_Webserver.HTTP_Client_Driver.Set_DNS_Server
+           (Drv, [127, 0, 0, 1], 15_399);
+         Req.Scheme := HTTP_Client.Types.Scheme_HTTP;
+         Req.Method := HTTP_Client.Types.Method_GET;
+         HTTP_Client.Types.Make_Host ("v8-timeout.test", Req.Host, C_St);
+         Check (C_St = HTTP_Client.Types.Status_OK, "v8 Make_Host");
+         Req.Port := 80;
+         HTTP_Client.Types.Make_Target ("/", Req.Target, C_St);
+         Check (C_St = HTTP_Client.Types.Status_OK, "v8 Make_Target");
+         HTTP2_Webserver.HTTP_Client_Driver.Submit_Request
+           (Drv          => Drv,
+            HTTP_Conn    => 1,
+            Stream_ID    => 1,
+            Request_Tag  => 901,
+            Head_Only    => False,
+            Req          => Req,
+            Req_Body     => EmptyB,
+            Req_Body_Len => 0,
+            Timeout_Ms   => 25,
+            Accepted     => Acc);
+         Check (Acc, "v8 Submit_Request accepted for Next_Timeout_Ms test");
+         T_Act := HTTP2_Webserver.HTTP_Client_Driver.Next_Timeout_Ms
+           (Drv, 100);
+         Check (T_Act >= 0 and then T_Act <= 25,
+                "Next_Timeout_Ms active request bounded by 25ms deadline");
+         HTTP2_Webserver.HTTP_Client_Driver.Shutdown_And_Close_All (Drv);
+      end;
+
+      Ada.Text_IO.Put_Line ("PASS: Test_Roadmap_V8_Unit");
+   end Test_Roadmap_V8_Unit;
+
 begin
    Test_Config;
    Test_App_Unit;
@@ -1972,6 +3015,9 @@ begin
    Test_Workflow_And_Live_Continuations;
    Test_Workflow_Builders_And_Auth_Gate;
    Test_Traceparent_And_Streaming_Unit;
+   Test_Roadmap_V6_Unit_And_Live;
+   Test_Roadmap_V7_Unit_And_Live;
+   Test_Roadmap_V8_Unit;
    Test_DNS_Local_Unit;
    Test_Hardened_Outbound_DNS;
    Test_PG_Driver_Non_Blocking_DNS;

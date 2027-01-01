@@ -55,9 +55,10 @@ is
          HTTP_Status     => Status_404_Not_Found,
          Matched_Index   => 0,
          Target          => Target_None,
-         Handler         => No_Handler,
-         Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => [others => False],
+         Handler             => No_Handler,
+         Max_Body_Bytes      => Max_Request_Body_Size,
+         Stream_Inbound_Body => False,
+         Allowed_Methods     => [others => False],
          Auth_Policy     =>
            (Mode            => Auth_Deny_By_Default,
             Required_Grants =>
@@ -103,9 +104,10 @@ is
          HTTP_Status     => Status_404_Not_Found,
          Matched_Index   => 0,
          Target          => Target_None,
-         Handler         => No_Handler,
-         Max_Body_Bytes  => Max_Request_Body_Size,
-         Allowed_Methods => [others => False],
+         Handler             => No_Handler,
+         Max_Body_Bytes      => Max_Request_Body_Size,
+         Stream_Inbound_Body => False,
+         Allowed_Methods     => [others => False],
          Auth_Policy     =>
            (Mode            => Auth_Deny_By_Default,
             Required_Grants =>

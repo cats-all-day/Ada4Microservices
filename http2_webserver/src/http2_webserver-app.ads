@@ -19,6 +19,7 @@ package HTTP2_Webserver.App
   with SPARK_Mode => On
 is
    Status_429_Too_Many_Requests : constant HTTP_Status_Code := 429;
+   Status_504_Gateway_Timeout   : constant HTTP_Status_Code := 504;
    Max_JSON_Resp_Bytes          : constant := 4_096;
 
    package Client_Rate_Table is new Rate_Limiter.Memory_Table
@@ -41,6 +42,9 @@ is
       Has_Traceparent : Boolean                    := False;
       Traceparent_Ctx : Traceparent.Trace_Context  :=
         Traceparent.Empty_Trace_Context;
+      Has_Tracestate  : Boolean                        := False;
+      Tracestate      : Traceparent.Bounded_Tracestate :=
+        Traceparent.Empty_Tracestate;
    end record;
 
    Empty_Request_Metadata : constant Request_Metadata :=
@@ -53,11 +57,19 @@ is
       Has_Trace       => False,
       Trace_Context   => (Data => [others => 0], Length => 0),
       Has_Traceparent => False,
-      Traceparent_Ctx => Traceparent.Empty_Trace_Context);
+      Traceparent_Ctx => Traceparent.Empty_Trace_Context,
+      Has_Tracestate  => False,
+      Tracestate      => Traceparent.Empty_Tracestate);
 
    procedure Extract_Request_Metadata
      (Fields : HTTP2.HPACK.Field_List;
-      Meta   : out Request_Metadata);
+      Meta   : out Request_Metadata)
+     with Post =>
+       (if not Meta.Has_Traceparent then
+          not Meta.Has_Tracestate and then Meta.Tracestate.Length = 0)
+       and then
+       (if Meta.Has_Tracestate then
+          Traceparent.Is_Valid_Tracestate (Meta.Tracestate));
 
    procedure Resolve_Client_Key
      (Meta      : Request_Metadata;

@@ -38,18 +38,20 @@ is
       Methods        : Method_Set              := No_Methods;
       Target         : Route_Target_Kind       := Target_None;
       Handler        : Handler_ID              := No_Handler;
-      Max_Body_Bytes : Request_Body_Len_Type   := Max_Request_Body_Size;
-      Auth_Policy    : Route_Auth_Policy       := Default_Deny_Policy;
-      Pipeline       : Route_Pipeline          := Default_Route_Pipeline;
+      Max_Body_Bytes      : Request_Body_Len_Type := Max_Request_Body_Size;
+      Stream_Inbound_Body : Boolean               := False;
+      Auth_Policy         : Route_Auth_Policy     := Default_Deny_Policy;
+      Pipeline            : Route_Pipeline        := Default_Route_Pipeline;
    end record;
 
    Empty_Route : constant Route_Entry :=
-     (Pattern        => (Data => [others => 0], Length => 0),
-      Match_Kind     => Match_Exact,
-      Methods        => [others => False],
-      Target         => Target_None,
-      Handler        => No_Handler,
-      Max_Body_Bytes => Max_Request_Body_Size,
+     (Pattern             => (Data => [others => 0], Length => 0),
+      Match_Kind          => Match_Exact,
+      Methods             => [others => False],
+      Target              => Target_None,
+      Handler             => No_Handler,
+      Max_Body_Bytes      => Max_Request_Body_Size,
+      Stream_Inbound_Body => False,
       Auth_Policy    =>
         (Mode            => Auth_Deny_By_Default,
          Required_Grants =>
@@ -78,9 +80,10 @@ is
             Match_Kind     => Match_Exact,
             Methods        => [others => False],
             Target         => Target_None,
-            Handler        => No_Handler,
-            Max_Body_Bytes => Max_Request_Body_Size,
-            Auth_Policy    =>
+            Handler             => No_Handler,
+            Max_Body_Bytes      => Max_Request_Body_Size,
+            Stream_Inbound_Body => False,
+            Auth_Policy         =>
               (Mode            => Auth_Deny_By_Default,
                Required_Grants =>
                  (Items => [others => (Data => [others => 0], Length => 0)],
@@ -97,24 +100,26 @@ is
       Count   => 0);
 
    function Make_Route
-     (Pattern        : String;
-      Methods        : Method_Set;
-      Target         : Route_Target_Kind := Target_Handler;
-      Handler        : Handler_ID := No_Handler;
-      Match_Kind     : Route_Match_Kind := Match_Exact;
-      Max_Body_Bytes : Request_Body_Len_Type := Max_Request_Body_Size;
-      Auth_Policy    : Route_Auth_Policy := Default_Deny_Policy;
-      Before_Auth    : Before_Auth_Chain := Empty_Before_Auth_Chain;
-      After_Auth     : After_Auth_Chain := Empty_After_Auth_Chain)
+     (Pattern             : String;
+      Methods             : Method_Set;
+      Target              : Route_Target_Kind := Target_Handler;
+      Handler             : Handler_ID := No_Handler;
+      Match_Kind          : Route_Match_Kind := Match_Exact;
+      Max_Body_Bytes      : Request_Body_Len_Type := Max_Request_Body_Size;
+      Auth_Policy         : Route_Auth_Policy := Default_Deny_Policy;
+      Before_Auth         : Before_Auth_Chain := Empty_Before_Auth_Chain;
+      After_Auth          : After_Auth_Chain := Empty_After_Auth_Chain;
+      Stream_Inbound_Body : Boolean := False)
       return Route_Entry
-   is ((Pattern        => Make_Path (Pattern),
-        Match_Kind     => Match_Kind,
-        Methods        => Methods,
-        Target         => Target,
-        Handler        => Handler,
-        Max_Body_Bytes => Max_Body_Bytes,
-        Auth_Policy    => Auth_Policy,
-        Pipeline       =>
+   is ((Pattern             => Make_Path (Pattern),
+        Match_Kind          => Match_Kind,
+        Methods             => Methods,
+        Target              => Target,
+        Handler             => Handler,
+        Max_Body_Bytes      => Max_Body_Bytes,
+        Stream_Inbound_Body => Stream_Inbound_Body,
+        Auth_Policy         => Auth_Policy,
+        Pipeline            =>
           Make_Pipeline
             (During_Auth => Auth_Policy,
              Before_Auth => Before_Auth,
@@ -197,8 +202,9 @@ is
       Matched_Index   : Route_Count_Type       := 0;
       Target          : Route_Target_Kind      := Target_None;
       Handler         : Handler_ID             := No_Handler;
-      Max_Body_Bytes  : Request_Body_Len_Type  := Max_Request_Body_Size;
-      Allowed_Methods : Method_Set             := No_Methods;
+      Max_Body_Bytes      : Request_Body_Len_Type  := Max_Request_Body_Size;
+      Stream_Inbound_Body : Boolean                := False;
+      Allowed_Methods     : Method_Set             := No_Methods;
       Auth_Policy     : Route_Auth_Policy      := Default_Deny_Policy;
       Pipeline        : Route_Pipeline         := Default_Route_Pipeline;
       Params          : Path_Params            := Empty_Path_Params;
@@ -230,6 +236,8 @@ is
                      Table.Entries (Result.Matched_Index).Handler
           and then Result.Max_Body_Bytes =
                      Table.Entries (Result.Matched_Index).Max_Body_Bytes
+          and then Result.Stream_Inbound_Body =
+                     Table.Entries (Result.Matched_Index).Stream_Inbound_Body
           and then Result.Auth_Policy =
                      Table.Entries (Result.Matched_Index).Auth_Policy
           and then Result.Pipeline =
