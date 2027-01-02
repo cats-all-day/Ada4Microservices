@@ -703,11 +703,6 @@ procedure Test_HTTP2_Webserver is
    procedure Test_Outer_Bookends_And_Pipeline is
       use Spark_Webserver_Verify;
 
-      Def_Hooks : constant Test_Workflow_Handlers.WF_Server.Outer_Bookends :=
-        Test_Workflow_Handlers.WF_Server.Default_Bookends;
-      Cus_Hooks : constant Test_Workflow_Handlers.WF_Server.Outer_Bookends :=
-        (On_Request_Enter => Test_Bookend_Hooks.On_Enter'Access,
-         On_Response_Emit => Test_Bookend_Hooks.On_Exit'Access);
       Req       : Bookend_Request_Info := Empty_Bookend_Request;
       Dec       : Bookend_Enter_Decision;
       Resp      : Bookend_Response_Info := Empty_Bookend_Response;
@@ -726,21 +721,21 @@ procedure Test_HTTP2_Webserver is
       Req.Matched   := True;
       Req.Handler   := 1;
 
-      Def_Hooks.On_Request_Enter (Req, Dec);
+      Noop_On_Request_Enter (Req, Dec);
       Check (Dec.Proceed and then Dec.HTTP_Status = Status_200_OK,
              "Default On_Request_Enter passes through");
       Resp := (Stream_ID => 1, Method => Method_GET, Path => Req.Path,
                HTTP_Status => Status_200_OK, Bytes_Sent => 16,
                Short_Circuited => False);
-      Def_Hooks.On_Response_Emit (Resp);
+      Noop_On_Response_Emit (Resp);
 
       --  2. Custom outer bookend callbacks execute cleanly.
       Test_Bookend_Hooks.Enter_Count := 0;
       Test_Bookend_Hooks.Exit_Count  := 0;
-      Cus_Hooks.On_Request_Enter (Req, Dec);
+      Test_Bookend_Hooks.On_Enter (Req, Dec);
       Check (Dec.Proceed and then Test_Bookend_Hooks.Enter_Count = 1,
              "Custom On_Request_Enter invoked");
-      Cus_Hooks.On_Response_Emit (Resp);
+      Test_Bookend_Hooks.On_Exit (Resp);
       Check (Test_Bookend_Hooks.Exit_Count = 1
                and then Test_Bookend_Hooks.Last_Status = Status_200_OK,
              "Custom On_Response_Emit invoked");
@@ -1119,19 +1114,10 @@ procedure Test_HTTP2_Webserver is
 
       task body Server_Task is
          Run_OK : Boolean;
-         H      : constant Test_Workflow_Handlers.WF_Server.App_Handlers :=
-           (On_Request      => Test_Workflow_Handlers.On_Request'Access,
-            On_DB_Reply     => Test_Workflow_Handlers.On_DB_Reply'Access,
-            On_HTTP_Reply   => Test_Workflow_Handlers.On_HTTP_Reply'Access,
-            On_Stream_Chunk  =>
-              Test_Workflow_Handlers.On_Stream_Chunk'Access,
-            On_Request_Chunk =>
-              Test_Workflow_Handlers.WF_Server
-                .Default_On_Request_Chunk'Access);
       begin
          accept Start;
          Test_Workflow_Handlers.WF_Server.Run
-           (Cfg => Cfg, Routes => Routes, Handlers => H, OK => Run_OK);
+           (Cfg => Cfg, Routes => Routes, OK => Run_OK);
          pragma Unreferenced (Run_OK);
       exception
          when E : others =>
@@ -2369,19 +2355,10 @@ procedure Test_HTTP2_Webserver is
 
          task body V6_Server_Task is
             Run_OK : Boolean;
-            H      : constant Test_Workflow_Handlers.WF_Server.App_Handlers :=
-              (On_Request       => Test_Workflow_Handlers.On_Request'Access,
-               On_DB_Reply      => Test_Workflow_Handlers.On_DB_Reply'Access,
-               On_HTTP_Reply    =>
-                 Test_Workflow_Handlers.On_HTTP_Reply'Access,
-               On_Stream_Chunk  =>
-                 Test_Workflow_Handlers.On_Stream_Chunk'Access,
-               On_Request_Chunk =>
-                 Test_Workflow_Handlers.On_Request_Chunk'Access);
          begin
             accept Start;
-            Test_Workflow_Handlers.WF_Server.Run
-              (Cfg => Cfg, Routes => Routes, Handlers => H, OK => Run_OK);
+            Test_Workflow_Handlers.WF_Stream_Server.Run
+              (Cfg => Cfg, Routes => Routes, OK => Run_OK);
             pragma Unreferenced (Run_OK);
          end V6_Server_Task;
 

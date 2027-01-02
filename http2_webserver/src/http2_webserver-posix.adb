@@ -1,6 +1,7 @@
 --  Linux POSIX syscall wrapper implementation (SPARK_Mode => Off).
 
-with Ada.Text_IO;
+with Ada.Command_Line;
+with Ada.Environment_Variables;
 with GNAT.OS_Lib;
 with System;
 
@@ -183,10 +184,29 @@ is
 
    function Last_Errno return int;
    procedure Set_Non_Blocking (FD : FD_Type; OK : out Boolean);
+   procedure Read_File_Bounded
+     (Path : String;
+      Buf  : out String;
+      Len  : out Natural);
    procedure Resolve_IPv4
      (Host : String;
       Addr : out unsigned;
       OK   : out Boolean);
+   procedure Raw_Recv_NB
+     (FD          : FD_Type;
+      Buf_Addr    : System.Address;
+      Buf_Len     : Natural;
+      Bytes_Read  : out Natural;
+      EOF         : out Boolean;
+      Would_Block : out Boolean;
+      OK          : out Boolean);
+   procedure Raw_Send_NB
+     (FD            : FD_Type;
+      Buf_Addr      : System.Address;
+      Len           : Natural;
+      Bytes_Written : out Natural;
+      Would_Block   : out Boolean;
+      OK            : out Boolean);
 
    function Last_Errno return int is
       Ptr : constant Errno_Access := C_Errno_Location;
@@ -203,47 +223,55 @@ is
       OK := (C_Ioctl (FD, FIONBIO, Flag'Address) = 0);
    end Set_Non_Blocking;
 
+   procedure Read_File_Bounded
+     (Path : String;
+      Buf  : out String;
+      Len  : out Natural)
+   is
+      use GNAT.OS_Lib;
+      FD  : File_Descriptor;
+      Pos : Natural := 0;
+      N   : Integer;
+   begin
+      Buf := [others => ' '];
+      Len := 0;
+      if Buf'Length = 0 then
+         return;
+      end if;
+
+      FD := Open_Read (Path, Binary);
+      if FD = GNAT.OS_Lib.Invalid_FD then
+         return;
+      end if;
+
+      while Pos < Buf'Length loop
+         N := Read (FD, Buf (Buf'First + Pos)'Address, Buf'Length - Pos);
+         exit when N <= 0;
+         if Natural (N) > Buf'Length - Pos then
+            Pos := Buf'Length;
+            exit;
+         end if;
+         Pos := Pos + Natural (N);
+      end loop;
+
+      Close (FD);
+      Len := Pos;
+   end Read_File_Bounded;
+
    procedure Resolve_IPv4
      (Host : String;
       Addr : out unsigned;
       OK   : out Boolean)
    is
-      V4    : DNS_Resolver.Types.IPv4_Address;
-      LitOK : Boolean;
-      Addrs : DNS_Address_List;
-      ResOK : Boolean;
+      Buf      : String (1 .. 16_384);
+      Len      : Natural := 0;
+      Net_Addr : Unsigned_32;
    begin
-      Addr := 0;
-      OK   := False;
-
-      if Host = "" or else Host = "0.0.0.0" then
-         Addr := 0;
-         OK   := True;
-         return;
+      if Host /= "" and then Host /= "0.0.0.0" then
+         Read_File_Bounded ("/etc/hosts", Buf, Len);
       end if;
-
-      if Host'Length <= 256 then
-         DNS_Local.Parse_IPv4_Literal (Host, V4, LitOK);
-         if LitOK then
-            Addr := unsigned (DNS_Local.Pack_IPv4_Network_Order (V4));
-            OK   := True;
-            return;
-         end if;
-      end if;
-
-      Resolve_Host (Host, Addrs, ResOK);
-      if ResOK then
-         for I in 1 .. Addrs.Count loop
-            if Addrs.Items (I).Family = Family_IPv4 then
-               for K in 1 .. 4 loop
-                  V4 (K) := Addrs.Items (I).Addr (K);
-               end loop;
-               Addr := unsigned (DNS_Local.Pack_IPv4_Network_Order (V4));
-               OK   := True;
-               return;
-            end if;
-         end loop;
-      end if;
+      DNS_Local.Select_IPv4_Bind_Address (Host, Buf (1 .. Len), Net_Addr, OK);
+      Addr := unsigned (Net_Addr);
    end Resolve_IPv4;
 
    procedure Create_TCP_Listener
@@ -431,112 +459,32 @@ is
       Addrs : out DNS_Address_List;
       OK    : out Boolean)
    is
-      V4    : DNS_Resolver.Types.IPv4_Address;
-      V6    : DNS_Resolver.Types.IPv6_Address;
-      LitOK : Boolean;
-      File  : Ada.Text_IO.File_Type;
-      Line  : String (1 .. 1_024);
-      Last  : Natural;
-      Is_V6 : Boolean;
-      Found : Boolean;
-
-      procedure Append_Endpoint
-        (Fam : Address_Family;
-         B   : Addr_Bytes_16);
-
-      procedure Append_Endpoint
-        (Fam : Address_Family;
-         B   : Addr_Bytes_16)
-      is
-      begin
-         if Addrs.Count = Max_DNS_Endpoints then
-            return;
-         end if;
-         for I in 1 .. Addrs.Count loop
-            if Addrs.Items (I).Family = Fam
-              and then Addrs.Items (I).Addr = B
-            then
-               return;
-            end if;
-         end loop;
-         Addrs.Count := Addrs.Count + 1;
-         Addrs.Items (Addrs.Count) :=
-           (Family => Fam, Addr => B, Scope_ID => 0);
-      end Append_Endpoint;
+      use type DNS_Resolver.Types.Address_Kind;
+      Buf    : String (1 .. 16_384);
+      Len    : Natural;
+      Merged : DNS_Local.Merged_Endpoint_List;
    begin
       Addrs := Empty_DNS_List;
       OK    := False;
 
-      if Host'Length = 0
-        or else Host'Length > DNS_Resolver.Types.Max_Hostname_Length
-      then
-         return;
-      end if;
+      Read_File_Bounded ("/etc/hosts", Buf, Len);
+      DNS_Local.Resolve_Host_From_Buffer (Host, Buf (1 .. Len), Merged);
 
-      --  1. IPv4 literal
-      DNS_Local.Parse_IPv4_Literal (Host, V4, LitOK);
-      if LitOK then
-         declare
-            B : Addr_Bytes_16 := [others => 0];
-         begin
-            for K in 1 .. 4 loop
-               B (K) := V4 (K);
-            end loop;
-            Append_Endpoint (Family_IPv4, B);
-         end;
-         OK := True;
-         return;
-      end if;
-
-      --  2. IPv6 literal
-      DNS_Local.Parse_IPv6_Literal (Host, V6, LitOK);
-      if LitOK then
-         declare
-            B : Addr_Bytes_16 := [others => 0];
-         begin
+      for I in 1 .. Merged.Count loop
+         exit when Addrs.Count = Max_DNS_Endpoints;
+         Addrs.Count := Addrs.Count + 1;
+         if Merged.Items (I).Kind = DNS_Resolver.Types.Addr_IPv6 then
+            Addrs.Items (Addrs.Count).Family := Family_IPv6;
             for K in 1 .. 16 loop
-               B (K) := V6 (K);
+               Addrs.Items (Addrs.Count).Addr (K) := Merged.Items (I).IPv6 (K);
             end loop;
-            Append_Endpoint (Family_IPv6, B);
-         end;
-         OK := True;
-         return;
-      end if;
-
-      --  3. Local /etc/hosts lookup (zero network I/O, zero getaddrinfo)
-      begin
-         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, "/etc/hosts");
-         while not Ada.Text_IO.End_Of_File (File)
-           and then Addrs.Count < Max_DNS_Endpoints
-         loop
-            Ada.Text_IO.Get_Line (File, Line, Last);
-            DNS_Local.Match_Hosts_Line
-              (Line (1 .. Last), Host, Is_V6, V4, V6, Found);
-            if Found then
-               declare
-                  B : Addr_Bytes_16 := [others => 0];
-               begin
-                  if Is_V6 then
-                     for K in 1 .. 16 loop
-                        B (K) := V6 (K);
-                     end loop;
-                     Append_Endpoint (Family_IPv6, B);
-                  else
-                     for K in 1 .. 4 loop
-                        B (K) := V4 (K);
-                     end loop;
-                     Append_Endpoint (Family_IPv4, B);
-                  end if;
-               end;
-            end if;
-         end loop;
-         Ada.Text_IO.Close (File);
-      exception
-         when others =>
-            if Ada.Text_IO.Is_Open (File) then
-               Ada.Text_IO.Close (File);
-            end if;
-      end;
+         else
+            Addrs.Items (Addrs.Count).Family := Family_IPv4;
+            for K in 1 .. 4 loop
+               Addrs.Items (Addrs.Count).Addr (K) := Merged.Items (I).IPv4 (K);
+            end loop;
+         end if;
+      end loop;
 
       OK := (Addrs.Count > 0);
    end Resolve_Host;
@@ -545,73 +493,23 @@ is
      (Addr  : out DNS_Resolver.Types.IPv4_Address;
       Found : out Boolean)
    is
-      File : Ada.Text_IO.File_Type;
-      Line : String (1 .. 1_024);
-      Last : Natural;
-      Cand : DNS_Resolver.Types.IPv4_Address;
-      Hit  : Boolean;
+      Buf : String (1 .. 16_384);
+      Len : Natural;
    begin
-      Addr  := DNS_Resolver.Types.Zero_IPv4;
-      Found := False;
-
-      begin
-         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, "/etc/resolv.conf");
-         while not Ada.Text_IO.End_Of_File (File) loop
-            Ada.Text_IO.Get_Line (File, Line, Last);
-            DNS_Local.Parse_Resolv_Conf_Line (Line (1 .. Last), Cand, Hit);
-            if Hit then
-               Addr  := Cand;
-               Found := True;
-               exit;
-            end if;
-         end loop;
-         Ada.Text_IO.Close (File);
-      exception
-         when others =>
-            if Ada.Text_IO.Is_Open (File) then
-               Ada.Text_IO.Close (File);
-            end if;
-      end;
+      Read_File_Bounded ("/etc/resolv.conf", Buf, Len);
+      DNS_Local.Parse_Resolv_Conf_Buffer_IPv4 (Buf (1 .. Len), Addr, Found);
    end Load_Nameserver_IPv4;
 
    procedure Load_Resolv_Conf
      (Nameservers    : out HTTP2_Webserver.DNS_Local.Nameserver_List;
       Search_Domains : out HTTP2_Webserver.DNS_Local.Search_Domain_List)
    is
-      File    : Ada.Text_IO.File_Type;
-      Line    : String (1 .. 1_024);
-      Last    : Natural;
-      NS      : DNS_Local.Nameserver_Entry;
-      NS_Hit  : Boolean;
+      Buf : String (1 .. 16_384);
+      Len : Natural;
    begin
-      Nameservers    := DNS_Local.Empty_Nameserver_List;
-      Search_Domains := DNS_Local.Empty_Search_Domain_List;
-
-      begin
-         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, "/etc/resolv.conf");
-         while not Ada.Text_IO.End_Of_File (File) loop
-            Ada.Text_IO.Get_Line (File, Line, Last);
-            DNS_Local.Parse_Resolv_Conf_Nameserver
-              (Line (1 .. Last), NS, NS_Hit);
-            if NS_Hit then
-               DNS_Local.Append_Nameserver (Nameservers, NS);
-            else
-               declare
-                  S_Match : Boolean;
-               begin
-                  DNS_Local.Parse_Resolv_Conf_Search_Line
-                    (Line (1 .. Last), Search_Domains, S_Match);
-                  pragma Unreferenced (S_Match);
-               end;
-            end if;
-         end loop;
-         Ada.Text_IO.Close (File);
-      exception
-         when others =>
-            if Ada.Text_IO.Is_Open (File) then
-               Ada.Text_IO.Close (File);
-            end if;
-      end;
+      Read_File_Bounded ("/etc/resolv.conf", Buf, Len);
+      DNS_Local.Parse_Resolv_Conf_Buffer
+        (Buf (1 .. Len), Nameservers, Search_Domains);
    end Load_Resolv_Conf;
 
    procedure Open_UDP_Non_Blocking
@@ -738,9 +636,10 @@ is
       end if;
    end Recv_UDP_Non_Blocking;
 
-   procedure Read_DNS_Non_Blocking
+   procedure Raw_Recv_NB
      (FD          : FD_Type;
-      Buf         : out DNS_Resolver.Types.Octet_Array;
+      Buf_Addr    : System.Address;
+      Buf_Len     : Natural;
       Bytes_Read  : out Natural;
       EOF         : out Boolean;
       Would_Block : out Boolean;
@@ -749,35 +648,34 @@ is
       RC  : ptrdiff_t;
       Err : int;
    begin
-      Buf         := [others => 0];
       Bytes_Read  := 0;
       EOF         := False;
       Would_Block := False;
       OK          := False;
 
-      if FD = Invalid_FD or else Buf'Length = 0 then
+      if FD < 0 or else Buf_Len = 0 then
          return;
       end if;
 
-      RC := C_Read (FD, Buf (Buf'First)'Address, size_t (Buf'Length));
-      if RC > 0 then
+      RC := C_Recv (FD, Buf_Addr, size_t (Buf_Len), 0);
+      if RC > 0 and then RC <= ptrdiff_t (Buf_Len) then
          Bytes_Read := Natural (RC);
          OK         := True;
       elsif RC = 0 then
          EOF := True;
          OK  := True;
-      else
+      elsif RC < 0 then
          Err := Last_Errno;
          if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
             Would_Block := True;
             OK          := True;
          end if;
       end if;
-   end Read_DNS_Non_Blocking;
+   end Raw_Recv_NB;
 
-   procedure Write_DNS_Non_Blocking
+   procedure Raw_Send_NB
      (FD            : FD_Type;
-      Buf           : DNS_Resolver.Types.Octet_Array;
+      Buf_Addr      : System.Address;
       Len           : Natural;
       Bytes_Written : out Natural;
       Would_Block   : out Boolean;
@@ -790,28 +688,72 @@ is
       Would_Block   := False;
       OK            := False;
 
-      if FD = Invalid_FD then
+      if FD < 0 then
          return;
       end if;
       if Len = 0 then
          OK := True;
          return;
       end if;
-      if Len > Buf'Length then
-         return;
-      end if;
 
-      RC := C_Send (FD, Buf (Buf'First)'Address, size_t (Len), MSG_NOSIGNAL);
-      if RC >= 0 then
+      RC := C_Send (FD, Buf_Addr, size_t (Len), MSG_NOSIGNAL);
+      if RC >= 0 and then RC <= ptrdiff_t (Len) then
          Bytes_Written := Natural (RC);
          OK            := True;
-      else
+      elsif RC < 0 then
          Err := Last_Errno;
          if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
             Would_Block := True;
             OK          := True;
          end if;
       end if;
+   end Raw_Send_NB;
+
+   procedure Read_DNS_Non_Blocking
+     (FD          : FD_Type;
+      Buf         : out DNS_Resolver.Types.Octet_Array;
+      Bytes_Read  : out Natural;
+      EOF         : out Boolean;
+      Would_Block : out Boolean;
+      OK          : out Boolean)
+   is
+   begin
+      Buf := [others => 0];
+      if Buf'Length = 0 then
+         Bytes_Read  := 0;
+         EOF         := False;
+         Would_Block := False;
+         OK          := False;
+         return;
+      end if;
+      Raw_Recv_NB
+        (FD, Buf (Buf'First)'Address, Buf'Length,
+         Bytes_Read, EOF, Would_Block, OK);
+   end Read_DNS_Non_Blocking;
+
+   procedure Write_DNS_Non_Blocking
+     (FD            : FD_Type;
+      Buf           : DNS_Resolver.Types.Octet_Array;
+      Len           : Natural;
+      Bytes_Written : out Natural;
+      Would_Block   : out Boolean;
+      OK            : out Boolean)
+   is
+   begin
+      if Len = 0 then
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := (FD >= 0);
+         return;
+      end if;
+      if Len > Buf'Length then
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := False;
+         return;
+      end if;
+      Raw_Send_NB
+        (FD, Buf (Buf'First)'Address, Len, Bytes_Written, Would_Block, OK);
    end Write_DNS_Non_Blocking;
 
    procedure Connect_Endpoint_Non_Blocking
@@ -942,34 +884,18 @@ is
       Would_Block : out Boolean;
       OK          : out Boolean)
    is
-      RC  : ptrdiff_t;
-      Err : int;
    begin
-      Bytes_Read  := 0;
-      EOF         := False;
-      Would_Block := False;
-      OK          := False;
-
+      Buf := [others => 0];
       if Buf'Length = 0 then
+         Bytes_Read  := 0;
+         EOF         := False;
          Would_Block := True;
          OK          := True;
          return;
       end if;
-
-      RC := C_Recv (FD, Buf'Address, size_t (Buf'Length), 0);
-      if RC > 0 then
-         Bytes_Read := Natural (RC);
-         OK         := True;
-      elsif RC = 0 then
-         EOF := True;
-         OK  := True;
-      else
-         Err := Last_Errno;
-         if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
-            Would_Block := True;
-            OK          := True;
-         end if;
-      end if;
+      Raw_Recv_NB
+        (FD, Buf (Buf'First)'Address, Buf'Length,
+         Bytes_Read, EOF, Would_Block, OK);
    end Read_Non_Blocking;
 
    procedure Write_Non_Blocking
@@ -980,29 +906,21 @@ is
       Would_Block   : out Boolean;
       OK            : out Boolean)
    is
-      RC  : ptrdiff_t;
-      Err : int;
    begin
-      Bytes_Written := 0;
-      Would_Block   := False;
-      OK            := False;
-
       if Len = 0 then
-         OK := True;
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := True;
          return;
       end if;
-
-      RC := C_Send (FD, Buf'Address, size_t (Len), MSG_NOSIGNAL);
-      if RC >= 0 then
-         Bytes_Written := Natural (RC);
-         OK            := True;
-      else
-         Err := Last_Errno;
-         if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
-            Would_Block := True;
-            OK          := True;
-         end if;
+      if Len > Buf'Length then
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := False;
+         return;
       end if;
+      Raw_Send_NB
+        (FD, Buf (Buf'First)'Address, Len, Bytes_Written, Would_Block, OK);
    end Write_Non_Blocking;
 
    procedure Read_PG_Non_Blocking
@@ -1013,34 +931,18 @@ is
       Would_Block : out Boolean;
       OK          : out Boolean)
    is
-      RC  : ptrdiff_t;
-      Err : int;
    begin
-      Bytes_Read  := 0;
-      EOF         := False;
-      Would_Block := False;
-      OK          := False;
-
+      Buf := [others => 0];
       if Buf'Length = 0 then
+         Bytes_Read  := 0;
+         EOF         := False;
          Would_Block := True;
          OK          := True;
          return;
       end if;
-
-      RC := C_Recv (FD, Buf'Address, size_t (Buf'Length), 0);
-      if RC > 0 then
-         Bytes_Read := Natural (RC);
-         OK         := True;
-      elsif RC = 0 then
-         EOF := True;
-         OK  := True;
-      else
-         Err := Last_Errno;
-         if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
-            Would_Block := True;
-            OK          := True;
-         end if;
-      end if;
+      Raw_Recv_NB
+        (FD, Buf (Buf'First)'Address, Buf'Length,
+         Bytes_Read, EOF, Would_Block, OK);
    end Read_PG_Non_Blocking;
 
    procedure Write_PG_Non_Blocking
@@ -1051,29 +953,21 @@ is
       Would_Block   : out Boolean;
       OK            : out Boolean)
    is
-      RC  : ptrdiff_t;
-      Err : int;
    begin
-      Bytes_Written := 0;
-      Would_Block   := False;
-      OK            := False;
-
       if Len = 0 then
-         OK := True;
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := True;
          return;
       end if;
-
-      RC := C_Send (FD, Buf'Address, size_t (Len), MSG_NOSIGNAL);
-      if RC >= 0 then
-         Bytes_Written := Natural (RC);
-         OK            := True;
-      else
-         Err := Last_Errno;
-         if Err = EAGAIN or else Err = EWOULDBLOCK or else Err = EINTR then
-            Would_Block := True;
-            OK          := True;
-         end if;
+      if Len > Buf'Length then
+         Bytes_Written := 0;
+         Would_Block   := False;
+         OK            := False;
+         return;
       end if;
+      Raw_Send_NB
+        (FD, Buf (Buf'First)'Address, Len, Bytes_Written, Would_Block, OK);
    end Write_PG_Non_Blocking;
 
    procedure Shutdown_Write (FD : FD_Type) is
@@ -1094,6 +988,12 @@ is
          FD := Invalid_FD;
       end if;
    end Close_FD;
+
+   procedure Close_FD_Discard (FD : FD_Type) is
+      Tmp : FD_Type := FD;
+   begin
+      Close_FD (Tmp);
+   end Close_FD_Discard;
 
    procedure Poll_FDs
      (FDs        : in out Poll_FD_Array;
@@ -1286,5 +1186,75 @@ is
          end if;
       end loop;
    end Write_Stdout;
+
+   procedure Get_Env_Var
+     (Name  : String;
+      Buf   : out String;
+      Len   : out Natural;
+      Found : out Boolean)
+   is
+      package EV renames Ada.Environment_Variables;
+   begin
+      Buf   := [others => ' '];
+      Len   := 0;
+      Found := False;
+      if not EV.Exists (Name) then
+         return;
+      end if;
+      declare
+         Val : constant String := EV.Value (Name);
+      begin
+         if Val'Length > Buf'Length then
+            return;
+         end if;
+         for I in 0 .. Val'Length - 1 loop
+            Buf (Buf'First + I) := Val (Val'First + I);
+         end loop;
+         Len   := Val'Length;
+         Found := True;
+      end;
+   end Get_Env_Var;
+
+   procedure Get_Arg_Count (Count : out Natural) is
+   begin
+      Count := Ada.Command_Line.Argument_Count;
+   end Get_Arg_Count;
+
+   procedure Get_Arg
+     (Index : Positive;
+      Buf   : out String;
+      Len   : out Natural;
+      OK    : out Boolean)
+   is
+      package CL renames Ada.Command_Line;
+   begin
+      Buf := [others => ' '];
+      Len := 0;
+      OK  := False;
+      if Index > CL.Argument_Count then
+         return;
+      end if;
+      declare
+         Val : constant String := CL.Argument (Index);
+      begin
+         if Val'Length > Buf'Length then
+            return;
+         end if;
+         for I in 0 .. Val'Length - 1 loop
+            Buf (Buf'First + I) := Val (Val'First + I);
+         end loop;
+         Len := Val'Length;
+         OK  := True;
+      end;
+   end Get_Arg;
+
+   procedure Set_Exit_Status (Success : Boolean) is
+   begin
+      if Success then
+         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Success);
+      else
+         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+      end if;
+   end Set_Exit_Status;
 
 end HTTP2_Webserver.POSIX;

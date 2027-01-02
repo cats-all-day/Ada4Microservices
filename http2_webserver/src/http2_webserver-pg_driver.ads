@@ -279,6 +279,10 @@ is
           Pre    => Driver_Valid (Drv),
           Post   => Driver_Valid (Drv);
 
+   procedure Free (Drv : in out Driver_Access)
+     with Global => null,
+          Post   => Drv = null;
+
    function Next_Reconnect_Timeout_Ms
      (Drv        : Driver_Access;
       Default_Ms : Integer) return Integer

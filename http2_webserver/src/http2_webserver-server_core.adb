@@ -15,6 +15,10 @@ is
    use type HTTP2_Router.Dispatch.Match_Outcome;
    use type HTTP2_Router.Dispatch.Route_Target_Kind;
 
+   function Connection_State_Valid
+     (Conn : HTTP2.Connection.Connection) return Boolean
+   is (HTTP2.Connection.Connection_Valid (Conn));
+
    procedure Reset_Stream_Slot (S : out Stream_Slot_Core) is
    begin
       S :=
@@ -431,6 +435,7 @@ is
 
       for I in Session_Slot_Index loop
          pragma Loop_Invariant (Conn_Core_Valid (C));
+         pragma Loop_Invariant (C.Active = C.Active'Loop_Entry);
          exit when C.Conn.State = HTTP2.Connection.Closed;
          if C.Slots (I).Phase = Slot_Sending_Buffered then
             Pull_Outbound (C);
@@ -688,6 +693,19 @@ is
       end if;
       Pull_Outbound (C);
    end Step_Streaming_Slot;
+
+   procedure Queue_Stream_Cancel
+     (C   : in out HTTP_Conn_Core;
+      SID : HTTP2.Types.Non_Zero_Stream_ID)
+   is
+      Stat : HTTP2.Types.Protocol_Status;
+   begin
+      if C.Conn.State /= HTTP2.Connection.Closed then
+         HTTP2.Connection.Queue_RST_Stream
+           (C.Conn, SID, HTTP2.Types.Err_Cancel, Stat);
+         pragma Unreferenced (Stat);
+      end if;
+   end Queue_Stream_Cancel;
 
    procedure Queue_Graceful_GoAway (C : in out HTTP_Conn_Core) is
       Stat : HTTP2.Types.Protocol_Status;

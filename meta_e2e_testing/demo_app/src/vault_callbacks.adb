@@ -1,8 +1,7 @@
---  Thin SPARK_Mode => Off implementation of Vault_Callbacks delegating all
---  workflow orchestration to pure SPARK Gold Vault_Reducer.Step.
+--  SPARK Gold implementation of Vault_Callbacks delegating all workflow
+--  orchestration to pure SPARK Gold Vault_Reducer.Step.
 
-with Ada.Environment_Variables;
-with HTTP2.HPACK;
+with HTTP2_Webserver.App;
 with HTTP2_Webserver.Config;
 with HTTP2_Webserver.Logger;
 with HTTP2_Webserver.POSIX;
@@ -10,7 +9,7 @@ with Vault_Handlers;
 with Vault_Workflows;
 
 package body Vault_Callbacks
-  with SPARK_Mode => Off
+  with SPARK_Mode => On
 is
    use HTTP2_Webserver.Bookends;
    use HTTP2_Webserver.Workflow;
@@ -26,41 +25,35 @@ is
      [others => 0];
 
    procedure Configure_Upstreams is
+      Buf      : String (1 .. HTTP2_Webserver.Config.Max_Config_Text);
+      Len      : Natural;
+      Found    : Boolean;
       Port_Val : HTTP2_Webserver.Config.Port_Number;
       OK       : Boolean;
    begin
-      if Ada.Environment_Variables.Exists ("MAILPIT_HOST") then
-         declare
-            V : constant String :=
-              Ada.Environment_Variables.Value ("MAILPIT_HOST");
-         begin
-            if V'Length in 1 .. HTTP2_Webserver.Config.Max_Config_Text then
-               Cfg.Mailpit_Host :=
-                 HTTP2_Webserver.Config.Make_Config_String (V);
-            end if;
-         end;
+      HTTP2_Webserver.POSIX.Get_Env_Var ("MAILPIT_HOST", Buf, Len, Found);
+      if Found and then Len > 0 then
+         Cfg.Mailpit_Host :=
+           HTTP2_Webserver.Config.Make_Config_String (Buf (1 .. Len));
       end if;
-      if Ada.Environment_Variables.Exists ("MAILPIT_PORT") then
-         HTTP2_Webserver.Config.Parse_Port
-           (Ada.Environment_Variables.Value ("MAILPIT_PORT"), Port_Val, OK);
+
+      HTTP2_Webserver.POSIX.Get_Env_Var ("MAILPIT_PORT", Buf, Len, Found);
+      if Found then
+         HTTP2_Webserver.Config.Parse_Port (Buf (1 .. Len), Port_Val, OK);
          if OK then
             Cfg.Mailpit_Port := Port_Val;
          end if;
       end if;
-      if Ada.Environment_Variables.Exists ("ENRICHMENT_HOST") then
-         declare
-            V : constant String :=
-              Ada.Environment_Variables.Value ("ENRICHMENT_HOST");
-         begin
-            if V'Length in 1 .. HTTP2_Webserver.Config.Max_Config_Text then
-               Cfg.Enrichment_Host :=
-                 HTTP2_Webserver.Config.Make_Config_String (V);
-            end if;
-         end;
+
+      HTTP2_Webserver.POSIX.Get_Env_Var ("ENRICHMENT_HOST", Buf, Len, Found);
+      if Found and then Len > 0 then
+         Cfg.Enrichment_Host :=
+           HTTP2_Webserver.Config.Make_Config_String (Buf (1 .. Len));
       end if;
-      if Ada.Environment_Variables.Exists ("ENRICHMENT_PORT") then
-         HTTP2_Webserver.Config.Parse_Port
-           (Ada.Environment_Variables.Value ("ENRICHMENT_PORT"), Port_Val, OK);
+
+      HTTP2_Webserver.POSIX.Get_Env_Var ("ENRICHMENT_PORT", Buf, Len, Found);
+      if Found then
+         HTTP2_Webserver.Config.Parse_Port (Buf (1 .. Len), Port_Val, OK);
          if OK then
             Cfg.Enrichment_Port := Port_Val;
          end if;
@@ -73,7 +66,7 @@ is
    function Path_To_String
      (P : HTTP2_Router.Types.Bounded_Path) return String
    is
-      S : String (1 .. P.Length);
+      S : String (1 .. P.Length) := [others => ' '];
    begin
       for I in 1 .. P.Length loop
          S (I) := Character'Val (P.Data (I));
@@ -115,6 +108,9 @@ is
    procedure On_Request
      (Match           : HTTP2_Router.Dispatch.Match_Result;
       Head            : HTTP2_Router.Types.Request_Head;
+      Req_Headers     : HTTP2.HPACK.Field_List;
+      Req_Trace       : HTTP2_Webserver.Traceparent.Trace_Context;
+      Req_Tracestate  : HTTP2_Webserver.Traceparent.Bounded_Tracestate;
       Request_Body    : HTTP2.Types.Octet_Array;
       Body_Overflowed : Boolean;
       Ctx             : in out Vault_Context;
@@ -123,17 +119,30 @@ is
       PG_Query        : in out PG_Wire.Types.Octet_Array;
       Out_Body        : in out HTTP2.Types.Octet_Array)
    is
-      Now_Raw    : constant Interfaces.Integer_64 :=
+      pragma Unreferenced (Req_Trace, Req_Tracestate);
+      Now_Raw : constant Interfaces.Integer_64 :=
         HTTP2_Webserver.POSIX.Current_Unix_Seconds;
-      Req_Fields : HTTP2.HPACK.Field_List;
-      Ent        : Vault_Reducer.Entropy_Bundle := Vault_Reducer.Empty_Entropy;
+      Ent     : Vault_Reducer.Entropy_Bundle := Vault_Reducer.Empty_Entropy;
    begin
-      Vault_Server.Get_Current_Request_Headers (Req_Fields);
+      Next      := Default_Next_Action;
+      Resp_Body := [others => 0];
+
+      if Resp_Body'Length < HTTP2_Webserver.App.Max_JSON_Resp_Bytes
+        or else PG_Query'Length < HTTP2_Webserver.Config.Max_DB_Query_Bytes
+        or else Out_Body'Length <
+                  HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes
+      then
+         return;
+      end if;
+
+      if not Vault_Reducer.Context_Invariant (Ctx) then
+         Ctx := Empty_Vault_Context;
+      end if;
 
       if Match.Handler = Vault_Handlers.Handler_OTP_Request then
          declare
-            Id_Rnd   : PG_Wire.Types.Octet_Array (1 .. 16) := [others => 0];
-            Sec_Rnd  : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
+            Id_Rnd   : PG_Wire.Types.Octet_Array (1 .. 16);
+            Sec_Rnd  : PG_Wire.Types.Octet_Array (1 .. 32);
             Rnd_OK_1 : Boolean;
             Rnd_OK_2 : Boolean;
          begin
@@ -160,7 +169,7 @@ is
             Body_Overflowed => Body_Overflowed,
             Now             => (if Now_Raw >= 0 then Now_Raw else 0),
             Req_Entropy     => Ent),
-         Req_Headers => Req_Fields,
+         Req_Headers => Req_Headers,
          In_Bytes    => Request_Body,
          PG_Bytes    => Empty_PG_Bytes,
          Ctx         => Ctx,
@@ -183,11 +192,26 @@ is
    is
       Ent : Vault_Reducer.Entropy_Bundle := Vault_Reducer.Empty_Entropy;
    begin
+      Next      := Default_Next_Action;
+      Resp_Body := [others => 0];
+
+      if Resp_Body'Length < HTTP2_Webserver.App.Max_JSON_Resp_Bytes
+        or else PG_Query'Length < HTTP2_Webserver.Config.Max_DB_Query_Bytes
+        or else Out_Body'Length <
+                  HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes
+      then
+         return;
+      end if;
+
+      if not Vault_Reducer.Context_Invariant (Ctx) then
+         Ctx := Empty_Vault_Context;
+      end if;
+
       if Query_Tag = Vault_Workflows.Step_Tag
                        (Vault_Workflows.Step_OTP_Update_OK)
       then
          declare
-            Rnd    : PG_Wire.Types.Octet_Array (1 .. 32) := [others => 0];
+            Rnd    : PG_Wire.Types.Octet_Array (1 .. 32);
             Rnd_OK : Boolean;
          begin
             HTTP2_Webserver.POSIX.Read_Random_Bytes (Rnd, Rnd_OK);
@@ -230,6 +254,21 @@ is
       Out_Body      : in out HTTP2.Types.Octet_Array)
    is
    begin
+      Next      := Default_Next_Action;
+      Resp_Body := [others => 0];
+
+      if Resp_Body'Length < HTTP2_Webserver.App.Max_JSON_Resp_Bytes
+        or else PG_Query'Length < HTTP2_Webserver.Config.Max_DB_Query_Bytes
+        or else Out_Body'Length <
+                  HTTP2_Webserver.Config.Max_Outbound_HTTP_Body_Bytes
+      then
+         return;
+      end if;
+
+      if not Vault_Reducer.Context_Invariant (Ctx) then
+         Ctx := Empty_Vault_Context;
+      end if;
+
       Vault_Reducer.Step
         (Cfg         => Cfg,
          Event       =>
@@ -246,5 +285,33 @@ is
          PG_Query    => PG_Query,
          Out_Body    => Out_Body);
    end On_HTTP_Reply;
+
+   procedure On_Stream_Chunk
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Vault_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean)
+   is
+      pragma Unreferenced (Stream_Tag, Ctx);
+   begin
+      Chunk_Buf := [others => 0];
+      Chunk_Len := 0;
+      Done      := True;
+   end On_Stream_Chunk;
+
+   procedure On_Request_Chunk
+     (Match        : HTTP2_Router.Dispatch.Match_Result;
+      Head         : HTTP2_Router.Types.Request_Head;
+      Req_Headers  : HTTP2.HPACK.Field_List;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Vault_Context;
+      Abort_Stream : out Boolean)
+   is
+      pragma Unreferenced (Match, Head, Req_Headers, Chunk, Is_Final, Ctx);
+   begin
+      Abort_Stream := False;
+   end On_Request_Chunk;
 
 end Vault_Callbacks;

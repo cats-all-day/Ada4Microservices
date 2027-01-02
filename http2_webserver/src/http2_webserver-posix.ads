@@ -273,6 +273,9 @@ is
      with Global => (In_Out => OS_Runtime),
           Post   => FD = Invalid_FD;
 
+   procedure Close_FD_Discard (FD : FD_Type)
+     with Global => (In_Out => OS_Runtime);
+
    procedure Poll_FDs
      (FDs        : in out Poll_FD_Array;
       Count      : Natural;
@@ -323,5 +326,29 @@ is
       Len : Natural)
      with Global => (In_Out => OS_Runtime),
           Pre    => Len <= Buf'Length;
+
+   procedure Get_Env_Var
+     (Name  : String;
+      Buf   : out String;
+      Len   : out Natural;
+      Found : out Boolean)
+     with Global => (In_Out => OS_Runtime),
+          Post   => Len <= Buf'Length
+                    and then (if not Found then Len = 0);
+
+   procedure Get_Arg_Count (Count : out Natural)
+     with Global => (In_Out => OS_Runtime);
+
+   procedure Get_Arg
+     (Index : Positive;
+      Buf   : out String;
+      Len   : out Natural;
+      OK    : out Boolean)
+     with Global => (In_Out => OS_Runtime),
+          Post   => Len <= Buf'Length
+                    and then (if not OK then Len = 0);
+
+   procedure Set_Exit_Status (Success : Boolean)
+     with Global => (In_Out => OS_Runtime);
 
 end HTTP2_Webserver.POSIX;

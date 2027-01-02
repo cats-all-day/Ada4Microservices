@@ -1,13 +1,15 @@
---  Concrete generic Server instantiation and multi-step continuation handlers
---  used by test_http2_webserver to test DB -> HTTP -> Respond,
+--  Concrete generic Server instantiations and multi-step continuation
+--  handlers used by test_http2_webserver to test DB -> HTTP -> Respond,
 --  HTTP -> DB -> Respond, Stream_Context persistence/reset, and
 --  Max_Steps_Per_Request enforcement.
 
 with Interfaces;
 with HTTP2.Types;
+with HTTP2.HPACK;
 with HTTP2_Router.Types;
 with HTTP2_Router.Dispatch;
 with PG_Wire.Types;
+with HTTP2_Webserver.Traceparent;
 with HTTP2_Webserver.Workflow;
 with HTTP2_Webserver.Server;
 
@@ -37,10 +39,6 @@ is
       Upload_Chunks   => 0,
       Upload_Sum      => 0);
 
-   package WF_Server is new HTTP2_Webserver.Server
-     (Stream_Context => Workflow_Context,
-      Empty_Context  => Empty_Workflow_Context);
-
    Handler_DB_Then_HTTP   : constant HTTP2_Router.Dispatch.Handler_ID := 10;
    Handler_HTTP_Then_DB   : constant HTTP2_Router.Dispatch.Handler_ID := 11;
    Handler_Infinite_Loop  : constant HTTP2_Router.Dispatch.Handler_ID := 12;
@@ -59,6 +57,9 @@ is
    procedure On_Request
      (Match           : HTTP2_Router.Dispatch.Match_Result;
       Head            : HTTP2_Router.Types.Request_Head;
+      Req_Headers     : HTTP2.HPACK.Field_List;
+      Req_Trace       : HTTP2_Webserver.Traceparent.Trace_Context;
+      Req_Tracestate  : HTTP2_Webserver.Traceparent.Bounded_Tracestate;
       Request_Body    : HTTP2.Types.Octet_Array;
       Body_Overflowed : Boolean;
       Ctx             : in out Workflow_Context;
@@ -99,9 +100,30 @@ is
    procedure On_Request_Chunk
      (Match        : HTTP2_Router.Dispatch.Match_Result;
       Head         : HTTP2_Router.Types.Request_Head;
+      Req_Headers  : HTTP2.HPACK.Field_List;
       Chunk        : HTTP2.Types.Octet_Array;
       Is_Final     : Boolean;
       Ctx          : in out Workflow_Context;
       Abort_Stream : out Boolean);
+
+   package WF_Server is new HTTP2_Webserver.Server
+     (Stream_Context           => Workflow_Context,
+      Empty_Context            => Empty_Workflow_Context,
+      Enable_Inbound_Streaming => False,
+      On_Request               => On_Request,
+      On_DB_Reply              => On_DB_Reply,
+      On_HTTP_Reply            => On_HTTP_Reply,
+      On_Stream_Chunk          => On_Stream_Chunk,
+      On_Request_Chunk         => On_Request_Chunk);
+
+   package WF_Stream_Server is new HTTP2_Webserver.Server
+     (Stream_Context           => Workflow_Context,
+      Empty_Context            => Empty_Workflow_Context,
+      Enable_Inbound_Streaming => True,
+      On_Request               => On_Request,
+      On_DB_Reply              => On_DB_Reply,
+      On_HTTP_Reply            => On_HTTP_Reply,
+      On_Stream_Chunk          => On_Stream_Chunk,
+      On_Request_Chunk         => On_Request_Chunk);
 
 end Test_Workflow_Handlers;
