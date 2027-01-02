@@ -18,8 +18,10 @@ with HTTP2_Router.Dispatch;     use HTTP2_Router.Dispatch;
 with HTTP2_Webserver.App;
 with HTTP2_Webserver.Bookends;  use HTTP2_Webserver.Bookends;
 with HTTP2_Webserver.Bookends.Lifecycle;
+with HTTP2_Webserver.Traceparent;
 with HTTP2_Webserver.Workflow;
 with HTTP2_Webserver.Workflow.Auth_Gate;
+with HTTP2_Webserver.Server;
 
 package Spark_Webserver_Verify
   with SPARK_Mode => On
@@ -278,5 +280,81 @@ is
                elsif Outcome /= Verified_Auth_Gate.Gate_Authorized then
                  HTTP2_Webserver.Workflow."="
                    (Next.Kind, HTTP2_Webserver.Workflow.Action_Respond));
+
+   --  Concrete SPARK Gold verification instantiation of
+   --  HTTP2_Webserver.Server so every subprogram and VC in the generic
+   --  HTTP/2 server event loop is formally proved by GNATprove.
+   type Verify_Stream_Context is record
+      Step_Count : Natural := 0;
+   end record;
+
+   Empty_Verify_Stream_Context : constant Verify_Stream_Context :=
+     (Step_Count => 0);
+
+   procedure Verify_Server_On_Response_Emit
+     (Resp : Bookend_Response_Info);
+
+   procedure Verify_Server_On_Request
+     (Match           : Match_Result;
+      Head            : Request_Head;
+      Req_Headers     : HTTP2.HPACK.Field_List;
+      Req_Trace       : HTTP2_Webserver.Traceparent.Trace_Context;
+      Req_Tracestate  : HTTP2_Webserver.Traceparent.Bounded_Tracestate;
+      Request_Body    : HTTP2.Types.Octet_Array;
+      Body_Overflowed : Boolean;
+      Ctx             : in out Verify_Stream_Context;
+      Next            : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body       : out HTTP2.Types.Octet_Array;
+      PG_Query        : in out PG_Wire.Types.Octet_Array;
+      Out_Body        : in out HTTP2.Types.Octet_Array);
+
+   procedure Verify_Server_On_DB_Reply
+     (Query_Tag : Interfaces.Unsigned_32;
+      Outcome   : HTTP2_Webserver.Workflow.DB_Outcome;
+      PG_Bytes  : PG_Wire.Types.Octet_Array;
+      Head_Only : Boolean;
+      Ctx       : in out Verify_Stream_Context;
+      Next      : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body : out HTTP2.Types.Octet_Array;
+      PG_Query  : in out PG_Wire.Types.Octet_Array;
+      Out_Body  : in out HTTP2.Types.Octet_Array);
+
+   procedure Verify_Server_On_HTTP_Reply
+     (Request_Tag   : Interfaces.Unsigned_32;
+      Outcome       : HTTP2_Webserver.Workflow.HTTP_Outcome;
+      Upstream_Body : HTTP2.Types.Octet_Array;
+      Head_Only     : Boolean;
+      Ctx           : in out Verify_Stream_Context;
+      Next          : out HTTP2_Webserver.Workflow.Next_Action;
+      Resp_Body     : out HTTP2.Types.Octet_Array;
+      PG_Query      : in out PG_Wire.Types.Octet_Array;
+      Out_Body      : in out HTTP2.Types.Octet_Array);
+
+   procedure Verify_Server_On_Stream_Chunk
+     (Stream_Tag : Interfaces.Unsigned_32;
+      Ctx        : in out Verify_Stream_Context;
+      Chunk_Buf  : out HTTP2.Types.Octet_Array;
+      Chunk_Len  : out Natural;
+      Done       : out Boolean);
+
+   procedure Verify_Server_On_Request_Chunk
+     (Match        : Match_Result;
+      Head         : Request_Head;
+      Req_Headers  : HTTP2.HPACK.Field_List;
+      Chunk        : HTTP2.Types.Octet_Array;
+      Is_Final     : Boolean;
+      Ctx          : in out Verify_Stream_Context;
+      Abort_Stream : out Boolean);
+
+   package Verified_Server is new HTTP2_Webserver.Server
+     (Stream_Context           => Verify_Stream_Context,
+      Empty_Context            => Empty_Verify_Stream_Context,
+      Enable_Inbound_Streaming => True,
+      On_Response_Emit         => Verify_Server_On_Response_Emit,
+      On_Request               => Verify_Server_On_Request,
+      On_DB_Reply              => Verify_Server_On_DB_Reply,
+      On_HTTP_Reply            => Verify_Server_On_HTTP_Reply,
+      On_Stream_Chunk          => Verify_Server_On_Stream_Chunk,
+      On_Request_Chunk         => Verify_Server_On_Request_Chunk);
 
 end Spark_Webserver_Verify;

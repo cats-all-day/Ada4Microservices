@@ -92,6 +92,9 @@ is
    procedure On_Request
      (Match           : HTTP2_Router.Dispatch.Match_Result;
       Head            : HTTP2_Router.Types.Request_Head;
+      Req_Headers     : HTTP2.HPACK.Field_List;
+      Req_Trace       : HTTP2_Webserver.Traceparent.Trace_Context;
+      Req_Tracestate  : HTTP2_Webserver.Traceparent.Bounded_Tracestate;
       Request_Body    : HTTP2.Types.Octet_Array;
       Body_Overflowed : Boolean;
       Ctx             : in out Workflow_Context;
@@ -100,7 +103,9 @@ is
       PG_Query        : in out PG_Wire.Types.Octet_Array;
       Out_Body        : in out HTTP2.Types.Octet_Array)
    is
-      pragma Unreferenced (Head, Body_Overflowed, Out_Body);
+      pragma Unreferenced
+        (Head, Req_Headers, Req_Trace, Req_Tracestate,
+         Body_Overflowed, Out_Body);
    begin
       Resp_Body := [others => 0];
       --  Verify context starts cleanly wiped by the server (except when
@@ -319,13 +324,14 @@ is
    procedure On_Request_Chunk
      (Match        : HTTP2_Router.Dispatch.Match_Result;
       Head         : HTTP2_Router.Types.Request_Head;
+      Req_Headers  : HTTP2.HPACK.Field_List;
       Chunk        : HTTP2.Types.Octet_Array;
       Is_Final     : Boolean;
       Ctx          : in out Workflow_Context;
       Abort_Stream : out Boolean)
    is
       use type Interfaces.Unsigned_32;
-      pragma Unreferenced (Head, Is_Final);
+      pragma Unreferenced (Head, Req_Headers, Is_Final);
    begin
       Abort_Stream := False;
       if Match.Handler /= Handler_Upload_Stream then

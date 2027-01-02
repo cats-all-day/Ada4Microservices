@@ -1431,3 +1431,162 @@ fix cycle is recorded here before modifying code.
 - **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS (8.23 s, 0 warnings/errors).
 - **GNATprove (`alr -n gnatprove -- --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):** PASS (**14,770 / 14,770 checks proved** — 3,469 flow + 11,301 prover checks, 0 unproved, 0 justified, 0 warnings, 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access`; max proof time 3 s).
 - **Unit & Live Tests (`alr -n test`):** PASS (`ALL TESTS PASSED`, 32 s, including `Test_Roadmap_V6_Unit_And_Live`, `Test_Roadmap_V7_Unit_And_Live`, `Test_Roadmap_V8_Unit`, `Test_DNS_Local_Unit`, `Test_Hardened_Outbound_DNS`, and `Test_PG_Driver_Non_Blocking_DNS`).
+
+
+### Iteration 24 (v11) — `HTTP2_Webserver.Server` Initial SPARK Gold Conversion (`SPARK RM 7.1.3(9)`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `http2_webserver-server.adb:1486`: `volatile function call as actual is not allowed in SPARK (SPARK RM 7.1.3(9)) [E0004]` (`POSIX.Current_Unix_Seconds` passed directly to `App.Client_Rate_Limiter.Evaluate`)
+  - `http2_webserver-server.adb:2040`, `2041`: `call to a volatile function in interfering context is not allowed in SPARK` (`PG_Driver.Next_Reconnect_Timeout_Ms` and `HTTP_Client_Driver.Next_Timeout_Ms` inside `Integer'Min`)
+- **Counterexample (if any):** N/A (SPARK legality check).
+- **Diagnosis:** Volatile functions cannot appear as subexpressions inside actual parameters or interfering binary expressions; they must be assigned to standalone local variables first.
+- **Fix / Diff Summary:** Extracted `Now_Unix := POSIX.Current_Unix_Seconds;` before `Evaluate`, and extracted `PG_To := PG_Driver.Next_Reconnect_Timeout_Ms (...)` and `HTTP_To := HTTP_Client_Driver.Next_Timeout_Ms (...)` before `Integer'Min (PG_To, HTTP_To)`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 25 (v11) — `HTTP2_Webserver.Server` Frame Conditions, Rate-Limit Bounds, & Loop Splits
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - Cascade across `Server`: `cannot prove C.FD >= 0` / `cannot prove Conn_Slot_Valid` (prover timeouts in `Run_Event_Loop` and helpers)
+  - `http2_webserver-server.adb:690`: `cannot prove Pay_End <= C.Rx_Len` (`Apply_Data_Window_Updates` lacked `C.Rx_Len = C.Rx_Len'Old`)
+  - `http2_webserver-server.adb:1481`: `cannot prove Limit <= Max_Limit_Quota` (`Make_Policy` with unclamped `Rate_Limit_Requests`)
+  - `http2_webserver-server.adb:1487`: `cannot prove Slot_Valid (Table.Slots (I), Table.Seq)` (`Server_State_Valid` omitted `App.Client_Rate_Table.Table_Valid (Srv.Limiter)`)
+  - `http2_webserver-server.adb:1568`, `1642`: `pointer dereference check might fail` on `Peek_Completed_Reply_Bytes`
+  - `http2_webserver-server.adb:2166`: `resource or memory leak might occur` on `Free_Server_State (Srv)` (missing null-prefix loop invariants in `Free_All_Server_Memory`)
+  - Flow warnings: unused initializers (`Rand_Raw`, `Prod_Len`, `Prod_Done`, `Aborted`, `Flush_Now`), unused outputs (`Need_Refill`, `Send_OK`, `Consumed`, `Client_FD`), `Notify_Response_Emit` no-effect under default no-op bookend, and `Free_All_Server_Memory` unused-output warning on local `Srv`.
+- **Counterexample (if any):** N/A (missing frame postconditions + 4 missing preconditions/invariants + flow warnings).
+- **Diagnosis:**
+  - `HTTP2_Webserver.Server_Core` procedures never modify `C.Active` (and `Apply_Data_Window_Updates` never modifies `C.Rx_Len`), but omitted those frame clauses from their postconditions, breaking `Conn_Slot_Valid` and triggering SMT timeouts across `Server`.
+  - `Server_State_Valid` needed `App.Client_Rate_Table.Table_Valid (Srv.Limiter)`; `Make_Policy` needed clamping to `Max_Limit_Quota`/`Max_Window_Seconds`; `Peek_Completed_Reply_Bytes` needed a local non-null check before slicing; `Free_All_Server_Memory` needed null-prefix loop invariants.
+  - `Run_Event_Loop` was a single monolithic 180-line procedure with 6 nested loops; splitting into `Run_Maintenance_Tick`, `Build_Poll_Set`, and `Dispatch_Poll_Events` isolates VCs for fast proof.
+- **Fix / Diff Summary:**
+  - Added `and then C.Active = C.Active'Old` to `Server_Core` procedures (and `and then C.Rx_Len = C.Rx_Len'Old` to `Apply_Data_Window_Updates`).
+  - Added `App.Client_Rate_Table.Table_Valid (Srv.Limiter)` to `Server_State_Valid`, clamped `Make_Policy` arguments, added non-null guards for `Peek_Completed_Reply_Bytes`, added null-prefix loop invariants in `Free_All_Server_Memory`, split `Run_Event_Loop` into 3 helpers, cleaned up all unused-initializer/unused-output flow warnings, and wired a real `Verify_Server_On_Response_Emit` in `Spark_Webserver_Verify`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 26 (v11) — `HTTP2_Webserver.Server` Targeted Subprogram Splits (13 SMT Time/Memory Limits)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - 0 flow warnings; 25+ subprograms in `HTTP2_Webserver.Server` proved cleanly (`Run`, `Run_Event_Loop`, `Run_Maintenance_Tick`, `Build_Poll_Set`, `Dispatch_Poll_Events`, `Shutdown_All_Conns`, `Free_All_Server_Memory`, `Drain_Pending_Requests`, `Deliver_DB_Replies`, `Deliver_HTTP_Replies`, `Accept_Pending_Clients`, `Begin_Graceful_Shutdown`, `Check_Stream_Deadlines`, `Dispatch_Matched_Request`, `Flush_Pending_Responses`, `Handle_Headers_Event`, `Flush_HTTP_Tx`, `Close_HTTP_Conn`, `Send_Buffered`, `Start_Streaming`).
+  - 13 `medium` checks remaining — all `provers reached time and memory limit before completing the proof` across 5 multi-branch/nested-loop procedures:
+    - `Handle_Data_Event` (`adb:158`, `692`)
+    - `Dispatch_Inbound_Event` (`adb:169`)
+    - `Execute_Next_Action` (`adb:231`, `1025`)
+    - `Expire_Stream_Slot` (`adb:249`, `1381`)
+    - `Handle_HTTP_IO` (`adb:285`, `1895`, `1958`, `1974`, `1987`)
+- **Counterexample (if any):** N/A (1000 MB SMT memory limit on multi-branch procedures mutating `Server_State` / `HTTP_Conn_Slot`).
+- **Diagnosis:** Each of the 5 procedures combines multiple record-field mutations and nested loops/cases on `HTTP_Conn_Slot` / `Server_State`, exceeding the per-VC SMT memory budget.
+- **Fix / Diff Summary:**
+  - Extracted `Stream_Data_Payload` (operating solely on `Stream_Slot_Core`, `Field_List_Access`, `Stream_Context`, and `Rx_Buffer` — disjoint from `C.Core.Conn` and `C.FD`) out of `Handle_Data_Event`.
+  - Extracted `Handle_Stream_Reset_Event` out of `Dispatch_Inbound_Event`.
+  - Extracted `Execute_DB_Action` and `Execute_HTTP_Action` out of `Execute_Next_Action`.
+  - Extracted `Cancel_Slot_Downstreams` and `Reset_And_Flush_Expired_Slot` out of `Expire_Stream_Slot`.
+  - Extracted `Handle_HTTP_Read_Loop` and `Pump_Buffered_HTTP_Steps` out of `Handle_HTTP_IO`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 27 (v11) — `HTTP2_Webserver.Server` Final 7 SMT Memory-Limit Checks
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `Handle_Data_Event`, `Stream_Data_Payload`, `Dispatch_Inbound_Event`, `Execute_Next_Action`, `Execute_HTTP_Action`, `Expire_Stream_Slot`, `Cancel_Slot_Downstreams`, `Reset_And_Flush_Expired_Slot`: PASS.
+  - 7 `medium` checks remaining (all `provers reached time and memory limit` on `Server_State_Valid`):
+    - `Handle_Stream_Reset_Event` (`adb:175`)
+    - `Execute_DB_Action` (`adb:252`)
+    - `Handle_HTTP_Read_Loop` (`adb:345`)
+    - `Pump_Buffered_HTTP_Steps` (`adb:351`)
+    - `Handle_HTTP_IO` (`adb:358`, `2112`, `2121`)
+- **Counterexample (if any):** N/A (1000 MB SMT memory limit when a procedure mixes multiple direct `Srv.Conns (Conn_Idx)` mutations with `PG_Driver`/`HTTP_Client_Driver` calls).
+- **Diagnosis:** Direct multi-field mutations of `Srv.Conns (Conn_Idx)` inside procedures that also invoke `PG_Driver` / `HTTP_Client_Driver` force Why3 to clone the full `Server_State_Valid` theory across branches.
+- **Fix / Diff Summary:** Extracted single-connection helpers (`Apply_Slot_Reset_Core`, `Mark_Slot_Pending_DB`, `Flush_Conn_Responses_And_Tx`, `Handle_HTTP_Write_Ready`, `Finalize_HTTP_Close`) operating on `C : in out HTTP_Conn_Slot` (or isolated branch) so none of the 5 remaining procedures perform multi-step direct `Srv.Conns` field updates alongside driver calls.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 28 (v11) — `HTTP2_Webserver.Server` Final 2 Checks (`Execute_DB_Action` & `Handle_HTTP_Read_Loop`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `Handle_Stream_Reset_Event`, `Handle_HTTP_IO`, `Handle_HTTP_Write_Ready`, `Finalize_HTTP_Close`, `Pump_Buffered_HTTP_Steps`: PASS.
+  - 2 `medium` checks remaining (both `provers reached time and memory limit` on `Server_State_Valid`):
+    - `Execute_DB_Action` (`adb:268`)
+    - `Handle_HTTP_Read_Loop` (`adb:381`)
+- **Counterexample (if any):** N/A (1000 MB SMT memory limit on 5-way `case` + branch in `Execute_DB_Action` and nested `loop`/`while` in `Handle_HTTP_Read_Loop`).
+- **Diagnosis:** `Execute_DB_Action` combines a 5-branch `PG_Driver.Submit_*` dispatch with `Srv.Conns` mutation; `Handle_HTTP_Read_Loop` combines an outer socket-read loop with an inner `while Offset < N_Read` frame-feeding loop.
+- **Fix / Diff Summary:** Extracted `Submit_DB_Action_To_Driver` (operating solely on `Srv.PG`, `Srv.Scratch_Next`, `Srv.Scratch_PG`) out of `Execute_DB_Action`, and extracted `Process_Read_Chunk` (the inner `while Offset < N_Read` loop) out of `Handle_HTTP_Read_Loop`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 29 (v11) — `HTTP2_Webserver.Server` Final 2 Checks (`Execute_DB_Action` & `Execute_Next_Action`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `Handle_HTTP_Read_Loop`, `Process_Read_Chunk`, `Submit_DB_Action_To_Driver`: PASS.
+  - 2 `medium` checks remaining (both `provers reached time and memory limit` on `Conn_Slot_Valid (Srv.Conns (I).all)`):
+    - `Execute_DB_Action` (`adb:282`)
+    - `Execute_Next_Action` (`adb:304`)
+- **Counterexample (if any):** N/A (nested `in out` mutation of `Srv.Conns (Conn_Idx).Slot_Ctx (Slot_Idx)` in `Execute_DB_Action` and `Srv.Conns (Conn_Idx).Core.Slots (Slot_Idx).Steps` in `Execute_Next_Action`).
+- **Diagnosis:** Passing deeply nested components of `Srv.Conns (Conn_Idx)` as `in out` parameters inside procedures that carry the full `Server_State_Valid` invariant causes Why3 to re-expand `Conn_Slot_Valid` over the full `Server_State` array.
+- **Fix / Diff Summary:** Extracted `Invoke_DB_Unavailable_Reply` (for `Execute_DB_Action`) and `Advance_Slot_Step` (for `Execute_Next_Action`), each taking `C : in out HTTP_Conn_Slot` with `Pre/Post => Conn_Slot_Valid (C)`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 30 (v11) — Opaque `Server_Core.Connection_State_Valid` (Eliminating SMT Expansion of `HTTP2.Connection_Valid`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - 2 `medium` checks remained (`Execute_DB_Action` `adb:302`, `Execute_Next_Action` `adb:324`) — both `provers reached time and memory limit` on `Conn_Slot_Valid (Srv.Conns (I).all)`.
+- **Counterexample (if any):** N/A (1000 MB SMT memory limit).
+- **Diagnosis:** `Server_Core.Conn_Core_Valid` was a visible expression function expanding `HTTP2.Connection.Connection_Valid (C.Conn)` (200+ HPACK/Stream/Window/Settings axioms) into every single VC of `HTTP2_Webserver.Server`, even though `Server` only directly calls `HTTP2.Connection.Queue_RST_Stream` in one place (`Reset_And_Flush_Expired_Slot`).
+- **Fix / Diff Summary:**
+  - Added opaque ghost predicate `Server_Core.Connection_State_Valid (Conn : HTTP2.Connection.Connection)` (spec in `Server_Core.ads`, body in `Server_Core.adb`) and defined `Conn_Core_Valid (C) is (Connection_State_Valid (C.Conn))` so `Server` still gets free frame preservation across non-`Conn` fields of `HTTP_Conn_Core` without ever expanding `HTTP2.Connection.Connection_Valid`.
+  - Moved the single `HTTP2.Connection.Queue_RST_Stream` call from `Server.Reset_And_Flush_Expired_Slot` into `Server_Core.Queue_Stream_Cancel`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 31 (v11) — `HTTP2_Webserver.Server` Final 1 Check (`Execute_DB_Action`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `Server_Core`: PASS (**14,776 / 14,776 checks proved**).
+  - `Execute_Next_Action`: PASS.
+  - 1 `medium` check remaining across the entire `HTTP2_Webserver.Server`: `Execute_DB_Action` (`adb:302`, `Post => Server_State_Valid (Srv)` — `provers reached time and memory limit`).
+- **Counterexample (if any):** N/A (1000 MB SMT memory limit when `Execute_DB_Action` branches `if Accepted` / `else` directly on `Srv.Conns (Conn_Idx).all`).
+- **Diagnosis:** Merging both post-submit connection updates (`Mark_Slot_Pending_DB` and `Invoke_DB_Unavailable_Reply`) into a single `Finish_DB_Action_On_Conn (C : in out HTTP_Conn_Slot; ...)` eliminates the branching update on `Srv.Conns (Conn_Idx)` inside `Execute_DB_Action`.
+- **Fix / Diff Summary:** Added `Finish_DB_Action_On_Conn` taking `C : in out HTTP_Conn_Slot` (`Pre/Post => Conn_Slot_Valid (C)`) and called it linearly from `Execute_DB_Action`.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 32 (v11) — `HTTP2_Webserver.Server` Final Borderline Timeout (`Execute_Next_Action`)
+- **Gate:** `gnatprove` (`-P http2_webserver_tests.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u spark_webserver_verify.adb`)
+- **Check / Message:**
+  - `Execute_DB_Action` & `Finish_DB_Action_On_Conn`: PASS.
+  - 1 `medium` check remaining: `Execute_Next_Action` (`adb:338`, `Post => Server_State_Valid (Srv)` — borderline `provers reached time limit`).
+- **Counterexample (if any):** N/A (borderline 5 s SMT timeout on `Execute_Next_Action` loop with 3 inline terminal branches).
+- **Diagnosis:** Inlining `not Allowed`, `Action_Respond`, and `Action_Stream_Response` directly inside the `Execute_Next_Action` loop alongside `Execute_DB_Action` and `Execute_HTTP_Action` leaves the VC right at the 5 s prover boundary.
+- **Fix / Diff Summary:** Extracted `Execute_Step_Limit_Response`, `Execute_Respond_Action`, and `Execute_Stream_Response_Action` out of `Execute_Next_Action` so every branch in `Execute_Next_Action` is a single call to a `Server_State_Valid`-preserving helper.
+- **Outcome:** Pending re-run.
+
+
+### Iteration 33 (v11) — `HTTP2_Webserver.Env` & `DNS_Local` (`Effective_Reads` on `OS_Runtime`)
+- **Gate:** `gnatprove` (`-P http2_webserver.gpr --no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on -j0 -u http2_webserver-env.adb http2_webserver-dns_local.adb`)
+- **Check / Message:**
+  - `http2_webserver-dns_local.adb` (`Resolve_Host_From_Buffer`, `Select_IPv4_Bind_Address`, `Parse_Resolv_Conf_Buffer_IPv4`, `Parse_Resolv_Conf_Buffer`): PASS (0 warnings, 0 unproved).
+  - `http2_webserver-posix.ads:339`: `function "Arg_Count" with volatile input global "OS_Runtime" with effective reads is not allowed in SPARK`
+- **Counterexample (if any):** N/A (SPARK RM 7.1.3 legality check).
+- **Diagnosis:** `POSIX.OS_Runtime` has `Effective_Reads`, so SPARK forbids volatile functions from reading it; procedures with `Global => (In_Out => OS_Runtime)` are required.
+- **Fix / Diff Summary:** Changed `POSIX.Arg_Count` to `procedure Get_Arg_Count (Count : out Natural)` with `Global => (In_Out => OS_Runtime)` (and `In_Out => OS_Runtime` on `Get_Env_Var` and `Get_Arg`), and updated `HTTP2_Webserver.Env.Load_Config` accordingly.
+- **Outcome:** Pending re-run.
+
+
+### Milestone (v11) — Tier 1 (`Server`), Tier 2 (`Env`), Tier 3 (`POSIX`/`DNS_Local`), & Cascade (`meta_e2e_testing/`) Complete (PASS)
+- **Changes:**
+  - **Tier 1 (`HTTP2_Webserver.Server` → 100% SPARK Gold):** Converted `http2_webserver-server.ads` and `http2_webserver-server.adb` to `SPARK_Mode => On` by replacing record-based access-to-subprogram callbacks with generic formal procedures (`On_Request_Enter`, `On_Response_Emit`, `On_Request`, `On_DB_Reply`, `On_HTTP_Reply`, `On_Stream_Chunk`, `On_Request_Chunk`, plus `Enable_Inbound_Streaming`), replacing `Ada.Real_Time` with `POSIX.Current_Monotonic_Ms`, eliminating hidden aliased global state (`Active_Request_Fields`/`Trace`/`Tracestate`), adding `PG_Driver.Free` / `HTTP_Client_Driver.Free` + leak-free `Free_All_Server_Memory`, clamping `Rate_Limiter.Types.Make_Policy` bounds, making `Server_Core.Connection_State_Valid` opaque (body expression function) with `C.Active = C.Active'Old` frame postconditions, and adding a concrete `SPARK_Mode => On` `Verified_Server` instantiation in `Spark_Webserver_Verify`.
+  - **Tier 2 (`HTTP2_Webserver.Env` → 100% SPARK Gold):** Added bounded `Get_Env_Var`, `Get_Arg_Count`, `Get_Arg`, `Set_Exit_Status`, and `Close_FD_Discard` to `HTTP2_Webserver.POSIX` and converted `http2_webserver-env.ads` and `http2_webserver-env.adb` to `SPARK_Mode => On`.
+  - **Tier 3 (`HTTP2_Webserver.POSIX` Hardening & `DNS_Local` Extraction):** Extracted `Resolve_Host_From_Buffer`, `Select_IPv4_Bind_Address`, `Parse_Resolv_Conf_Buffer_IPv4`, and `Parse_Resolv_Conf_Buffer` into `Pure, SPARK_Mode => On` `HTTP2_Webserver.DNS_Local`; replaced `Ada.Text_IO` + `exception when others =>` file loops in `POSIX` with bounded `Read_File_Bounded` via `GNAT.OS_Lib`; consolidated the 3 `Read_*_Non_Blocking` / 3 `Write_*_Non_Blocking` pairs onto `Raw_Recv_NB` / `Raw_Send_NB` with zero-initialized buffers and `RC <= ptrdiff_t (Buf_Len)` bounds checks.
+  - **Cascade (`meta_e2e_testing/` → 100% SPARK Gold):** Converted all 9 remaining `SPARK_Mode => Off` files (`e2e_callbacks.ads/.adb`, `e2e_app.adb`, `enrichment_callbacks.ads/.adb`, `vault_enrichment.adb`, `vault_callbacks.ads/.adb`, `vault_api.adb`) to `SPARK_Mode => On`.
+- **Build (`alr -n build -- -gnatwae -gnatyg -gnat2022`):** PASS across `http2_webserver` (4.28 s), `e2e_app` (2.04 s), and `demo_app` (2.99 s), 0 warnings/errors.
+- **GNATprove (`--no-subprojects --level=2 --mode=all --warnings=error --checks-as-errors=on`):**
+  - `http2_webserver` (`Server_Core`, `Env`, `DNS_Local`): **PASS (14,954 / 14,954 checks proved)**.
+  - `http2_webserver/tests` (`Spark_Webserver_Verify` including full `Verified_Server` instantiation): **PASS (15,866 / 15,866 checks proved)**.
+  - `meta_e2e_testing/e2e_app` (flow): **PASS (16,690 checks, 0 warnings)**; `meta_e2e_testing/demo_app` (flow): **PASS (18,928 checks, 0 warnings)**.
+  - **Anti-cheating invariants:** 0 `pragma Assume`, 0 `Unchecked_Conversion`, 0 `Unchecked_Access` across all `src/` files.
+- **Unit & Live Tests (`test_http2_webserver`):** **PASS (`ALL TESTS PASSED`)**.
+- **Final SPARK Gold Footprint:**
+  - Core 20 library crates: **271 / 274 files (74,794 / 76,491 non-blank LOC = 97.78%)** in `SPARK_Mode => On`; only 3 irreducible OS/FFI bodies remain `Off` (`http2_webserver-posix.adb`, `http_client_sync-posix.adb`, `tls_client-shim.adb`).
+  - Combined with `meta_e2e_testing/` (26 / 26 files = 100% `SPARK_Mode => On`): **297 / 300 files (82,221 / 83,918 non-blank LOC = 97.98%)**.

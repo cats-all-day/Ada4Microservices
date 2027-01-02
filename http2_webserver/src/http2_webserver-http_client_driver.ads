@@ -230,6 +230,10 @@ is
           Pre    => Drv = null or else Driver_Valid (Drv),
           Post   => Drv = null or else Driver_Valid (Drv);
 
+   procedure Free (Drv : in out Driver_Access)
+     with Global => null,
+          Post   => Drv = null;
+
 private
    package DNS_Cache_Table is new TTL_Cache.Table
      (Value_Type  => HTTP2_Webserver.POSIX.DNS_Address_List,

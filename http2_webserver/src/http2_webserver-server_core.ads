@@ -111,8 +111,12 @@ is
       Pending_HTTP   : Natural          := 0;
    end record;
 
+   function Connection_State_Valid
+     (Conn : HTTP2.Connection.Connection) return Boolean
+     with Ghost, Global => null;
+
    function Conn_Core_Valid (C : HTTP_Conn_Core) return Boolean
-   is (HTTP2.Connection.Connection_Valid (C.Conn))
+   is (Connection_State_Valid (C.Conn))
      with Ghost;
 
    --  Resets a single stream slot to Slot_Unused.
@@ -154,6 +158,7 @@ is
    procedure Pull_Outbound (C : in out HTTP_Conn_Core)
      with Pre  => Conn_Core_Valid (C),
           Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old
                   and then C.Preface_Done = C.Preface_Done'Old
                   and then C.Should_Close = C.Should_Close'Old
                   and then C.Rx_Len = C.Rx_Len'Old;
@@ -163,7 +168,8 @@ is
      (C    : in out HTTP_Conn_Core;
       Sent : Natural)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Appends inbound socket bytes into C.Rx_Buf.
    procedure Append_Rx_Bytes
@@ -171,19 +177,23 @@ is
       Input    : HTTP2.Types.Octet_Array;
       Consumed : out Natural)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C) and then Consumed <= Input'Length;
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old
+                  and then Consumed <= Input'Length;
 
    --  Shifts Total_Len consumed frame bytes off the front of C.Rx_Buf.
    procedure Consume_Rx_Frame
      (C         : in out HTTP_Conn_Core;
       Total_Len : Natural)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Validates and consumes the 24-byte HTTP/2 client connection preface.
    procedure Check_Preface (C : in out HTTP_Conn_Core)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Decodes and processes the next complete HTTP/2 frame in C.Rx_Buf.
    --  When Has_Frame is True, Total_Len gives the frame byte span at the
@@ -197,6 +207,7 @@ is
       Total_Len : out Rx_Len_Type)
      with Pre  => Conn_Core_Valid (C),
           Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old
                   and then (if Has_Frame then
                               Total_Len in HTTP2.Types.Frame_Header_Size
                                            .. C.Rx_Len);
@@ -208,7 +219,9 @@ is
       Frame_Len  : HTTP2.Types.UInt24;
       End_Stream : Boolean)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old
+                  and then C.Rx_Len = C.Rx_Len'Old;
 
    --  Applies a buffered inbound DATA frame to Slot and updates Phase.
    procedure Apply_Buffered_Data_Frame
@@ -217,7 +230,8 @@ is
       Evt     : HTTP2.Connection.Inbound_Event;
       Pay_End : Rx_Len_Type)
      with Pre  => Conn_Core_Valid (C) and then Pay_End <= C.Rx_Len,
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Allocates and populates a stream slot on initial HEADERS receipt.
    procedure Init_New_Stream_Slot
@@ -232,7 +246,8 @@ is
       Allocated  : out Boolean;
       Slot       : out Session_Slot_Index)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Handles RST_STREAM or Stream_Error on SID, reporting downstream
    --  cancellation actions for the shell.
@@ -245,14 +260,17 @@ is
       Cancel_HTTP : out Boolean;
       Reset_Slot  : out Session_Slot_Index)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Handles Connection_Error by queuing GOAWAY and marking Should_Close.
    procedure Apply_Connection_Error
      (C   : in out HTTP_Conn_Core;
       Err : HTTP2.Types.Error_Code)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C) and then C.Should_Close;
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old
+                  and then C.Should_Close;
 
    --  Queues buffered response headers and body (or completes immediately if
    --  Body_Len = 0), pacing DATA frames via Flush_Buffered_Responses.
@@ -268,12 +286,14 @@ is
                   and then Body_Len <= Body_Buf'Length
                   and then Body_Len <=
                     HTTP2_Router.Types.Max_Response_Body_Size,
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Flushes flow-controlled DATA chunks for all Slot_Sending_Buffered slots.
    procedure Flush_Buffered_Responses (C : in out HTTP_Conn_Core)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Queues streaming response headers and transitions Slot into
    --  Slot_Streaming_Response (or completes immediately for HEAD).
@@ -288,7 +308,8 @@ is
       Slot_Used      : out Session_Slot_Index;
       Completed_Head : out Boolean)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Advances one flow-controlled DATA send step on a Slot_Streaming_Response
    --  slot. Sets Need_Refill when Resp_Buf is empty and windows are open so
@@ -302,19 +323,30 @@ is
       Completed   : out Boolean;
       Reset_Now   : out Boolean)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
+
+   --  Queues an RST_STREAM (Err_Cancel) frame for an expired stream.
+   procedure Queue_Stream_Cancel
+     (C   : in out HTTP_Conn_Core;
+      SID : HTTP2.Types.Non_Zero_Stream_ID)
+     with Pre  => Conn_Core_Valid (C),
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Queues phase-1 graceful shutdown GOAWAY (Last_Stream = Stream_ID'Last).
    procedure Queue_Graceful_GoAway (C : in out HTTP_Conn_Core)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Queues final GOAWAY with Last_Peer_Stream_ID and pulls outbound frames.
    procedure Queue_Final_GoAway
      (C   : in out HTTP_Conn_Core;
       Err : HTTP2.Types.Error_Code := HTTP2.Types.Err_No_Error)
      with Pre  => Conn_Core_Valid (C),
-          Post => Conn_Core_Valid (C);
+          Post => Conn_Core_Valid (C)
+                  and then C.Active = C.Active'Old;
 
    --  Connection state queries.
    function Should_Close_Conn (C : HTTP_Conn_Core) return Boolean

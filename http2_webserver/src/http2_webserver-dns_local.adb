@@ -800,4 +800,299 @@ is
       Out_Len := Pos;
    end Format_IPv4_Network_Order;
 
+   procedure Next_Line_Span
+     (Text       : String;
+      Start_Off  : Natural;
+      Line_First : out Natural;
+      Line_Last  : out Natural;
+      Next_Off   : out Natural;
+      Has_Line   : out Boolean)
+     with Pre  => Start_Off <= Text'Length,
+          Post => (if Has_Line then
+                     Next_Off > Start_Off
+                     and then Next_Off <= Text'Length
+                     and then Line_First >= Start_Off
+                     and then Line_Last <= Text'Length
+                     and then (if Line_Last >= Line_First then
+                                 Line_Last - Line_First + 1 <= 1_024)
+                   else
+                     Next_Off = Text'Length);
+
+   procedure Next_Line_Span
+     (Text       : String;
+      Start_Off  : Natural;
+      Line_First : out Natural;
+      Line_Last  : out Natural;
+      Next_Off   : out Natural;
+      Has_Line   : out Boolean)
+   is
+      P   : Natural := Start_Off;
+      End_Off : Natural;
+   begin
+      Line_First := Start_Off;
+      Line_Last  := Start_Off;
+      Next_Off   := Text'Length;
+      Has_Line   := False;
+
+      if Start_Off >= Text'Length then
+         return;
+      end if;
+
+      while P < Text'Length
+        and then Text (Text'First + P) /= ASCII.LF
+      loop
+         pragma Loop_Invariant (P in Start_Off .. Text'Length);
+         pragma Loop_Variant (Increases => P);
+         P := P + 1;
+      end loop;
+
+      End_Off := P;
+      if End_Off > Start_Off
+        and then Text (Text'First + (End_Off - 1)) = ASCII.CR
+      then
+         End_Off := End_Off - 1;
+      end if;
+
+      Line_First := Start_Off;
+      if End_Off > Start_Off then
+         if End_Off - Start_Off > 1_024 then
+            Line_Last := Start_Off + 1_023;
+         else
+            Line_Last := End_Off - 1;
+         end if;
+      else
+         Line_Last := Start_Off;
+      end if;
+
+      if P < Text'Length then
+         Next_Off := P + 1;
+      else
+         Next_Off := Text'Length;
+      end if;
+      Has_Line := True;
+   end Next_Line_Span;
+
+   procedure Append_Unique_Host_Endpoint
+     (Merged : in out Merged_Endpoint_List;
+      Is_V6  : Boolean;
+      V4     : IPv4_Address;
+      V6     : IPv6_Address);
+
+   procedure Append_Unique_Host_Endpoint
+     (Merged : in out Merged_Endpoint_List;
+      Is_V6  : Boolean;
+      V4     : IPv4_Address;
+      V6     : IPv6_Address)
+   is
+      Cand : constant Answer_Record :=
+        (Kind => (if Is_V6 then Addr_IPv6 else Addr_IPv4),
+         TTL  => 0,
+         IPv4 => (if Is_V6 then Zero_IPv4 else V4),
+         IPv6 => (if Is_V6 then V6 else Zero_IPv6));
+   begin
+      if Merged.Count = Max_Merged_Endpoints then
+         return;
+      end if;
+      for I in 1 .. Merged.Count loop
+         if Merged.Items (I).Kind = Cand.Kind
+           and then ((Is_V6 and then Merged.Items (I).IPv6 = Cand.IPv6)
+                     or else (not Is_V6
+                              and then Merged.Items (I).IPv4 = Cand.IPv4))
+         then
+            return;
+         end if;
+      end loop;
+      Merged.Count := Merged.Count + 1;
+      Merged.Items (Merged.Count) := Cand;
+   end Append_Unique_Host_Endpoint;
+
+   procedure Resolve_Host_From_Buffer
+     (Host       : String;
+      Hosts_Text : String;
+      Merged     : out Merged_Endpoint_List)
+   is
+      V4         : IPv4_Address;
+      V6         : IPv6_Address;
+      Lit_OK     : Boolean;
+      Off        : Natural := 0;
+      L_First    : Natural;
+      L_Last     : Natural;
+      Next_Off   : Natural;
+      Has_Line   : Boolean;
+      Is_V6      : Boolean;
+      Hit        : Boolean;
+   begin
+      Merged := Empty_Merged_List;
+
+      if Host'Length = 0 or else Host'Length > Max_Hostname_Length then
+         return;
+      end if;
+
+      Parse_IPv4_Literal (Host, V4, Lit_OK);
+      if Lit_OK then
+         Append_Unique_Host_Endpoint (Merged, False, V4, Zero_IPv6);
+         return;
+      end if;
+
+      Parse_IPv6_Literal (Host, V6, Lit_OK);
+      if Lit_OK then
+         Append_Unique_Host_Endpoint (Merged, True, Zero_IPv4, V6);
+         return;
+      end if;
+
+      while Off < Hosts_Text'Length
+        and then Merged.Count < Max_Merged_Endpoints
+      loop
+         pragma Loop_Invariant (Off <= Hosts_Text'Length);
+         pragma Loop_Variant (Increases => Off);
+
+         Next_Line_Span
+           (Hosts_Text, Off, L_First, L_Last, Next_Off, Has_Line);
+         exit when not Has_Line;
+
+         if L_Last >= L_First
+           and then L_Last < Hosts_Text'Length
+           and then Hosts_Text (Hosts_Text'First + L_First) /= ASCII.LF
+           and then Hosts_Text (Hosts_Text'First + L_First) /= ASCII.CR
+         then
+            Match_Hosts_Line
+              (Hosts_Text (Hosts_Text'First + L_First
+                           .. Hosts_Text'First + L_Last),
+               Host, Is_V6, V4, V6, Hit);
+            if Hit then
+               Append_Unique_Host_Endpoint (Merged, Is_V6, V4, V6);
+            end if;
+         end if;
+
+         Off := Next_Off;
+      end loop;
+   end Resolve_Host_From_Buffer;
+
+   procedure Select_IPv4_Bind_Address
+     (Host       : String;
+      Hosts_Text : String;
+      Addr       : out Interfaces.Unsigned_32;
+      OK         : out Boolean)
+   is
+      V4     : IPv4_Address;
+      Lit_OK : Boolean;
+      Merged : Merged_Endpoint_List;
+   begin
+      Addr := 0;
+      OK   := False;
+
+      if Host = "" or else Host = "0.0.0.0" then
+         Addr := 0;
+         OK   := True;
+         return;
+      end if;
+
+      if Host'Length <= 256 then
+         Parse_IPv4_Literal (Host, V4, Lit_OK);
+         if Lit_OK then
+            Addr := Pack_IPv4_Network_Order (V4);
+            OK   := True;
+            return;
+         end if;
+      end if;
+
+      Resolve_Host_From_Buffer (Host, Hosts_Text, Merged);
+      for I in 1 .. Merged.Count loop
+         if Merged.Items (I).Kind = Addr_IPv4 then
+            Addr := Pack_IPv4_Network_Order (Merged.Items (I).IPv4);
+            OK   := True;
+            return;
+         end if;
+      end loop;
+   end Select_IPv4_Bind_Address;
+
+   procedure Parse_Resolv_Conf_Buffer_IPv4
+     (Text  : String;
+      Addr  : out IPv4_Address;
+      Found : out Boolean)
+   is
+      Off      : Natural := 0;
+      L_First  : Natural;
+      L_Last   : Natural;
+      Next_Off : Natural;
+      Has_Line : Boolean;
+      Cand     : IPv4_Address;
+      Hit      : Boolean;
+   begin
+      Addr  := Zero_IPv4;
+      Found := False;
+
+      while Off < Text'Length loop
+         pragma Loop_Invariant (Off <= Text'Length);
+         pragma Loop_Variant (Increases => Off);
+
+         Next_Line_Span (Text, Off, L_First, L_Last, Next_Off, Has_Line);
+         exit when not Has_Line;
+
+         if L_Last >= L_First
+           and then L_Last < Text'Length
+           and then Text (Text'First + L_First) /= ASCII.LF
+           and then Text (Text'First + L_First) /= ASCII.CR
+         then
+            Parse_Resolv_Conf_Line
+              (Text (Text'First + L_First .. Text'First + L_Last), Cand, Hit);
+            if Hit then
+               Addr  := Cand;
+               Found := True;
+               return;
+            end if;
+         end if;
+
+         Off := Next_Off;
+      end loop;
+   end Parse_Resolv_Conf_Buffer_IPv4;
+
+   procedure Parse_Resolv_Conf_Buffer
+     (Text           : String;
+      Nameservers    : out Nameserver_List;
+      Search_Domains : out Search_Domain_List)
+   is
+      Off      : Natural := 0;
+      L_First  : Natural;
+      L_Last   : Natural;
+      Next_Off : Natural;
+      Has_Line : Boolean;
+      NS       : Nameserver_Entry;
+      NS_Hit   : Boolean;
+      S_Match  : Boolean;
+   begin
+      Nameservers    := Empty_Nameserver_List;
+      Search_Domains := Empty_Search_Domain_List;
+
+      while Off < Text'Length loop
+         pragma Loop_Invariant (Off <= Text'Length);
+         pragma Loop_Invariant (Search_Domains_Valid (Search_Domains));
+         pragma Loop_Variant (Increases => Off);
+
+         Next_Line_Span (Text, Off, L_First, L_Last, Next_Off, Has_Line);
+         exit when not Has_Line;
+
+         if L_Last >= L_First
+           and then L_Last < Text'Length
+           and then Text (Text'First + L_First) /= ASCII.LF
+           and then Text (Text'First + L_First) /= ASCII.CR
+         then
+            Parse_Resolv_Conf_Nameserver
+              (Text (Text'First + L_First .. Text'First + L_Last), NS, NS_Hit);
+            if NS_Hit then
+               Append_Nameserver (Nameservers, NS);
+            else
+               Parse_Resolv_Conf_Search_Line
+                 (Text (Text'First + L_First .. Text'First + L_Last),
+                  Search_Domains, S_Match);
+               if S_Match and then Search_Domains.Count = 0 then
+                  Search_Domains := Empty_Search_Domain_List;
+               end if;
+            end if;
+         end if;
+
+         Off := Next_Off;
+      end loop;
+   end Parse_Resolv_Conf_Buffer;
+
 end HTTP2_Webserver.DNS_Local;

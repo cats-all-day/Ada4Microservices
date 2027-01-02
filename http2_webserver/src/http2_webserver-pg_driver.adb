@@ -1,5 +1,6 @@
 --  Implementation of HTTP2_Webserver.PG_Driver (SPARK_Mode => On).
 
+with Ada.Unchecked_Deallocation;
 with Interfaces.C;
 with PG_Wire.Frontend;
 with PG_Pooler.Types;
@@ -1939,6 +1940,14 @@ is
    begin
       Shutdown_And_Close_All_State (Drv.all);
    end Shutdown_And_Close_All;
+
+   procedure Free_Driver is new Ada.Unchecked_Deallocation
+     (Object => Driver_State, Name => Driver_Access);
+
+   procedure Free (Drv : in out Driver_Access) is
+   begin
+      Free_Driver (Drv);
+   end Free;
 
    function Next_Reconnect_Timeout_Ms
      (Drv        : Driver_Access;

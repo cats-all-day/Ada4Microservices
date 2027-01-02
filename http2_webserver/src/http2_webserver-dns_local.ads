@@ -226,4 +226,37 @@ is
                   and then (if Output'Length >= 15 then Out_Len in 7 .. 15
                             else Out_Len = 0);
 
+   --  Resolve Host against IPv4/IPv6 literals and a raw /etc/hosts buffer
+   --  with bounded deduplication (zero I/O, zero exceptions).
+   procedure Resolve_Host_From_Buffer
+     (Host       : String;
+      Hosts_Text : String;
+      Merged     : out Merged_Endpoint_List)
+     with Pre => Hosts_Text'Length <= 65_536;
+
+   --  Resolve a bind host ("" / "0.0.0.0", IPv4 literal, or /etc/hosts IPv4
+   --  entry) into a network-byte-order IPv4 Unsigned_32.
+   procedure Select_IPv4_Bind_Address
+     (Host       : String;
+      Hosts_Text : String;
+      Addr       : out Interfaces.Unsigned_32;
+      OK         : out Boolean)
+     with Pre => Hosts_Text'Length <= 65_536;
+
+   --  Scan a raw /etc/resolv.conf buffer for the first IPv4 nameserver.
+   procedure Parse_Resolv_Conf_Buffer_IPv4
+     (Text  : String;
+      Addr  : out IPv4_Address;
+      Found : out Boolean)
+     with Pre => Text'Length <= 65_536;
+
+   --  Scan a raw /etc/resolv.conf buffer for all nameservers and search
+   --  domains.
+   procedure Parse_Resolv_Conf_Buffer
+     (Text           : String;
+      Nameservers    : out Nameserver_List;
+      Search_Domains : out Search_Domain_List)
+     with Pre  => Text'Length <= 65_536,
+          Post => Search_Domains_Valid (Search_Domains);
+
 end HTTP2_Webserver.DNS_Local;
